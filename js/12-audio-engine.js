@@ -1,0 +1,649 @@
+    /**
+     * ============================================================================
+     * 12. REAL-TIME WEB AUDIO PLAYER & EFFETUNE + 4CH TRUE-STEREO BRIR DSP ENGINE
+     * ============================================================================
+     */
+    const audioEngine = {
+      ctx: null,
+      mediaSource: null,
+      dspInputBus: null,
+      dryBypassGain: null,
+      dspMasterGain: null,
+      outputGainNode: null,
+      limiterNode: null,
+      meterSplitter: null,
+      analyserL: null,
+      analyserR: null,
+      fftAnalyser: null,
+      fftBinsBuf: null,
+      meterTimeBufL: null,
+      meterTimeBufR: null,
+      activeBranch: null,
+      liveBrirWetGain: null,
+      liveBrirDryGain: null,
+      brirBufferCacheKey: "",
+      brirBufferCache: null,
+      dspActive: true,
+      limiterEnabled: false,
+      outputGainDb: 0.0,
+      muted: false,
+      clipped: false,
+      tracks: [],
+      activeTrackIdx: -1,
+      objectUrl: null,
+      trackLoaded: false,
+      rebuildTimer: null,
+      rebuildSeq: 0,
+      meterRafId: null,
+      lastFftDrawTs: 0,
+      isScrubbing: false
+    };
+
+    const audioEl = document.getElementById("dspAudioElement");
+
+    function formatTimeMMSS(sec) {
+      if (!isFinite(sec) || sec < 0) return "00:00";
+      const total = Math.floor(sec);
+      const mins = Math.floor(total / 60);
+      const secs = total % 60;
+      return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+    }
+
+    function wireOutputStage() {
+      if (!audioEngine.ctx || !audioEngine.outputGainNode) return;
+      const ctx = audioEngine.ctx;
+      try { audioEngine.outputGainNode.disconnect(); } catch (_) {}
+      try { audioEngine.limiterNode.disconnect(); } catch (_) {}
+
+      const finalOut = audioEngine.limiterEnabled ? audioEngine.limiterNode : audioEngine.outputGainNode;
+      if (audioEngine.limiterEnabled) {
+        audioEngine.outputGainNode.connect(audioEngine.limiterNode);
+      }
+      finalOut.connect(ctx.destination);
+      finalOut.connect(audioEngine.meterSplitter);
+      finalOut.connect(audioEngine.fftAnalyser);
+    }
+
+    function ensureAudioContextInitialized() {
+      if (audioEngine.ctx) {
+        if (audioEngine.ctx.state === "suspended") {
+          audioEngine.ctx.resume().catch(() => {});
+        }
+        return audioEngine.ctx;
+      }
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      const ctx = new AudioCtx();
+      audioEngine.ctx = ctx;
+
+      audioEngine.mediaSource = ctx.createMediaElementSource(audioEl);
+      audioEngine.dspInputBus = ctx.createGain();
+      audioEngine.dryBypassGain = ctx.createGain();
+      audioEngine.dspMasterGain = ctx.createGain();
+      audioEngine.outputGainNode = ctx.createGain();
+
+      audioEngine.limiterNode = ctx.createDynamicsCompressor();
+      audioEngine.limiterNode.threshold.value = -0.5;
+      audioEngine.limiterNode.knee.value = 0.0;
+      audioEngine.limiterNode.ratio.value = 20.0;
+      audioEngine.limiterNode.attack.value = 0.001;
+      audioEngine.limiterNode.release.value = 0.06;
+
+      audioEngine.meterSplitter = ctx.createChannelSplitter(2);
+      audioEngine.analyserL = ctx.createAnalyser();
+      audioEngine.analyserR = ctx.createAnalyser();
+      audioEngine.analyserL.fftSize = 1024;
+      audioEngine.analyserR.fftSize = 1024;
+      audioEngine.meterTimeBufL = new Float32Array(audioEngine.analyserL.fftSize);
+      audioEngine.meterTimeBufR = new Float32Array(audioEngine.analyserR.fftSize);
+      audioEngine.meterSplitter.connect(audioEngine.analyserL, 0);
+      audioEngine.meterSplitter.connect(audioEngine.analyserR, 1);
+
+      audioEngine.fftAnalyser = ctx.createAnalyser();
+      audioEngine.fftAnalyser.fftSize = 8192;
+      audioEngine.fftAnalyser.smoothingTimeConstant = 0.78;
+      audioEngine.fftBinsBuf = new Float32Array(audioEngine.fftAnalyser.frequencyBinCount);
+
+      audioEngine.dryBypassGain.gain.value = audioEngine.dspActive ? 0.0 : 1.0;
+      audioEngine.dspMasterGain.gain.value = audioEngine.dspActive ? 1.0 : 0.0;
+      audioEngine.outputGainNode.gain.value = audioEngine.muted ? 0.0 : Math.pow(10.0, audioEngine.outputGainDb / 20.0);
+
+      audioEngine.mediaSource.connect(audioEngine.dryBypassGain);
+      audioEngine.mediaSource.connect(audioEngine.dspInputBus);
+      audioEngine.dryBypassGain.connect(audioEngine.outputGainNode);
+      audioEngine.dspMasterGain.connect(audioEngine.outputGainNode);
+
+      wireOutputStage();
+
+      document.getElementById("audioCtxRateBadge").textContent = `AudioCtx: ${(ctx.sampleRate / 1000).toFixed(1)} kHz`;
+      startAudioMeterLoop();
+      rebuildAudioDspChain();
+      return ctx;
+    }
+
+    async function prepareBrirConvolverBuffers(targetFs, targetCtx = null) {
+      if (!state.brirLoaded || !state.brirRawChannels) return null;
+      const irStageParams = getEffeTuneIrStageParams();
+      const prepKey = irStageParams ? `${irStageParams.dc ? 1 : 0}|${irStageParams.co}|${irStageParams.dt}|${irStageParams.tr}` : "default";
+      const cacheKey = `${state.brirFileName}|${state.sampleRate}|${targetFs}|${state.channelOrder}|${state.brirTimeWindow}|${prepKey}`;
+      if (audioEngine.brirBufferCacheKey === cacheKey && audioEngine.brirBufferCache) {
+        return audioEngine.brirBufferCache;
+      }
+
+      const bufCtx = targetCtx || audioEngine.ctx;
+      const rawChs = state.brirRawChannels;
+      const srcFs = state.sampleRate || 48000;
+      const idxLL = 0;
+      const idxLR = state.channelOrder === "LL_LR_RL_RR" ? 1 : 2;
+      const idxRL = state.channelOrder === "LL_LR_RL_RR" ? 2 : 1;
+      const idxRR = 3;
+      const mapIndices = [idxLL, idxLR, idxRL, idxRR];
+      // EffeTune prepareIr (upstream): leading-silence slice, energy
+      // normalization, optional direct cut / decay shaping / trim — exactly
+      // as the reference EffeTune playback prepares the IR asset.
+      const preparedChs = prepareBrirEffeTune(mapIndices.map((idx) => rawChs[idx]), srcFs, irStageParams || {}).channels;
+
+      const buildMonoBuffer = async (samples) => {
+        const windowed = applyAuditoryWindow(samples, srcFs, state.brirTimeWindow);
+        const len = windowed.length;
+        const srcBuf = bufCtx.createBuffer(1, len, srcFs);
+        const chData = srcBuf.getChannelData(0);
+        for (let i = 0; i < len; i++) {
+          chData[i] = windowed[i];
+        }
+        if (Math.abs(srcFs - targetFs) < 1) {
+          return srcBuf;
+        }
+        // High-quality OfflineAudioContext resampling when BRIR fs differs from Web Audio fs
+        const dstLen = Math.max(1, Math.ceil((len * targetFs) / srcFs));
+        const offCtx = new OfflineAudioContext(1, dstLen, targetFs);
+        const srcNode = offCtx.createBufferSource();
+        srcNode.buffer = srcBuf;
+        srcNode.connect(offCtx.destination);
+        srcNode.start(0);
+        return await offCtx.startRendering();
+      };
+
+      const [bufLL, bufLR, bufRL, bufRR] = await Promise.all(
+        preparedChs.map((ch) => buildMonoBuffer(ch))
+      );
+      const res = { LL: bufLL, LR: bufLR, RL: bufRL, RR: bufRR };
+      audioEngine.brirBufferCacheKey = cacheKey;
+      audioEngine.brirBufferCache = res;
+      return res;
+    }
+
+    function computeLiveBrirGains(irStage) {
+      // Upstream EffeTune kernel mix: dry = DryEnable ? 10^(dl/20) : 0
+      // (dl <= -96 also mutes), wet = 10^(dw/20). When an IR Reverb stage is
+      // present in the loaded preset these parameters are authoritative;
+      // the local dwPercent audition slider only applies without a stage.
+      if (irStage) {
+        const p = irStage.parameters || {};
+        const dwDb = typeof p.dw === "number" ? Math.max(-96, Math.min(12, p.dw)) : -15;
+        const dlDb = typeof p.dl === "number" ? Math.max(-96, Math.min(12, p.dl)) : 0;
+        const dryEnabled = typeof p.de === "boolean" ? p.de : true;
+        return {
+          dry: !dryEnabled || dlDb <= -96 ? 0.0 : Math.pow(10.0, dlDb / 20.0),
+          wet: dwDb <= -96 ? 0.0 : Math.pow(10.0, dwDb / 20.0)
+        };
+      }
+      const wetFrac = Math.max(0, Math.min(1, state.dwPercent / 100.0));
+      return { dry: 1.0 - wetFrac, wet: wetFrac };
+    }
+
+    function updateLiveBrirWetDry() {
+      if (!audioEngine.ctx || !audioEngine.liveBrirWetGain || !audioEngine.liveBrirDryGain) return;
+      const irStage = state.preset?.pipeline?.find((s) => s.name === "IR Reverb");
+      const { dry, wet } = computeLiveBrirGains(irStage);
+      const now = audioEngine.ctx.currentTime;
+      audioEngine.liveBrirDryGain.gain.setTargetAtTime(dry, now, 0.012);
+      audioEngine.liveBrirWetGain.gain.setTargetAtTime(wet, now, 0.012);
+    }
+
+    function buildDspBranch(ctx, brirBuffers, presetOverride = null, extraGainDb = 0.0) {
+      const activePreset = presetOverride || state.preset;
+      const fs = ctx.sampleRate;
+      const nodes = [];
+      const track = (node) => {
+        nodes.push(node);
+        return node;
+      };
+
+      const entryGain = track(ctx.createGain());
+      entryGain.gain.value = 1.0;
+      let cur = entryGain;
+
+      const summaryParts = [];
+      let liveWetGain = null;
+      let liveDryGain = null;
+      let brirWired = false;
+
+      const appendIirBiquad = (target, type, f0, gainDb, q, clampShelfQ = false) => {
+        const rawType = (type || "pk").toLowerCase();
+        const isNoGain = NON_GAIN_FILTER_TYPES.has(rawType);
+        if (!isNoGain && Math.abs(Number(gainDb) || 0) < 1e-5) return target;
+        // Upstream EffeTune kernel: shelf Q <= 2.0, Q floor 0.1 (preset PEQs).
+        let qEff = Number(q) || 1.0;
+        if (clampShelfQ) {
+          qEff = Math.max(0.1, qEff);
+          if (rawType === "ls" || rawType === "hs") qEff = Math.min(2.0, qEff);
+        }
+        const c = computeBiquadCoeffs(rawType, f0, isNoGain ? 0.0 : gainDb, qEff, fs);
+        try {
+          const iir = track(ctx.createIIRFilter([c.b0, c.b1, c.b2], [1.0, c.a1, c.a2]));
+          target.connect(iir);
+          return iir;
+        } catch (_) {
+          return target;
+        }
+      };
+
+      const appendTrueStereoBrir = (inputNode, irStage) => {
+        if (!brirBuffers) return inputNode;
+        const { dry, wet } = computeLiveBrirGains(irStage);
+        const dryGain = track(ctx.createGain());
+        const wetGain = track(ctx.createGain());
+        dryGain.gain.value = dry;
+        wetGain.gain.value = wet;
+        liveDryGain = dryGain;
+        liveWetGain = wetGain;
+
+        const split = track(ctx.createChannelSplitter(2));
+        const merge = track(ctx.createChannelMerger(2));
+        const convLL = track(ctx.createConvolver());
+        const convLR = track(ctx.createConvolver());
+        const convRL = track(ctx.createConvolver());
+        const convRR = track(ctx.createConvolver());
+
+        convLL.normalize = false; convLL.buffer = brirBuffers.LL;
+        convLR.normalize = false; convLR.buffer = brirBuffers.LR;
+        convRL.normalize = false; convRL.buffer = brirBuffers.RL;
+        convRR.normalize = false; convRR.buffer = brirBuffers.RR;
+
+        // L*LL + R*RL -> Left ear (0); L*LR + R*RR -> Right ear (1)
+        inputNode.connect(split);
+        split.connect(convLL, 0); convLL.connect(merge, 0, 0);
+        split.connect(convRL, 1); convRL.connect(merge, 0, 0);
+        split.connect(convLR, 0); convLR.connect(merge, 0, 1);
+        split.connect(convRR, 1); convRR.connect(merge, 0, 1);
+
+        const sumOut = track(ctx.createGain());
+        inputNode.connect(dryGain);
+        dryGain.connect(sumOut);
+        merge.connect(wetGain);
+        // Upstream wet-only Pre Delay (pd, ms, 0..500) on the convolved path.
+        const pdMs = irStage?.parameters?.pd;
+        if (typeof pdMs === "number" && pdMs > 0) {
+          const wetDelay = track(ctx.createDelay(0.55));
+          wetDelay.delayTime.value = Math.min(0.5, pdMs / 1000.0);
+          wetGain.connect(wetDelay);
+          wetDelay.connect(sumOut);
+        } else {
+          wetGain.connect(sumOut);
+        }
+
+        brirWired = true;
+        summaryParts.push(`4ch BRIR (${state.dwPercent}%)`);
+        return sumOut;
+      };
+
+      if (activePreset && Array.isArray(activePreset.pipeline)) {
+        let sectionOn = true;
+        for (const stage of activePreset.pipeline) {
+          if (stage.name === "Section") {
+            sectionOn = stage.enabled !== false;
+            continue;
+          }
+          if (!stage.enabled || !sectionOn) continue;
+          const p = stage.parameters || {};
+
+          if (stage.name === "Volume") {
+            const vl = Number(p.vl) || 0;
+            if (Math.abs(vl) > 1e-5) {
+              const g = track(ctx.createGain());
+              g.gain.value = Math.pow(10.0, vl / 20.0);
+              cur.connect(g);
+              cur = g;
+              summaryParts.push(`Vol ${vl >= 0 ? "+" : ""}${vl.toFixed(1)}dB`);
+            }
+          } else if (stage.name === "IR Reverb") {
+            cur = appendTrueStereoBrir(cur, stage);
+          } else if (stage.name === "Tilt EQ") {
+            const sl = Number(p.sl) || 0;
+            const pivot = Math.max(1.0, Number(p.f0) || 1000.0);
+            if (Math.abs(sl) > 1e-5) {
+              const shelfFreqs = [28, 79, 224, 632, 1789, 5060, 14310];
+              const shelfGainDb = Math.max(-24, Math.min(24, 1.5 * sl));
+              let cascade1kDb = 0.0;
+              for (const fc of shelfFreqs) {
+                const c = computeFirstOrderShelfCoeffs(fc, shelfGainDb, fs);
+                cascade1kDb += evalFirstOrderIirMagDb(c, 1000.0, fs);
+                try {
+                  const iir = track(ctx.createIIRFilter([c.b0, c.b1], [1.0, c.a1]));
+                  cur.connect(iir);
+                  cur = iir;
+                } catch (_) {}
+              }
+              const trimDb = Math.max(-36, Math.min(36, sl * Math.log2(1000.0 / pivot) - cascade1kDb));
+              const trimG = track(ctx.createGain());
+              trimG.gain.value = Math.pow(10.0, trimDb / 20.0);
+              cur.connect(trimG);
+              cur = trimG;
+              summaryParts.push(`Tilt ${sl >= 0 ? "+" : ""}${sl.toFixed(1)}`);
+            }
+          } else if (stage.name === "Stereo Blend") {
+            const s = Math.max(0, Math.min(2, Number(p.stereo ?? 1)));
+            if (Math.abs(s - 1.0) > 1e-4) {
+              const split = track(ctx.createChannelSplitter(2));
+              const merge = track(ctx.createChannelMerger(2));
+              const gSame = 0.5 + 0.5 * s;
+              const gCross = 0.5 - 0.5 * s;
+              const gLL = track(ctx.createGain()); gLL.gain.value = gSame;
+              const gRR = track(ctx.createGain()); gRR.gain.value = gSame;
+              const gLR = track(ctx.createGain()); gLR.gain.value = gCross;
+              const gRL = track(ctx.createGain()); gRL.gain.value = gCross;
+              cur.connect(split);
+              split.connect(gLL, 0); gLL.connect(merge, 0, 0);
+              split.connect(gRL, 1); gRL.connect(merge, 0, 0);
+              split.connect(gLR, 0); gLR.connect(merge, 0, 1);
+              split.connect(gRR, 1); gRR.connect(merge, 0, 1);
+              cur = merge;
+              summaryParts.push(`Blend ${Math.round(s * 100)}%`);
+            }
+          } else if (stage.name === "Crossfeed Filter") {
+            const xGain = Math.pow(10.0, (p.lv ?? -7.8) / 20.0);
+            const delaySec = Math.max(0, Math.min(0.05, (p.dl ?? 0.3) / 1000.0));
+            const lf = Math.max(20, Math.min(fs * 0.45, p.lf ?? 634));
+            const split = track(ctx.createChannelSplitter(2));
+            const merge = track(ctx.createChannelMerger(2));
+            const makeCrossPath = () => {
+              const dly = track(ctx.createDelay(0.1));
+              dly.delayTime.value = delaySec;
+              const lp = track(ctx.createBiquadFilter());
+              lp.type = "lowpass";
+              lp.frequency.value = lf;
+              lp.Q.value = 0.7071;
+              const g = track(ctx.createGain());
+              g.gain.value = xGain;
+              dly.connect(lp);
+              lp.connect(g);
+              return { in: dly, out: g };
+            };
+            const xLR = makeCrossPath();
+            const xRL = makeCrossPath();
+            cur.connect(split);
+            split.connect(merge, 0, 0);
+            split.connect(merge, 1, 1);
+            split.connect(xLR.in, 0); xLR.out.connect(merge, 0, 1);
+            split.connect(xRL.in, 1); xRL.out.connect(merge, 0, 0);
+            cur = merge;
+            summaryParts.push(`XFeed`);
+          } else if (stage.name === "15Band PEQ" || stage.name === "PEQ") {
+            const ch = stage.channel === "L" || stage.channel === "R" ? stage.channel : "BOTH";
+            const activeBands = [];
+            for (let b = 0; b < 15; b++) {
+              if (p[`e${b}`]) {
+                activeBands.push({
+                  t: p[`t${b}`] || "pk",
+                  f: p[`f${b}`] || 1000,
+                  g: p[`g${b}`] || 0,
+                  q: p[`q${b}`] || 1.0
+                });
+              }
+            }
+            const mg = Number(p.mg) || 0;
+            if (activeBands.length > 0 || Math.abs(mg) > 1e-5) {
+              if (ch === "BOTH") {
+                if (Math.abs(mg) > 1e-5) {
+                  const mgNode = track(ctx.createGain());
+                  mgNode.gain.value = Math.pow(10.0, mg / 20.0);
+                  cur.connect(mgNode);
+                  cur = mgNode;
+                }
+                for (const b of activeBands) {
+                  cur = appendIirBiquad(cur, b.t, b.f, b.g, b.q, true);
+                }
+                summaryParts.push(`PEQ(L+R:${activeBands.length})`);
+              } else {
+                const split = track(ctx.createChannelSplitter(2));
+                const merge = track(ctx.createChannelMerger(2));
+                cur.connect(split);
+                const passGain = track(ctx.createGain());
+                let chCur = track(ctx.createGain());
+                if (Math.abs(mg) > 1e-5) chCur.gain.value = Math.pow(10.0, mg / 20.0);
+
+                if (ch === "L") {
+                  split.connect(chCur, 0);
+                  split.connect(passGain, 1);
+                  for (const b of activeBands) chCur = appendIirBiquad(chCur, b.t, b.f, b.g, b.q, true);
+                  chCur.connect(merge, 0, 0);
+                  passGain.connect(merge, 0, 1);
+                } else {
+                  split.connect(passGain, 0);
+                  split.connect(chCur, 1);
+                  for (const b of activeBands) chCur = appendIirBiquad(chCur, b.t, b.f, b.g, b.q, true);
+                  passGain.connect(merge, 0, 0);
+                  chCur.connect(merge, 0, 1);
+                }
+                cur = merge;
+                summaryParts.push(`PEQ(${ch}:${activeBands.length})`);
+              }
+            }
+          } else if (stage.name === "Stereo Balance") {
+            const bl = Math.max(-1, Math.min(1, Number(p.bl) || 0));
+            if (Math.abs(bl) > 1e-5) {
+              const split = track(ctx.createChannelSplitter(2));
+              const merge = track(ctx.createChannelMerger(2));
+              const gL = track(ctx.createGain());
+              const gR = track(ctx.createGain());
+              gL.gain.value = bl > 0 ? Math.max(1e-6, 1.0 - bl) : 1.0;
+              gR.gain.value = bl < 0 ? Math.max(1e-6, 1.0 + bl) : 1.0;
+              cur.connect(split);
+              split.connect(gL, 0); gL.connect(merge, 0, 0);
+              split.connect(gR, 1); gR.connect(merge, 0, 1);
+              cur = merge;
+              summaryParts.push(`Bal ${bl >= 0 ? "+" : ""}${bl.toFixed(2)}`);
+            }
+          }
+        }
+      }
+
+      if (!brirWired && brirBuffers) {
+        const irStage = activePreset?.pipeline?.find((s) => s.name === "IR Reverb");
+        if (!irStage || isPipelineStageEffectivelyEnabled(irStage, activePreset)) {
+          cur = appendTrueStereoBrir(cur, irStage);
+        }
+      }
+
+      // Equalizer APO Overlay Stage
+      if (state.apoOverlay && state.apoOverlay.enabled) {
+        const pre = Number(state.apoOverlay.preampDb) || 0;
+        if (Math.abs(pre) > 1e-5) {
+          const gPre = track(ctx.createGain());
+          gPre.gain.value = Math.pow(10.0, pre / 20.0);
+          cur.connect(gPre);
+          cur = gPre;
+        }
+        const activeApo = state.apoOverlay.filters.filter((f) => f.enabled);
+        if (activeApo.length > 0) {
+          const bothF = activeApo.filter((f) => f.channel !== "L" && f.channel !== "R");
+          const leftF = activeApo.filter((f) => f.channel === "L");
+          const rightF = activeApo.filter((f) => f.channel === "R");
+          for (const f of bothF) cur = appendIirBiquad(cur, f.type, f.f0, f.gainDb, f.q);
+          if (leftF.length > 0 || rightF.length > 0) {
+            const split = track(ctx.createChannelSplitter(2));
+            const merge = track(ctx.createChannelMerger(2));
+            cur.connect(split);
+            let lCur = track(ctx.createGain());
+            let rCur = track(ctx.createGain());
+            split.connect(lCur, 0);
+            split.connect(rCur, 1);
+            for (const f of leftF) lCur = appendIirBiquad(lCur, f.type, f.f0, f.gainDb, f.q);
+            for (const f of rightF) rCur = appendIirBiquad(rCur, f.type, f.f0, f.gainDb, f.q);
+            lCur.connect(merge, 0, 0);
+            rCur.connect(merge, 0, 1);
+            cur = merge;
+          }
+          summaryParts.push(`APO(${activeApo.length})`);
+        }
+      }
+
+      if (isFinite(extraGainDb) && Math.abs(extraGainDb) > 1e-4) {
+        const matchGainNode = track(ctx.createGain());
+        matchGainNode.gain.value = Math.pow(10.0, extraGainDb / 20.0);
+        cur.connect(matchGainNode);
+        cur = matchGainNode;
+        summaryParts.push(`LUFS ${extraGainDb >= 0 ? "+" : ""}${extraGainDb.toFixed(2)}dB`);
+      }
+
+      const exitFadeGain = track(ctx.createGain());
+      exitFadeGain.gain.value = 0.0;
+      cur.connect(exitFadeGain);
+
+      return {
+        input: entryGain,
+        output: exitFadeGain,
+        nodes,
+        liveWetGain,
+        liveDryGain,
+        summaryText: summaryParts.length > 0
+          ? `Live DSP Chain: ${summaryParts.join(" → ")}`
+          : "Live DSP: Unity Pass-Through (0.0 dB)"
+      };
+    }
+
+    async function rebuildAudioDspChain() {
+      if (!audioEngine.ctx) return;
+      const seq = ++audioEngine.rebuildSeq;
+      const ctx = audioEngine.ctx;
+
+      let brirBuffers = null;
+      if (state.brirLoaded) {
+        try {
+          brirBuffers = await prepareBrirConvolverBuffers(ctx.sampleRate);
+        } catch (err) {
+          console.warn("BRIR convolver buffer build failed:", err);
+        }
+      }
+      if (seq !== audioEngine.rebuildSeq) return;
+
+      const mushraOverride =
+        typeof mushraState !== "undefined" && mushraState.active && mushraState.auditionKey
+          ? getMushraAuditionPreset()
+          : null;
+      const mushraMatchDb =
+        mushraOverride && typeof getMushraAuditionGainDb === "function"
+          ? getMushraAuditionGainDb()
+          : 0.0;
+      const nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride, mushraMatchDb);
+      audioEngine.dspInputBus.connect(nextBranch.input);
+      nextBranch.output.connect(audioEngine.dspMasterGain);
+
+      const now = ctx.currentTime;
+      const fadeSec = 0.025;
+      nextBranch.output.gain.setValueAtTime(0.0, now);
+      nextBranch.output.gain.linearRampToValueAtTime(1.0, now + fadeSec);
+
+      const prevBranch = audioEngine.activeBranch;
+      if (prevBranch) {
+        try {
+          prevBranch.output.gain.cancelScheduledValues(now);
+          prevBranch.output.gain.setValueAtTime(prevBranch.output.gain.value, now);
+          prevBranch.output.gain.linearRampToValueAtTime(0.0, now + fadeSec);
+        } catch (_) {}
+        setTimeout(() => {
+          try { audioEngine.dspInputBus.disconnect(prevBranch.input); } catch (_) {}
+          for (const n of prevBranch.nodes) {
+            try { n.disconnect(); } catch (_) {}
+          }
+        }, 60);
+      }
+
+      audioEngine.activeBranch = nextBranch;
+      audioEngine.liveBrirWetGain = nextBranch.liveWetGain;
+      audioEngine.liveBrirDryGain = nextBranch.liveDryGain;
+      document.getElementById("audioDspChainSummary").textContent = nextBranch.summaryText;
+    }
+
+    function scheduleAudioDspUpdate() {
+      if (!audioEngine.ctx) return;
+      if (audioEngine.rebuildTimer) clearTimeout(audioEngine.rebuildTimer);
+      audioEngine.rebuildTimer = setTimeout(() => {
+        audioEngine.rebuildTimer = null;
+        rebuildAudioDspChain();
+      }, 45);
+    }
+
+    function startAudioMeterLoop() {
+      if (audioEngine.meterRafId) return;
+      const barL = document.getElementById("meterBarL");
+      const barR = document.getElementById("meterBarR");
+      const dbL = document.getElementById("meterDbL");
+      const dbR = document.getElementById("meterDbR");
+      const clipLed = document.getElementById("audioClipLed");
+
+      const tick = (ts) => {
+        audioEngine.meterRafId = requestAnimationFrame(tick);
+        if (!audioEngine.ctx || !audioEngine.analyserL) return;
+
+        const isPlaying = !audioEl.paused && !audioEl.ended && audioEngine.trackLoaded;
+
+        // 1. Stereo Peak dBFS Meter
+        audioEngine.analyserL.getFloatTimeDomainData(audioEngine.meterTimeBufL);
+        audioEngine.analyserR.getFloatTimeDomainData(audioEngine.meterTimeBufR);
+        let peakL = 0, peakR = 0;
+        for (let i = 0; i < audioEngine.meterTimeBufL.length; i++) {
+          const al = Math.abs(audioEngine.meterTimeBufL[i]);
+          const ar = Math.abs(audioEngine.meterTimeBufR[i]);
+          if (al > peakL) peakL = al;
+          if (ar > peakR) peakR = ar;
+        }
+        const dbfsL = peakL > 1e-6 ? 20.0 * Math.log10(peakL) : -96.0;
+        const dbfsR = peakR > 1e-6 ? 20.0 * Math.log10(peakR) : -96.0;
+        const pctL = Math.max(0, Math.min(100, ((dbfsL + 60) / 60) * 100));
+        const pctR = Math.max(0, Math.min(100, ((dbfsR + 60) / 60) * 100));
+
+        barL.style.width = `${pctL.toFixed(1)}%`;
+        barR.style.width = `${pctR.toFixed(1)}%`;
+        dbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
+        dbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+
+        if (peakL >= 0.99 || peakR >= 0.99) {
+          audioEngine.clipped = true;
+          clipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition";
+        }
+
+        // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~30 fps)
+        if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 33) {
+          audioEngine.lastFftDrawTs = ts;
+          if (isPlaying) {
+            audioEngine.fftAnalyser.getFloatFrequencyData(audioEngine.fftBinsBuf);
+            const bins = audioEngine.fftBinsBuf;
+            const nBins = bins.length;
+            const binHz = audioEngine.ctx.sampleRate / audioEngine.fftAnalyser.fftSize;
+            for (let i = 0; i < GRID_SIZE; i++) {
+              const exactBin = freqGrid[i] / binHz;
+              const b0 = Math.max(0, Math.min(nBins - 1, Math.floor(exactBin)));
+              const b1 = Math.min(nBins - 1, b0 + 1);
+              const frac = exactBin - b0;
+              const val = bins[b0] * (1 - frac) + bins[b1] * frac;
+              state.liveFftGrid[i] = isFinite(val) ? val : -120.0;
+            }
+            state.liveFftActive = true;
+            renderCanvas();
+          } else if (state.liveFftActive) {
+            let maxVal = -120;
+            for (let i = 0; i < GRID_SIZE; i++) {
+              state.liveFftGrid[i] = Math.max(-120, state.liveFftGrid[i] - 4.5);
+              if (state.liveFftGrid[i] > maxVal) maxVal = state.liveFftGrid[i];
+            }
+            if (maxVal <= -96) state.liveFftActive = false;
+            renderCanvas();
+          }
+        }
+      };
+
+      audioEngine.meterRafId = requestAnimationFrame(tick);
+    }
+
