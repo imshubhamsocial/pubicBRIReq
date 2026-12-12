@@ -67,25 +67,8 @@
       cos2W: null,
       sin2W: null,
       targetId: "",
-      targetCurve: null,
-      tableTimer: null
+      targetCurve: null
     };
-
-    function scheduleIsoTableUpdate(immediate = false) {
-      if (immediate) {
-        if (calcCache.tableTimer) {
-          clearTimeout(calcCache.tableTimer);
-          calcCache.tableTimer = null;
-        }
-        updateIsoTable();
-        return;
-      }
-      if (calcCache.tableTimer) return;
-      calcCache.tableTimer = setTimeout(() => {
-        calcCache.tableTimer = null;
-        updateIsoTable();
-      }, 110);
-    }
 
     function isPipelineStageEffectivelyEnabled(targetStage, presetObj = null) {
       const pr = presetObj || state.preset;
@@ -463,7 +446,7 @@
       }
 
       // 8. Cache Active Single-Line Speaker Target onto freqGrid & Compute Target RMSE / Adherence
-      const activeTargetId = state.speakerTargetId || "tilt1db";
+      const activeTargetId = state.speakerTargetId || "olive_all";
       if (calcCache.targetId !== activeTargetId || !calcCache.targetCurve) {
         const evalTgt = getActiveSpeakerTargetEvaluator();
         calcCache.targetCurve = new Float64Array(GRID_SIZE);
@@ -572,17 +555,8 @@
       document.getElementById("sectionCountBadge").textContent = `Sections: ${secCount} | PEQ Blocks: ${peqCount}`;
       document.getElementById("apoTabCount").textContent = String(state.apoOverlay.filters.length);
 
-      const smoothStr = state.smoothOctaves <= 1e-5 ? "Raw (Off)" : `${state.smoothOctaves.toFixed(2)} Oct`;
-      const anchorLabel =
-        state.anchorMode === "linked"
-          ? "Linked 1kHz (1/3-oct)"
-          : state.anchorMode === "independent"
-            ? "Match L/R 1kHz (1/3-oct)"
-            : "Raw dB";
-      document.getElementById("tableModeTag").textContent = `${anchorLabel} | ${smoothStr}`;
-
       renderCanvas();
-      scheduleIsoTableUpdate(false);
+
       if (typeof scheduleAudioDspUpdate === "function") {
         scheduleAudioDspUpdate();
       }

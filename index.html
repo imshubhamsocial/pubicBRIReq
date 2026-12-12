@@ -642,6 +642,7 @@
       font-family: var(--font-blog);
     }
     #themeToggleBtn { min-width: 92px; justify-content: center; }
+    #targetBoundsBtn[aria-pressed="false"] { opacity: 0.45; }
     .theme-btn:hover {
       background: var(--theme-selector-hover-bg);
       border-color: var(--accent-pink);
@@ -847,7 +848,7 @@
       <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
         
         <span class="flex-1"></span>
-        <span class="lg-pill inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold bg-emerald-400/15 text-emerald-200 border-emerald-300/35"><span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"></span><span id="headerTargetBadge">Simple -1 dB/oct Tilt</span></span>
+        <span class="lg-pill inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold bg-emerald-400/15 text-emerald-200 border-emerald-300/35"><span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"></span><span id="headerTargetBadge">Olive et al. — All Listeners (11)</span></span>
         <span id="complianceBadge" class="lg-pill px-3 py-1 text-xs font-mono tabular-nums text-slate-200 max-w-[300px] truncate" title="Target adherence (RMSE vs selected speaker target)">
               Target RMSE: 0.00 dB (Unity Pass-Through)
             </span>
@@ -1271,19 +1272,24 @@
             <span>Compensated IEM Base</span>
           </button>
           <div class="inline-flex items-center gap-1.5">
-            <button data-curve="speakerTarget" class="legend-toggle active lg-btn flex items-center gap-2 px-3 py-1.5 bg-emerald-400/15 border-emerald-300/40 text-emerald-100">
+            <button data-curve="speakerTarget" class="legend-toggle active lg-btn flex items-center gap-2 px-3 py-1.5 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Toggle selected target curve">
               <span class="w-3.5 h-0.5 border-t-2 border-dashed border-emerald-300 inline-block"></span>
-              <span id="speakerTargetLegendLabel">Simple -1 dB/oct Tilt</span>
+              <span id="speakerTargetLegendLabel">Olive et al. — All Listeners (11)</span>
             </button>
-            <select id="speakerTargetSelect" class="lg-input px-2.5 py-1.5 text-xs font-medium text-emerald-100 cursor-pointer" title="Select Speaker / Spatial Target Curve">
+            <select id="speakerTargetSelect" class="lg-input px-2.5 py-1.5 text-xs font-medium text-emerald-100 cursor-pointer" title="Select Speaker / Spatial Target Curve (shaded band = target ±2.5 dB; toggle with the ±2.5 dB Bounds button)">
+              <option value="olive_all" selected>Olive et al. — All Listeners (11)</option>
+              <option value="olive_trained">Olive et al. — Trained Listeners (7)</option>
+              <option value="olive_untrained">Olive et al. — Untrained Listeners (4)</option>
+              <option value="raw_notilt">Raw — No Tilt (Flat, 0 dB/oct)</option>
               <option value="tilt1db">Simple -1 dB/oct Tilt</option>
               <option value="toole">Floyd Toole Speaker Target</option>
               <option value="harman">Harman Speaker Target</option>
-              <option value="olive_all">Olive et al. — All Listeners (11)</option>
-              <option value="olive_trained">Olive et al. — Trained Listeners (7)</option>
-              <option value="olive_untrained">Olive et al. — Untrained Listeners (4)</option>
               <option value="toole_fig13a">Toole Fig. 13(a) — Predicted Room Curve</option>
             </select>
+            <button id="targetBoundsBtn" type="button" aria-pressed="true" class="lg-btn relative z-10 flex items-center gap-2 px-3 py-1.5 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Toggle shaded ±2.5 dB bounds around the selected target curve">
+              <span class="w-3.5 h-2.5 bg-emerald-300/30 border border-emerald-300/50 inline-block"></span>
+              <span>±2.5 dB Bounds</span>
+            </button>
           </div>
           <button data-curve="brirPaths" class="legend-toggle lg-btn flex items-center gap-2 px-3 py-1.5 text-slate-200/80 opacity-45">
             <span class="w-3.5 h-0.5 bg-pink-300 rounded-full inline-block"></span>
@@ -1756,135 +1762,155 @@
 
       <!-- Collapsible Advanced Settings (Pre-loaded with exact values from reference image) -->
       <div id="ashAdvancedSettings">
-        <div class="flex items-center justify-between select-none">
+        <div class="flex items-center justify-between select-none pb-3 border-b border-white/10">
           <span class="flex items-center gap-2 text-xs font-semibold text-slate-100">
-            <span class="w-2 h-2 rounded-full bg-amber-400"></span>
+            <span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
             Advanced Settings (Exact ASH-Toolset Configuration)
           </span>
           <span class="text-[10px] font-mono text-slate-300/75">ASH-Toolset configuration</span>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-3 pt-3 border-t border-white/10 text-[11px]">
+        <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 mt-3 text-[11px]">
           <!-- General & SOFA & Hp Correction -->
-          <div class="space-y-2">
-            <div class="text-[10px] font-mono uppercase tracking-wider text-slate-400">General / SOFA / Hp Corr.</div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">FIR Length (samples)</span>
-              <input id="advGeneralFirLen" type="number" value="4096" min="256" max="32768" step="256" class="lg-input w-20 px-2 py-1 text-right font-mono" />
+          <div class="lg-subcard p-3.5 h-full">
+            <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-3">
+              <span class="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0"></span>
+              <span class="font-mono text-[10px] uppercase tracking-wider text-slate-300">General / SOFA / HP Corr.</span>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">SOFA Export Conv.</span>
-              <select id="advSofaConv" class="lg-input w-36 px-2 py-1 text-[10.5px] font-mono">
-                <option value="SimpleFreeFieldHRIR" selected>SimpleFreeFieldHRIR</option>
-                <option value="GeneralFIR">GeneralFIR</option>
-              </select>
+            <div class="space-y-3">
+              <div>
+                <label for="advGeneralFirLen" class="block text-slate-300/85 mb-1 leading-snug">FIR Length (samples)</label>
+                <input id="advGeneralFirLen" type="number" value="4096" min="256" max="32768" step="256" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <div>
+                <label for="advSofaConv" class="block text-slate-300/85 mb-1 leading-snug">SOFA Export Conversion</label>
+                <select id="advSofaConv" class="lg-input w-full px-2.5 py-1.5 font-mono text-[11px]">
+                  <option value="SimpleFreeFieldHRIR" selected>SimpleFreeFieldHRIR</option>
+                  <option value="GeneralFIR">GeneralFIR</option>
+                </select>
+              </div>
+              <div>
+                <label for="advHpFirLen" class="block text-slate-300/85 mb-1 leading-snug">Headphone Corr. FIR Length</label>
+                <input id="advHpFirLen" type="number" value="512" min="64" max="8192" step="64" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <div>
+                <label for="advHpTarget" class="block text-slate-300/85 mb-1 leading-snug">HP Target Curve</label>
+                <select id="advHpTarget" class="lg-input w-full px-2.5 py-1.5 text-[11px]">
+                  <option value="Diffuse Field" selected>Diffuse Field</option>
+                  <option value="Harman">Harman</option>
+                  <option value="Flat">Flat</option>
+                </select>
+              </div>
+              <label class="flex items-center gap-2.5 cursor-pointer pt-0.5">
+                <input id="advHpSmoothHf" type="checkbox" class="w-4 h-4 shrink-0 rounded accent-sky-400" />
+                <span class="text-slate-200 leading-snug">Smooth High Frequencies</span>
+              </label>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Hp Corr. FIR Length</span>
-              <input id="advHpFirLen" type="number" value="512" min="64" max="8192" step="64" class="lg-input w-20 px-2 py-1 text-right font-mono" />
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Hp Target Curve</span>
-              <select id="advHpTarget" class="lg-input w-32 px-2 py-1 text-[10.5px]">
-                <option value="Diffuse Field" selected>Diffuse Field</option>
-                <option value="Harman">Harman</option>
-                <option value="Flat">Flat</option>
-              </select>
-            </div>
-            <label class="flex items-center justify-between gap-2 cursor-pointer">
-              <span class="text-slate-300">Smooth High Freqs</span>
-              <input id="advHpSmoothHf" type="checkbox" class="w-3.5 h-3.5 rounded accent-sky-400" />
-            </label>
           </div>
 
           <!-- HRTFs -->
-          <div class="space-y-2">
-            <div class="text-[10px] font-mono uppercase tracking-wider text-purple-300/80">HRTFs</div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Force L/R Symmetry</span>
-              <select id="advForceSymmetry" class="lg-input w-28 px-2 py-1 text-[10.5px]">
-                <option value="Disabled" selected>Disabled</option>
-                <option value="Mirror Left">Mirror Left</option>
-                <option value="Mirror Right">Mirror Right</option>
-              </select>
+          <div class="lg-subcard p-3.5 h-full">
+            <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-3">
+              <span class="w-1.5 h-1.5 rounded-full bg-purple-400 shrink-0"></span>
+              <span class="font-mono text-[10px] uppercase tracking-wider text-purple-300/80">HRTFs</span>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Direct Sound Polarity</span>
-              <select id="advDirectPolarity" class="lg-input w-28 px-2 py-1 text-[10.5px]">
-                <option value="Auto Select" selected>Auto Select</option>
-                <option value="Original">Original</option>
-                <option value="Reversed">Reversed</option>
-              </select>
+            <div class="space-y-3">
+              <div>
+                <label for="advForceSymmetry" class="block text-slate-300/85 mb-1 leading-snug">Force L/R Symmetry</label>
+                <select id="advForceSymmetry" class="lg-input w-full px-2.5 py-1.5 text-[11px]">
+                  <option value="Disabled" selected>Disabled</option>
+                  <option value="Mirror Left">Mirror Left</option>
+                  <option value="Mirror Right">Mirror Right</option>
+                </select>
+              </div>
+              <div>
+                <label for="advDirectPolarity" class="block text-slate-300/85 mb-1 leading-snug">Direct Sound Polarity</label>
+                <select id="advDirectPolarity" class="lg-input w-full px-2.5 py-1.5 text-[11px]">
+                  <option value="Auto Select" selected>Auto Select</option>
+                  <option value="Original">Original</option>
+                  <option value="Reversed">Reversed</option>
+                </select>
+              </div>
+              <div>
+                <label for="advDfCalib" class="block text-slate-300/85 mb-1 leading-snug">Diffuse-Field Calibration</label>
+                <select id="advDfCalib" class="lg-input w-full px-2.5 py-1.5 text-[11px]">
+                  <option value="Enable Calibration" selected>Enable Calibration</option>
+                  <option value="Disabled">Disabled</option>
+                </select>
+              </div>
+              <label class="flex items-center gap-2.5 cursor-pointer pt-0.5">
+                <input id="advLfNoiseSupp" type="checkbox" checked class="w-4 h-4 shrink-0 rounded accent-purple-400" />
+                <span class="text-slate-200 leading-snug">LF Noise Suppression</span>
+              </label>
+              <div>
+                <label for="advSuppCutoff" class="block text-slate-300/85 mb-1 leading-snug">Suppression Cutoff (Hz)</label>
+                <input id="advSuppCutoff" type="number" value="120" min="20" max="200" step="5" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <label class="flex items-center gap-2.5 cursor-pointer pt-0.5">
+                <input id="advZeroPhaseSupp" type="checkbox" checked class="w-4 h-4 shrink-0 rounded accent-purple-400" />
+                <span class="text-slate-200 leading-snug">Zero-Phase Supp. Filters</span>
+              </label>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Diffuse-field Calib.</span>
-              <select id="advDfCalib" class="lg-input w-32 px-2 py-1 text-[10.5px]">
-                <option value="Enable Calibration" selected>Enable Calibration</option>
-                <option value="Disabled">Disabled</option>
-              </select>
-            </div>
-            <label class="flex items-center justify-between gap-2 cursor-pointer">
-              <span class="text-slate-300">LF Noise Suppression</span>
-              <input id="advLfNoiseSupp" type="checkbox" checked class="w-3.5 h-3.5 rounded accent-purple-400" />
-            </label>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Suppression Cutoff (Hz)</span>
-              <input id="advSuppCutoff" type="number" value="120" min="20" max="200" step="5" class="lg-input w-20 px-2 py-1 text-right font-mono" />
-            </div>
-            <label class="flex items-center justify-between gap-2 cursor-pointer">
-              <span class="text-slate-300">Zero-Phase Supp. Filters</span>
-              <input id="advZeroPhaseSupp" type="checkbox" checked class="w-3.5 h-3.5 rounded accent-purple-400" />
-            </label>
           </div>
 
           <!-- Binaural Sim. Part 1 -->
-          <div class="space-y-2">
-            <div class="text-[10px] font-mono uppercase tracking-wider text-sky-300/80">Binaural Sim. (Calib.)</div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Early Refl. Delay (ms)</span>
-              <input id="advEarlyReflDelay" type="number" value="0.5" min="0" max="20" step="0.1" class="lg-input w-20 px-2 py-1 text-right font-mono" />
+          <div class="lg-subcard p-3.5 h-full">
+            <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-3">
+              <span class="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0"></span>
+              <span class="font-mono text-[10px] uppercase tracking-wider text-sky-300/80">Binaural Sim. (Calib.)</span>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Calibration Method</span>
-              <select id="advCalibMethod" class="lg-input w-36 px-2 py-1 text-[10.5px]">
-                <option value="Min. Phase FIR - Enhanced" selected>Min. Phase FIR - Enhanced</option>
-                <option value="Min. Phase FIR - Simple">Min. Phase FIR - Simple</option>
-                <option value="Linear Phase FIR">Linear Phase FIR (local extra)</option>
-              </select>
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Calibration Factor</span>
-              <input id="advCalibFactor" type="number" value="1.00" min="0" max="1" step="0.05" class="lg-input w-20 px-2 py-1 text-right font-mono" />
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Calib. Oct Smoothing (1/N)</span>
-              <input id="advCalibSmoothN" type="number" value="6" min="1" max="48" step="1" class="lg-input w-20 px-2 py-1 text-right font-mono" />
+            <div class="space-y-3">
+              <div>
+                <label for="advEarlyReflDelay" class="block text-slate-300/85 mb-1 leading-snug">Early Refl. Delay (ms)</label>
+                <input id="advEarlyReflDelay" type="number" value="0.5" min="0" max="20" step="0.1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <div>
+                <label for="advCalibMethod" class="block text-slate-300/85 mb-1 leading-snug">Calibration Method</label>
+                <select id="advCalibMethod" class="lg-input w-full px-2.5 py-1.5 text-[11px]">
+                  <option value="Min. Phase FIR - Enhanced" selected>Min. Phase FIR - Enhanced</option>
+                  <option value="Min. Phase FIR - Simple">Min. Phase FIR - Simple</option>
+                  <option value="Linear Phase FIR">Linear Phase FIR (local extra)</option>
+                </select>
+              </div>
+              <div>
+                <label for="advCalibFactor" class="block text-slate-300/85 mb-1 leading-snug">Calibration Factor</label>
+                <input id="advCalibFactor" type="number" value="1.00" min="0" max="1" step="0.05" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <div>
+                <label for="advCalibSmoothN" class="block text-slate-300/85 mb-1 leading-snug">Calib. Oct Smoothing (1/N)</label>
+                <input id="advCalibSmoothN" type="number" value="6" min="1" max="48" step="1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
             </div>
           </div>
 
           <!-- Binaural Sim. Part 2 & LF Extension -->
-          <div class="space-y-2">
-            <div class="text-[10px] font-mono uppercase tracking-wider text-emerald-300/80">Binaural Sim. &amp; LF Ext.</div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Calib. Low Cutoff (Hz)</span>
-              <input id="advCalibLowHz" type="number" value="10" min="5" max="200" step="1" class="lg-input w-20 px-2 py-1 text-right font-mono" />
+          <div class="lg-subcard p-3.5 h-full">
+            <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-3">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
+              <span class="font-mono text-[10px] uppercase tracking-wider text-emerald-300/80">Binaural Sim. &amp; LF Ext.</span>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Calib. High Cutoff (Hz)</span>
-              <input id="advCalibHighHz" type="number" value="19500" min="5000" max="24000" step="100" class="lg-input w-20 px-2 py-1 text-right font-mono" />
+            <div class="space-y-3">
+              <div>
+                <label for="advCalibLowHz" class="block text-slate-300/85 mb-1 leading-snug">Calib. Low Cutoff (Hz)</label>
+                <input id="advCalibLowHz" type="number" value="10" min="5" max="200" step="1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <div>
+                <label for="advCalibHighHz" class="block text-slate-300/85 mb-1 leading-snug">Calib. High Cutoff (Hz)</label>
+                <input id="advCalibHighHz" type="number" value="19500" min="5000" max="24000" step="100" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <div>
+                <label for="advTailCropDb" class="block text-slate-300/85 mb-1 leading-snug">Tail Crop Thresh. (dB)</label>
+                <input id="advTailCropDb" type="number" value="-90.0" min="-140" max="-20" step="1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <div>
+                <label for="advMaxOutLen" class="block text-slate-300/85 mb-1 leading-snug">Max. Output Len (Smp)</label>
+                <input id="advMaxOutLen" type="number" value="131072" min="1024" max="524288" step="1024" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
+              </div>
+              <label class="flex items-center gap-2.5 cursor-pointer pt-0.5">
+                <input id="advZeroPhaseLfExt" type="checkbox" checked class="w-4 h-4 shrink-0 rounded accent-emerald-400" />
+                <span class="text-slate-200 leading-snug">Zero-Phase LF Ext.</span>
+              </label>
             </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Tail Crop Thresh. (dB)</span>
-              <input id="advTailCropDb" type="number" value="-90.0" min="-140" max="-20" step="1" class="lg-input w-20 px-2 py-1 text-right font-mono" />
-            </div>
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-slate-300">Max. Output Len (Smp)</span>
-              <input id="advMaxOutLen" type="number" value="131072" min="1024" max="524288" step="1024" class="lg-input w-24 px-2 py-1 text-right font-mono" />
-            </div>
-            <label class="flex items-center justify-between gap-2 cursor-pointer">
-              <span class="text-slate-300">Zero-Phase LF Ext.</span>
-              <input id="advZeroPhaseLfExt" type="checkbox" checked class="w-3.5 h-3.5 rounded accent-emerald-400" />
-            </label>
           </div>
         </div>
       </div>
@@ -1943,41 +1969,6 @@
       <div id="apoWorkbenchContainer" class="hidden space-y-3"></div>
     </section>
 
-    <!-- Bottom Section: Exact ISO Frequency Response Readout Table -->
-    <section id="isoTableSection" data-ui-tab-panel="analyze" class="lg-panel lg-reveal lg-reveal-d5 p-5 sm:p-6">
-      <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mb-4">
-        <div>
-          <h2 id="isoMatrixTitle" class="text-base font-semibold text-white tracking-tight">Exact Calculated ISO Frequency Matrix (Simple -1 dB/oct Tilt Target)</h2>
-          <p class="text-xs text-slate-300/80 mt-0.5">
-            Evaluated directly from already-compensated IEM FR, active 15-band PEQ sections, Equalizer APO overlay, and 4ch BRIR Complex FFT.
-          </p>
-        </div>
-        <span id="tableModeTag" class="lg-pill px-3 py-1 text-xs font-mono text-slate-200 self-start">
-          1 kHz Anchor | 1/12 Oct Smoothing
-        </span>
-      </div>
-
-      <details class="ui-disclosure lg-trough rounded-2xl px-3 py-2">
-        <summary class="cursor-pointer text-xs font-semibold text-slate-200 select-none py-1">ISO frequency matrix — show exact values</summary>
-      <div class="lg-subcard overflow-x-auto rounded-2xl mt-2">
-        <table class="w-full text-left border-collapse text-xs font-mono tabular-nums">
-          <thead>
-            <tr class="bg-white/[0.04] text-slate-200 border-b border-white/10">
-              <th class="py-3 px-3.5 font-semibold">Freq</th>
-              <th class="py-3 px-3.5 font-semibold">Compensated IEM (L / R)</th>
-              <th class="py-3 px-3.5 font-semibold text-purple-200">DSP+BRIR+APO (L / R)</th>
-              <th class="py-3 px-3.5 font-semibold text-cyan-200">Final Left</th>
-              <th class="py-3 px-3.5 font-semibold text-orange-200">Final Right</th>
-              <th class="py-3 px-3.5 font-semibold text-emerald-200">Speaker Target</th>
-              <th class="py-3 px-3.5 font-semibold">Target Evaluation (L/R Avg)</th>
-            </tr>
-          </thead>
-          <tbody id="isoTableBody" class="divide-y divide-white/[0.06]"></tbody>
-        </table>
-      </div>
-      </details>
-    </section>
-
     <!-- =========================================================================
          MUSHRA BLIND LISTENING STUDIO (ITU-R BS.1534)
          ========================================================================= -->
@@ -1993,10 +1984,10 @@
             </span>
           </div>
           <h2 class="text-base sm:text-lg font-semibold text-white tracking-tight mt-2">
-            MUSHRA Blind Listening Studio &amp; Speaker-Target Finder
+            MUSHRA Blind Listening Studio
           </h2>
           <p class="text-xs text-slate-300/80 mt-0.5">
-            Generates randomized, blind-labeled spectral variations of your EffeTune preset (varying speaker-target adherence, bass warmth, midrange presence, and treble air) with timbre, peak-harshness, and spatial ratings.
+            Generates randomized, blind-labeled spectral variations of your EffeTune preset. Listen to each blind stimulus and rate it with its score slider.
           </p>
         </div>
 
@@ -2093,25 +2084,25 @@
       09 main corrections | 10 graph interaction | 11 export handlers | 12-13 audio engine/controls
       14-15 MUSHRA studio | 16-17 ASH toolset
   -->
-  <script src="js/01-targets-and-state.js"></script>
-  <script src="js/02-dsp-utilities.js"></script>
-  <script src="js/03-brir-fft-and-parsers.js"></script>
-  <script src="js/04-calculation-engine.js"></script>
-  <script src="js/05-pipeline-rendering.js"></script>
-  <script src="js/06-peq-workbench.js"></script>
-  <script src="js/07-graph-rendering.js"></script>
-  <script src="js/08-ui-wiring.js"></script>
-  <script src="js/09-main-corrections.js"></script>
-  <script src="js/10-graph-interaction.js"></script>
-  <script src="js/11-export-handlers.js"></script>
-  <script src="js/12-audio-engine.js"></script>
-  <script src="js/13-audio-controls.js"></script>
-  <script src="js/14-mushra-loudness-and-generation.js"></script>
-  <script src="js/15-mushra-audition.js"></script>
-  <script src="js/16a-ash-catalog.js"></script>
-  <script src="js/16-ash-toolset.js"></script>
-  <script src="js/17-ash-synthesis.js"></script>
-  <script src="js/18-ui-tabs.js"></script>
-  <script src="js/19-theme.js"></script>
+  <script src="js/01-targets-and-state.js?v=20261213-3"></script>
+  <script src="js/02-dsp-utilities.js?v=20261213-3"></script>
+  <script src="js/03-brir-fft-and-parsers.js?v=20261213-3"></script>
+  <script src="js/04-calculation-engine.js?v=20261213-3"></script>
+  <script src="js/05-pipeline-rendering.js?v=20261213-3"></script>
+  <script src="js/06-peq-workbench.js?v=20261213-3"></script>
+  <script src="js/07-graph-rendering.js?v=20261213-3"></script>
+  <script src="js/08-ui-wiring.js?v=20261213-3"></script>
+  <script src="js/09-main-corrections.js?v=20261213-3"></script>
+  <script src="js/10-graph-interaction.js?v=20261213-3"></script>
+  <script src="js/11-export-handlers.js?v=20261213-3"></script>
+  <script src="js/12-audio-engine.js?v=20261213-3"></script>
+  <script src="js/13-audio-controls.js?v=20261213-3"></script>
+  <script src="js/14-mushra-loudness-and-generation.js?v=20261213-3"></script>
+  <script src="js/15-mushra-audition.js?v=20261213-3"></script>
+  <script src="js/16a-ash-catalog.js?v=20261213-3"></script>
+  <script src="js/16-ash-toolset.js?v=20261213-3"></script>
+  <script src="js/17-ash-synthesis.js?v=20261213-3"></script>
+  <script src="js/18-ui-tabs.js?v=20261213-3"></script>
+  <script src="js/19-theme.js?v=20261213-3"></script>
 </body>
 </html>

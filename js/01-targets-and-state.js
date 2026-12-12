@@ -4,8 +4,17 @@
      * ============================================================================
      */
 
+    // Shaded tolerance band drawn around the selected speaker target on the
+    // graph: target +/- TARGET_BOUNDS_DB (dB).
+    const TARGET_BOUNDS_DB = 2.5;
+
     // Single-Line Speaker & Spatial Audio Preference Target Curves (1 kHz = 0.0 dB anchor)
     const SPEAKER_TARGETS = {
+      raw_notilt: {
+        id: "raw_notilt",
+        label: "Raw — No Tilt (Flat, 0 dB/oct)",
+        evalAt: () => 0.0
+      },
       tilt1db: {
         id: "tilt1db",
         label: "Simple -1 dB/oct Tilt",
@@ -154,16 +163,16 @@
     };
 
     function getActiveSpeakerTargetEvaluator() {
-      const id = state?.speakerTargetId || "tilt1db";
-      const spec = SPEAKER_TARGETS[id] || SPEAKER_TARGETS.tilt1db;
+      const id = state?.speakerTargetId || "olive_all";
+      const spec = SPEAKER_TARGETS[id] || SPEAKER_TARGETS.olive_all;
       if (spec.evalAt) return spec.evalAt;
       if (!spec._cachedEval) spec._cachedEval = createLogPchipInterpolator(spec.points);
       return spec._cachedEval;
     }
 
     function getActiveSpeakerTargetLabel() {
-      const id = state?.speakerTargetId || "tilt1db";
-      return (SPEAKER_TARGETS[id] || SPEAKER_TARGETS.tilt1db).label;
+      const id = state?.speakerTargetId || "olive_all";
+      return (SPEAKER_TARGETS[id] || SPEAKER_TARGETS.olive_all).label;
     }
 
     const UNITY_PASS_THROUGH_BASELINE = [
@@ -172,10 +181,6 @@
       { f: 1000, db: 0.0 },
       { f: 10000, db: 0.0 },
       { f: 20000, db: 0.0 }
-    ];
-
-    const ISO_TABLE_FREQS = [
-      20, 30, 50, 80, 100, 200, 400, 500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6500, 8000, 10000, 13000, 16000, 20000
     ];
 
     // Standard ISO center frequencies for initializing new 15-band PEQ slots (bands 0..14)
@@ -203,7 +208,7 @@
       iemPointsR: [...UNITY_PASS_THROUGH_BASELINE],
       iemLoaded: false,
       iemLabel: "None Loaded (0.0 dB Unity)",
-      speakerTargetId: "tilt1db",
+      speakerTargetId: "olive_all",
       anchorMode: "independent", // "independent" (Match L/R default) | "linked" | "raw"
       offsetTrimDb: 0.0,
       // Slot 2: EffeTune Preset (Empty -> null)
@@ -252,6 +257,7 @@
         preEqChain: false,
         baseIem: true,
         speakerTarget: true,
+        targetBounds: true,
         brirPaths: false,
         liveFft: true
       },

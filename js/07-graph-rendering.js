@@ -158,8 +158,33 @@
         ctx.restore();
       }
 
-      // 1. Single-Line Speaker / Spatial Target Curve
+      // 1. Single-Line Speaker / Spatial Target Curve (+ shaded +/-2.5 dB bounds,
+      //    toggled independently by the "±2.5 dB Bounds" legend button)
       if (state.visibleCurves.speakerTarget && comp.targetCurve) {
+        const boundsDb = typeof TARGET_BOUNDS_DB === "number" ? TARGET_BOUNDS_DB : 2.5;
+        if (state.visibleCurves.targetBounds !== false) {
+          ctx.save();
+          ctx.beginPath();
+          for (let i = 0; i < GRID_SIZE; i++) {
+            const x = xOfF(freqGrid[i]);
+            const y = yOfDb(comp.targetCurve[i] + boundsDb);
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          for (let i = GRID_SIZE - 1; i >= 0; i--) {
+            const x = xOfF(freqGrid[i]);
+            const y = yOfDb(comp.targetCurve[i] - boundsDb);
+            ctx.lineTo(x, y);
+          }
+          ctx.closePath();
+          ctx.fillStyle = "rgba(52, 211, 153, 0.20)";
+          ctx.fill();
+          ctx.strokeStyle = "rgba(52, 211, 153, 0.45)";
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.restore();
+        }
+
         ctx.save();
         ctx.setLineDash([7, 4]);
         ctx.strokeStyle = "rgba(52, 211, 153, 0.85)";
@@ -351,50 +376,3 @@
 
       ctx.restore();
     }
-
-    function updateIsoTable() {
-      const tbody = document.getElementById("isoTableBody");
-      const comp = state.computed;
-      if (!tbody || !comp) return;
-
-      tbody.innerHTML = ISO_TABLE_FREQS.map((tf) => {
-        let idx = 0;
-        let minD = Infinity;
-        for (let i = 0; i < GRID_SIZE; i++) {
-          const d = Math.abs(freqGrid[i] - tf);
-          if (d < minD) { minD = d; idx = i; }
-        }
-
-        const fLabel = tf >= 1000 ? `${(tf / 1000).toFixed(tf % 1000 === 0 ? 0 : 1)} kHz` : `${tf} Hz`;
-        const bL = comp.baseL[idx];
-        const bR = comp.baseR[idx];
-        const nL = comp.netDspL[idx];
-        const nR = comp.netDspR[idx];
-        const fL = comp.finalL[idx];
-        const fR = comp.finalR[idx];
-        const tgt = comp.targetCurve[idx];
-        const avg = 0.5 * (fL + fR);
-        const delta = avg - tgt;
-
-        let statusHtml = `<span class="lg-pill px-2.5 py-0.5 bg-emerald-400/18 text-emerald-200 border-emerald-300/35">On Target (${delta >= 0 ? "+" : ""}${delta.toFixed(1)} dB)</span>`;
-        if (delta > 0.5) {
-          statusHtml = `<span class="lg-pill px-2.5 py-0.5 bg-amber-400/20 text-amber-200 border-amber-300/40">+${delta.toFixed(1)} dB Above</span>`;
-        } else if (delta < -0.5) {
-          statusHtml = `<span class="lg-pill px-2.5 py-0.5 bg-sky-400/20 text-sky-200 border-sky-300/40">${delta.toFixed(1)} dB Below</span>`;
-        }
-
-        const fmt = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(1)}`;
-        return `
-          <tr class="hover:bg-white/[0.06] transition">
-            <td class="py-2.5 px-3.5 font-semibold text-white">${fLabel}</td>
-            <td class="py-2.5 px-3.5 text-slate-300/75">${fmt(bL)} / ${fmt(bR)} dB</td>
-            <td class="py-2.5 px-3.5 text-purple-200">${fmt(nL)} / ${fmt(nR)} dB</td>
-            <td class="py-2.5 px-3.5 text-cyan-200 font-semibold">${fmt(fL)} dB</td>
-            <td class="py-2.5 px-3.5 text-orange-200 font-semibold">${fmt(fR)} dB</td>
-            <td class="py-2.5 px-3.5 text-emerald-200/90">${fmt(tgt)} dB</td>
-            <td class="py-2.5 px-3.5">${statusHtml}</td>
-          </tr>
-        `;
-      }).join("");
-    }
-

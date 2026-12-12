@@ -1,6 +1,6 @@
     /**
      * ============================================================================
-     * 14. MUSHRA BLIND LISTENING STUDIO & BOUNDS-ADHERENCE FINDER (ITU-R BS.1534)
+     * 14. MUSHRA BLIND LISTENING STUDIO (ITU-R BS.1534)
      * ============================================================================
      */
     const mushraState = {
@@ -674,7 +674,6 @@
       mushraState.refCachedBuffer = null;
       mushraState.lufsMatched = false;
       mushraState.trackCache = {};
-      mushraState.predictedProfile = null;
       mushraState.stimuli = rawList.map((item, i) => ({
         key: keys[i],
         id: item.id,
@@ -682,18 +681,11 @@
         description: item.description,
         preset: item.preset,
         profile: item.profile,
-        metrics: analyzePresetMetrics(item.preset),
         lufsBeforeMatch: null,
         lufsMatchGainDb: 0.0,
         lufsAfterMatch: null,
         cachedBuffer: null,
-        score: 50,
-        timbre: "Natural",
-        vocalTag: "Organic",
-        presenceTag: "Balanced",
-        airTag: "Smooth",
-        bassTag: "Balanced",
-        spatialTag: "Natural"
+        score: 50
       }));
 
       const genBtn = document.getElementById("mushraGenerateBtn");

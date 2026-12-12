@@ -458,11 +458,14 @@
       document.getElementById("ttFreq").textContent = f >= 1000 ? `${(f / 1000).toFixed(2)} kHz` : `${f.toFixed(1)} Hz`;
 
       const fmt = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)} dB`;
+      const tgtDb = comp.targetCurve[bestIdx];
+      const boundsDb = typeof TARGET_BOUNDS_DB === "number" ? TARGET_BOUNDS_DB : 2.5;
       document.getElementById("ttRows").innerHTML = `
         <div class="flex justify-between gap-4"><span class="text-cyan-400">Final Left:</span><span class="text-white font-semibold">${fmt(comp.finalL[bestIdx])}</span></div>
         <div class="flex justify-between gap-4"><span class="text-orange-400">Final Right:</span><span class="text-white font-semibold">${fmt(comp.finalR[bestIdx])}</span></div>
         <div class="flex justify-between gap-4"><span class="text-purple-300">Net DSP+BRIR:</span><span>${fmt(comp.netDspL[bestIdx])} / ${fmt(comp.netDspR[bestIdx])}</span></div>
-        <div class="flex justify-between gap-4"><span class="text-emerald-300">${getActiveSpeakerTargetLabel()}:</span><span>${fmt(comp.targetCurve[bestIdx])}</span></div>
+        <div class="flex justify-between gap-4"><span class="text-emerald-300">${getActiveSpeakerTargetLabel()}:</span><span>${fmt(tgtDb)}</span></div>
+        ${state.visibleCurves.targetBounds !== false ? `<div class="flex justify-between gap-4"><span class="text-emerald-200/70">Target Bounds (&plusmn;${boundsDb} dB):</span><span>${fmt(tgtDb - boundsDb)} / ${fmt(tgtDb + boundsDb)}</span></div>` : ""}
       `;
       tooltip.classList.remove("hidden");
       renderCanvas();
