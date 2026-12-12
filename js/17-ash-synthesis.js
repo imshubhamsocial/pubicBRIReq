@@ -63,13 +63,25 @@
         const lfXover = parseFloat(document.getElementById("ashLfXoverSlider").value) || 0;
         const targetDirectPeakIdx = Math.round((60 / 48000) * fs);
 
+        // Upstream polarity is a single global decision per dataset
+        // (hrir_processing.get_polarity from hrtf_metadata flip_polarity,
+        // applied to the whole HRIR set at load — see fetchSelectedListenerSofa).
+        // "Auto Select" therefore applies no further per-array flip here;
+        // "Reversed" (legacy "Invert"/"Positive") flips every HRIR together
+        // so direct/room coherence is preserved.
+        const fetchFlipApplied = hasSofa && Boolean(ashState.loadedListenerSofa.catalogFlipApplied);
+        const globalFlip = directPol === "Reversed" || directPol === "Invert"
+          ? !fetchFlipApplied
+          : directPol === "Original"
+            ? fetchFlipApplied
+            : false;
         const fixPolarityAndAlign = (arr, targetPeakIdx = -1) => {
           let maxAbs = 0, peakVal = 0, peakIdx = 0;
           for (let i = 0; i < arr.length; i++) {
             const a = Math.abs(arr[i]);
             if (a > maxAbs) { maxAbs = a; peakVal = arr[i]; peakIdx = i; }
           }
-          if ((directPol === "Auto Select" && peakVal < 0) || directPol === "Invert") {
+          if (globalFlip) {
             for (let i = 0; i < arr.length; i++) arr[i] = -arr[i];
           }
           if (targetPeakIdx > 0 && peakIdx !== targetPeakIdx) {
@@ -119,9 +131,38 @@
             const raw = new Float64Array(irLen + delaySmp);
             const base = (bestIdx * nReceivers + recIdx) * irLen;
             for (let i = 0; i < irLen; i++) raw[i + delaySmp] = Number(irFlat[base + i]) || 0;
-            return resampleIrLinear(raw, sofaFs, fs);
+            return resampleIrSincAsh(raw, sofaFs, fs);
           };
           return { L: slice(earL), R: slice(earR) };
+        };
+
+        // Upstream shift_2d_impulse_response (sofa_dataset_transform):
+        // shift each ear pair together so the earliest positive peak of the
+        // 10 kHz low-passed pair lands at sample 58 (at 44.1 kHz).
+        const lpSosShift = designButterworthSosAsh(10000, fs, 8, "lp");
+        const shiftPairEarliestLpPeak = (pair) => {
+          const lpL = sosFilterAsh(pair.L, lpSosShift);
+          const lpR = sosFilterAsh(pair.R, lpSosShift);
+          let earliest = Infinity;
+          for (const arr of [lpL, lpR]) {
+            let bi = 0;
+            for (let i = 1; i < arr.length; i++) if (arr[i] > arr[bi]) bi = i;
+            if (bi < earliest) earliest = bi;
+          }
+          const targetIdx = Math.min(Math.round((58 * fs) / 44100), Math.min(pair.L.length, pair.R.length) - 1);
+          const shift = targetIdx - earliest;
+          if (!shift || !isFinite(shift)) return pair;
+          const shiftArr2 = (arr) => {
+            const out = new Float64Array(arr.length);
+            for (let i = 0; i < arr.length; i++) {
+              const srcIdx = i - shift;
+              out[i] = srcIdx >= 0 && srcIdx < arr.length ? arr[srcIdx] : 0;
+            }
+            return out;
+          };
+          pair.L = shiftArr2(pair.L);
+          pair.R = shiftArr2(pair.R);
+          return pair;
         };
 
         for (let k = 0; k < gridDirs.length; k++) {
@@ -129,6 +170,7 @@
           const pair = hasSofa ? extractSofaDir(d.azDeg, d.elDeg) : buildAnalyticalHrir(d.azDeg, d.elDeg, fs, 512);
           if (forceSym === "Mirror Left") pair.R = new Float64Array(pair.L);
           else if (forceSym === "Mirror Right") pair.L = new Float64Array(pair.R);
+          shiftPairEarliestLpPeak(pair);
           pair.L = fixPolarityAndAlign(pair.L, -1);
           pair.R = fixPolarityAndAlign(pair.R, -1);
           hrtfGrid.push(pair);
@@ -145,27 +187,14 @@
           directLeft.L = new Float64Array(directRight.R);
           directLeft.R = new Float64Array(directRight.L);
         }
-        const alignStereoPair = (pair, ipsiIsLeft) => {
-          const ipsi = ipsiIsLeft ? pair.L : pair.R;
-          let maxAbs = 0, pkIdx = 0;
-          for (let i = 0; i < ipsi.length; i++) {
-            const a = Math.abs(ipsi[i]);
-            if (a > maxAbs) { maxAbs = a; pkIdx = i; }
-          }
-          const shift = targetDirectPeakIdx - pkIdx;
-          const shiftArr = (arr) => {
-            const out = new Float64Array(Math.max(arr.length + Math.max(0, shift), targetDirectPeakIdx + 256));
-            for (let i = 0; i < arr.length; i++) {
-              const dst = i + shift;
-              if (dst >= 0 && dst < out.length) out[dst] = arr[i];
-            }
-            return fixPolarityAndAlign(out, -1);
-          };
-          pair.L = shiftArr(pair.L);
-          pair.R = shiftArr(pair.R);
-        };
-        alignStereoPair(directLeft, true);
-        alignStereoPair(directRight, false);
+        // Direct pairs get the same upstream shift_2d alignment as grid
+        // HRIRs (replaces the former absolute-peak alignment).
+        shiftPairEarliestLpPeak(directLeft);
+        shiftPairEarliestLpPeak(directRight);
+        directLeft.L = fixPolarityAndAlign(directLeft.L, -1);
+        directLeft.R = fixPolarityAndAlign(directLeft.R, -1);
+        directRight.L = fixPolarityAndAlign(directRight.L, -1);
+        directRight.R = fixPolarityAndAlign(directRight.R, -1);
 
         // Normalize HRTF set to ASH-Toolset reference level (~0.472 direct peak, -6.5 dB mono-safe headroom)
         let maxDirectPeak = 1e-6;
@@ -175,7 +204,11 @@
             if (a > maxDirectPeak) maxDirectPeak = a;
           }
         }
-        const hrtfNormScale = 0.386 / maxDirectPeak;
+        // SOFA-sourced HRIRs keep upstream absolute levels (raw SOFA is
+        // renormalized by the Stage 2 DF EQ; pre-processed ASH NPY datasets
+        // carry authoritative levels). Only the analytical fallback HRTFs
+        // get peak normalization for sane absolute levels.
+        const hrtfNormScale = hasSofa ? 1.0 : 0.386 / maxDirectPeak;
         const scaleArr = (arr, s) => { for (let i = 0; i < arr.length; i++) arr[i] *= s; };
         scaleArr(directLeft.L, hrtfNormScale);
         scaleArr(directLeft.R, hrtfNormScale);
@@ -191,9 +224,10 @@
         // listeners. ASH repo NPY datasets already have both baked in
         // (ashPreprocessed), and the analytical fallback has no measured LF.
         const hrirPreprocessed = hasSofa && Boolean(ashState.loadedListenerSofa.ashPreprocessed);
+        let hrirDfFirShared = null;
         if (hasSofa && !hrirPreprocessed) {
           await updateProg(22, "Stage 2/6: HRIR diffuse-field EQ (raw SOFA)...");
-          const hrirFftSize = 16384;
+          const hrirFftSize = 65536; // upstream CN.N_FFT
           const hrirHalf = (hrirFftSize >> 1) + 1;
           const sumDb = new Float64Array(hrirHalf);
           let dbCount = 0;
@@ -217,6 +251,7 @@
           const invMag = new Float64Array(hrirHalf);
           for (let b = 0; b < hrirHalf; b++) invMag[b] = 1.0 / Math.max(1e-12, smMag[b]);
           const hrirDfFir = buildMinPhaseFilterAsh(invMag, hrirFftSize, 1024, "enhanced");
+          hrirDfFirShared = hrirDfFir;
           const applyFirKeepLen = (holder, keyName) => {
             const src = holder[keyName];
             const conv = convolveFft(src, hrirDfFir);
@@ -292,28 +327,46 @@
         addDirect(outChannels[2], directRight.L);
         addDirect(outChannels[3], directRight.R);
 
+        // Prepared sector room IRs (ASH NPY only) retained for the
+        // integrated DF-average pseudo-BRIR grid in Stage 5.
+        let dfSectorChs = null;
         if (room.channels && room.channels[0]?.length > 0) {
           await updateProg(55, `Stage 4/6: Convolving ${room.name} WAV/NPY/SOFA with calibrated HRTFs...`);
           const erDelaySmp = Math.round((earlyReflDelayMs / 1000.0) * fs);
           const roomFs = room.fs || fs;
-          const resampledChs = [];
-          for (let c = 0; c < 4; c++) {
-            const rawCh = room.channels[c] || room.channels[0];
-            resampledChs.push(roomFs !== fs ? resampleIrLinear(rawCh, roomFs, fs) : new Float64Array(rawCh));
-          }
-          // Upstream normalize_brir_band(600-1400 Hz, first 10000 samples):
-          // single global log-mean scalar over all room measurements, then
-          // the upstream fade-out window and early-reflection delay. No
-          // additional room high-pass (upstream applies none here).
-          normalizeBrirBandAsh(resampledChs, fs, nFftUp, 600, 1400, 10000);
           const fadeWin = buildAshFadeWindow(nFftUp, roomFadeStartMs, fs);
-          for (let c = 0; c < 4; c++) {
-            const rCh = resampledChs[c];
-            const copyLen = Math.max(0, Math.min(rCh.length, roomLen - erDelaySmp));
-            for (let i = 0; i < copyLen; i++) {
-              const w = i < fadeWin.length ? fadeWin[i] : 0;
-              outChannels[c][i + erDelaySmp] += rCh[i] * w;
+          const applyFade = (ch) => {
+            const faded = new Float64Array(ch.length);
+            for (let i = 0; i < ch.length; i++) faded[i] = ch[i] * (i < fadeWin.length ? fadeWin[i] : 0);
+            return faded;
+          };
+          let mainRoomChs;
+          if (room.sectors && room.sectors.length) {
+            // Upstream normalize_brir_band over ALL sector measurements of
+            // the dataset, then fade; +-30 deg channels picked by sector.
+            const secResampled = room.sectors.map((pair) => pair.map((ch) => (roomFs !== fs ? resampleIrSincAsh(ch, roomFs, fs) : new Float64Array(ch))));
+            normalizeBrirBandAsh(secResampled.flat(), fs, nFftUp, 600, 1400, 10000);
+            dfSectorChs = secResampled.map((pair) => pair.map(applyFade));
+            const nSec = dfSectorChs.length;
+            const liS = ashRoomSectorIdx(spkAngle, nSec), riS = ashRoomSectorIdx(-spkAngle, nSec);
+            mainRoomChs = [dfSectorChs[liS][0], dfSectorChs[liS][1], dfSectorChs[riS][0], dfSectorChs[riS][1]];
+          } else {
+            const resampledChs = [];
+            for (let c = 0; c < 4; c++) {
+              const rawCh = room.channels[c] || room.channels[0];
+              resampledChs.push(roomFs !== fs ? resampleIrSincAsh(rawCh, roomFs, fs) : new Float64Array(rawCh));
             }
+            // Upstream normalize_brir_band(600-1400 Hz, first 10000 samples):
+            // single global log-mean scalar over all room measurements, then
+            // the upstream fade-out window and early-reflection delay. No
+            // additional room high-pass (upstream applies none here).
+            normalizeBrirBandAsh(resampledChs, fs, nFftUp, 600, 1400, 10000);
+            mainRoomChs = resampledChs.map(applyFade);
+          }
+          for (let c = 0; c < 4; c++) {
+            const rCh = mainRoomChs[c];
+            const copyLen = Math.max(0, Math.min(rCh.length, roomLen - erDelaySmp));
+            for (let i = 0; i < copyLen; i++) outChannels[c][i + erDelaySmp] += rCh[i];
           }
         } else if (rt60 > 0.01) {
           // 192-direction decorrelated spherical-grid FFT room convolution (corr ~0.02, zero mono ringing)
@@ -407,16 +460,19 @@
         // 50-180 Hz (upstream divides every output by this scalar; the
         // pre-division sample is retained for sub alignment, as upstream).
         const lfSamplePre = new Float64Array(outChannels[0]);
+        let avgMagBLf = 1.0;
         {
           const magB = rfftMagnitudeAsh(lfSamplePre, nFftUp);
           const fb0 = Math.floor((50 * nFftUp) / fs), fb1 = Math.floor((180 * nFftUp) / fs);
           let sumB = 0, cntB = 0;
           for (let b = fb0; b < fb1 && b < magB.length; b++) { sumB += magB[b]; cntB++; }
-          const avgMagB = cntB ? sumB / cntB : 0;
-          if (avgMagB > 0) {
-            for (let c = 0; c < 4; c++) for (let i = 0; i < outChannels[c].length; i++) outChannels[c][i] /= avgMagB;
+          avgMagBLf = cntB ? sumB / cntB : 0;
+          if (avgMagBLf > 0) {
+            for (let c = 0; c < 4; c++) for (let i = 0; i < outChannels[c].length; i++) outChannels[c][i] /= avgMagBLf;
           }
         }
+        let dfSubUp = null;
+        let dfSubActive = false;
 
         // (b) LF-extension integration with the real ASH LFR BRIRs:
         // sub_brir_align() level/polarity/shift alignment, Butterworth LP on
@@ -488,6 +544,8 @@
               subUp[c] = applyButterworthAsh(subUp[c], lfXover, fs, roomOrderCrossover, "lp", fbFiltering);
               for (let i = 0; i < nFftUp; i++) subUp[c][i] *= fadeWinSub[i];
             }
+            dfSubUp = subUp;
+            dfSubActive = true;
             for (let c = 0; c < 4; c++) {
               outChannels[c] = applyButterworthAsh(outChannels[c], lfXover, fs, roomOrderCrossover, "hp", fbFiltering);
               const subEar = subUp[c % 2];
@@ -525,12 +583,80 @@
           const dfNf = 65536;
           const dfHalf = (dfNf >> 1) + 1;
           const sumDb = new Float64Array(dfHalf);
-          for (let c = 0; c < 4; c++) {
-            const mag = rfftMagnitudeAsh(outChannels[c], dfNf);
-            for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
+          let dfDbCount = 0;
+          // Upstream calc_eq_for_brirs averages in dB over ALL processed
+          // directions/channels of the full BRIR array — not just the four
+          // +-30 deg outputs (averaging only those would wrongly flatten
+          // their directional pinna features). Reconstruct pseudo-BRIR
+          // spectra over the spherical grid: HRIR(dir)*directGain + sector
+          // room (ASH NPY rooms), scaled by the LF-division scalar, with
+          // the HP crossover and per-ear sub applied in the frequency
+          // domain (magnitude-accurate for the dB average).
+          const subFft = dfSubActive && dfSubUp ? [0, 1].map((ear) => {
+            const re = new Float64Array(dfNf), im = new Float64Array(dfNf);
+            re.set(dfSubUp[ear].subarray(0, Math.min(dfNf, dfSubUp[ear].length)));
+            computeRadix2FFT(re, im);
+            return { re, im };
+          }) : null;
+          const accumPseudo = (hrirArr, roomArr, ear, weight = 1) => {
+            const re = new Float64Array(dfNf), im = new Float64Array(dfNf);
+            const lim = Math.min(dfNf, Math.max(hrirArr.length, roomArr ? roomArr.length : 0));
+            for (let i = 0; i < lim; i++) {
+              re[i] = (hrirArr[i] || 0) * directGainLin + (roomArr ? (roomArr[i] || 0) : 0);
+            }
+            computeRadix2FFT(re, im);
+            const invAvg = avgMagBLf > 0 ? 1.0 / avgMagBLf : 1.0;
+            if (subFft) {
+              for (let k = 0; k < dfNf; k++) {
+                const bin = k <= (dfNf >> 1) ? k : dfNf - k;
+                const freq = (bin * fs) / dfNf;
+                let mask = butterworthFiltfiltMask(freq, lfXover, fs, roomOrderCrossover, "hp");
+                if (!fbFiltering) mask = Math.sqrt(butterworthFiltfiltMask(freq, lfXover, fs, roomOrderCrossover * 2, "hp"));
+                re[k] = re[k] * invAvg * mask + subFft[ear].re[k];
+                im[k] = im[k] * invAvg * mask + subFft[ear].im[k];
+              }
+            } else if (invAvg !== 1.0) {
+              for (let k = 0; k < dfNf; k++) { re[k] *= invAvg; im[k] *= invAvg; }
+            }
+            for (let b = 0; b < dfHalf; b++) sumDb[b] += weight * 20.0 * Math.log10(Math.max(Math.hypot(re[b], im[b]), 1e-12));
+            dfDbCount += weight;
+          };
+          const nSecDf = dfSectorChs ? dfSectorChs.length : 0;
+          // Upstream process set (spatial_res 0, variant 0): elevations
+          // -60..60 step 15 deg, all azimuths step 5 deg. Reweight the
+          // fibonacci grid so each elevation band carries equal total
+          // weight, matching that elevation-uniform average.
+          const dfElevBands = [-60, -45, -30, -15, 0, 15, 30, 45, 60];
+          const bandCounts = new Array(dfElevBands.length).fill(0);
+          const dirBand = gridDirs.map((d) => {
+            let best = -1, bd = Infinity;
+            for (let bi = 0; bi < dfElevBands.length; bi++) {
+              const dd = Math.abs(d.elDeg - dfElevBands[bi]);
+              if (dd < bd) { bd = dd; best = bi; }
+            }
+            if (bd <= 7.5) bandCounts[best]++;
+            return bd <= 7.5 ? best : -1;
+          });
+          for (let k = 0; k < hrtfGrid.length; k++) {
+            const bi = dirBand[k];
+            if (bi < 0) continue;
+            const wBand = 72 / Math.max(1, bandCounts[bi]);
+            const dAz = gridDirs[k].azDeg;
+            const az360 = dAz < 0 ? dAz + 360 : dAz;
+            const sec = nSecDf ? ashRoomSectorIdx(az360, nSecDf) : -1;
+            accumPseudo(hrtfGrid[k].L, sec >= 0 ? dfSectorChs[sec][0] : null, 0, wBand);
+            accumPseudo(hrtfGrid[k].R, sec >= 0 ? dfSectorChs[sec][1] : null, 1, wBand);
+            if (k % 32 === 31) await yieldUi();
+          }
+          if (dfDbCount < 2) {
+            for (let c = 0; c < 4; c++) {
+              const mag = rfftMagnitudeAsh(outChannels[c], dfNf);
+              for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
+            }
+            dfDbCount = 4;
           }
           const avgDb = new Float64Array(dfHalf);
-          for (let b = 0; b < dfHalf; b++) avgDb[b] = sumDb[b] / 4.0;
+          for (let b = 0; b < dfHalf; b++) avgDb[b] = sumDb[b] / Math.max(1, dfDbCount);
           const sortedDb = Float64Array.from(avgDb).sort();
           const medianDb = sortedDb[dfHalf >> 1];
           for (let b = 0; b < dfHalf; b++) avgDb[b] = Math.min(medianDb + 40.0, Math.max(medianDb - 20.0, avgDb[b]));
@@ -574,21 +700,114 @@
           }
         }
 
-        // Stage 6 (upstream crop/finalise): crop to the pre-EQ crop length.
-        // Upstream applies no peak normalization (commented out); only an
-        // anti-clip guard for peaks above unity remains here.
+        // Stage 6 (upstream crop/finalise + brir_export scaling): crop to
+        // the pre-EQ crop length, then apply the upstream export gain
+        // reduction_gain / max_amp over the whole generated array, with
+        // reduction_gain_db = (DIRECT_GAIN_MAX(10) - directGainDb) * -1/2.
+        // (Upstream max_amp spans all directions; here the four true-stereo
+        // channels, whose ipsilateral peaks approach the global maximum.)
         await updateProg(94, `Stage 6/6: Cropping tail (${tailCropDb} dB) & analyzing 4ch BRIR...`);
         let peakGlobal = 1e-12;
         for (let c = 0; c < 4; c++) {
-          for (let i = 0; i < roomLen; i++) {
+          for (let i = 0; i < outChannels[c].length; i++) {
             const a = Math.abs(outChannels[c][i]);
             if (a > peakGlobal) peakGlobal = a;
           }
         }
-        if (peakGlobal > 1.0) {
-          const safeScale = 1.0 / peakGlobal;
-          for (let c = 0; c < 4; c++) for (let i = 0; i < roomLen; i++) outChannels[c][i] *= safeScale;
+        // Upstream max_amp spans ALL processed directions, where side
+        // directions at elev ~+-30 deg peak well above the +-30 deg stereo
+        // channels. Estimate it from time-domain pseudo-BRIR peaks over the
+        // spherical grid (HRIR*{#directGain} + sector room, LF-division
+        // scalar, per-ear sub; HP/EQ FIRs neglected — peak estimate only).
+        {
+          const invAvg6 = avgMagBLf > 0 ? 1.0 / avgMagBLf : 1.0;
+          const nSec6 = dfSectorChs ? dfSectorChs.length : 0;
+          const outPeakPre = peakGlobal;
+          const peakCandidates = [];
+          const pseudoPeak = (hrirArr, roomArr, ear) => {
+            const lim = Math.min(roomLen, Math.max(hrirArr.length, roomArr ? roomArr.length : 0, dfSubActive && dfSubUp ? dfSubUp[ear].length : 0));
+            let pk = 0;
+            for (let i = 0; i < lim; i++) {
+              const v = ((hrirArr[i] || 0) * directGainLin + (roomArr ? (roomArr[i] || 0) : 0)) * invAvg6 + (dfSubActive && dfSubUp ? (dfSubUp[ear][i] || 0) : 0);
+              const a = Math.abs(v);
+              if (a > pk) pk = a;
+            }
+            peakCandidates.push({ pk, hrirArr, roomArr, ear });
+            return pk;
+          };
+          for (let k = 0; k < hrtfGrid.length; k++) {
+            const dAz = gridDirs[k].azDeg;
+            const az360 = dAz < 0 ? dAz + 360 : dAz;
+            const sec = nSec6 ? ashRoomSectorIdx(az360, nSec6) : -1;
+            pseudoPeak(hrtfGrid[k].L, sec >= 0 ? dfSectorChs[sec][0] : null, 0, false);
+            pseudoPeak(hrtfGrid[k].R, sec >= 0 ? dfSectorChs[sec][1] : null, 1, false);
+          }
+          const liS6 = nSec6 ? ashRoomSectorIdx(spkAngle, nSec6) : -1;
+          const riS6 = nSec6 ? ashRoomSectorIdx(-spkAngle, nSec6) : -1;
+          pseudoPeak(directLeft.L, liS6 >= 0 ? dfSectorChs[liS6][0] : null, 0, true);
+          pseudoPeak(directLeft.R, liS6 >= 0 ? dfSectorChs[liS6][1] : null, 1, true);
+          pseudoPeak(directRight.L, riS6 >= 0 ? dfSectorChs[riS6][0] : null, 0, true);
+          pseudoPeak(directRight.R, riS6 >= 0 ? dfSectorChs[riS6][1] : null, 1, true);
+          // Denser sampling of the likely global-peak region (upstream
+          // process elevations x azimuths step 5 deg) for max_amp.
+          {
+            const extraElevs = [-30, -15, 0, 15, 30];
+            for (const el of extraElevs) {
+              for (let az = 0; az < 360; az += 5) {
+                const azSigned = az > 180 ? az - 360 : az;
+                let pair;
+                try {
+                  pair = hasSofa ? extractSofaDir(azSigned, el) : buildAnalyticalHrir(azSigned, el, fs, 512);
+                } catch (_) { continue; }
+                shiftPairEarliestLpPeak(pair);
+                pair.L = fixPolarityAndAlign(pair.L, -1);
+                pair.R = fixPolarityAndAlign(pair.R, -1);
+                if (hasSofa && !hrirPreprocessed && hrirDfFirShared) {
+                  for (const keyName of ["L", "R"]) {
+                    const conv = convolveFft(pair[keyName], hrirDfFirShared);
+                    const kept = new Float64Array(pair[keyName].length);
+                    kept.set(conv.subarray(0, Math.min(pair[keyName].length, conv.length)));
+                    pair[keyName] = kept;
+                  }
+                  if (lfNoiseSupp) {
+                    pair.L = applyButterworthAsh(pair.L, suppCutoffHz, fs, 9, "hp", zeroPhaseSupp);
+                    pair.R = applyButterworthAsh(pair.R, suppCutoffHz, fs, 9, "hp", zeroPhaseSupp);
+                  }
+                }
+                const secX = nSec6 ? ashRoomSectorIdx(az, nSec6) : -1;
+                pseudoPeak(pair.L, secX >= 0 ? dfSectorChs[secX][0] : null, 0, false);
+                pseudoPeak(pair.R, secX >= 0 ? dfSectorChs[secX][1] : null, 1, false);
+              }
+              await yieldUi();
+            }
+          }
+          // Refine the estimate exactly for the strongest candidates:
+          // build their pseudo-BRIR series and convolve with the actual EQ
+          // FIR chain, then take the true peak (HP crossover neglected in
+          // the pseudo series — negligible for peak estimation).
+          peakCandidates.sort((a, b) => b.pk - a.pk);
+          for (const cand of peakCandidates.slice(0, 16)) {
+            const lim = Math.min(roomLen, Math.max(cand.hrirArr.length, cand.roomArr ? cand.roomArr.length : 0, dfSubActive && dfSubUp ? dfSubUp[cand.ear].length : 0));
+            const series = new Float64Array(lim);
+            for (let i = 0; i < lim; i++) {
+              series[i] = ((cand.hrirArr[i] || 0) * directGainLin + (cand.roomArr ? (cand.roomArr[i] || 0) : 0)) * invAvg6 + (dfSubActive && dfSubUp ? (dfSubUp[cand.ear][i] || 0) : 0);
+            }
+            const hpSeries = dfSubActive ? applyButterworthAsh(series, lfXover, fs, roomOrderCrossover, "hp", fbFiltering) : series;
+            const conv = convolveFft(hpSeries, eqFilter);
+            const convLim = Math.min(roomLen, conv.length);
+            for (let i = 0; i < convLim; i++) {
+              const a = Math.abs(conv[i]);
+              if (a > peakGlobal) peakGlobal = a;
+            }
+          }
+          if (outPeakPre > peakGlobal) peakGlobal = outPeakPre;
+          state.brirExportScale = Math.pow(10.0, (((10 - directGainDb) * -0.5)) / 20.0) / peakGlobal;
+          state.brirMaxAmpEst = peakGlobal;
+          state.brirAvgMagBLf = avgMagBLf;
         }
+        const reductionGain = Math.pow(10.0, (((10 - directGainDb) * -0.5)) / 20.0);
+        const exportScale = reductionGain / peakGlobal;
+        for (let c = 0; c < 4; c++) for (let i = 0; i < outChannels[c].length; i++) outChannels[c][i] *= exportScale;
         const finalLen = Math.max(1, Math.min(roomLen, ashCropSamples));
         const trimmedChannels = outChannels.map((ch) => ch.slice(0, finalLen));
 

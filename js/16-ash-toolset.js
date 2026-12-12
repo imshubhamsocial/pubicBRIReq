@@ -240,11 +240,40 @@
         return Math.min(nSrc - 1, Math.floor(a / nearest));
       };
       const li = pickIdx(30), ri = pickIdx(-30);
+      const sectors = [];
+      for (let si = 0; si < nSrc; si++) sectors.push([extract(si, 0), extract(si, Math.min(1, nCh - 1))]);
       return {
         fs: 44100,
         numFrames: N,
-        fourCh: [extract(li, 0), extract(li, 1), extract(ri, 0), extract(ri, 1)]
+        fourCh: [extract(li, 0), extract(li, 1), extract(ri, 0), extract(ri, 1)],
+        sectors,
+        sectorPickIdx: pickIdx
       };
+    }
+
+    // Upstream reverb-sector index for an azimuth (see npyRoomToFourCh).
+    function ashRoomSectorIdx(azDeg, nSrc) {
+      const az = ((azDeg % 360) + 360) % 360;
+      if (nSrc === 7) {
+        if (az < 15 || az > 345) return 0;
+        if (az < 60) return 1;
+        if (az < 120) return 2;
+        if (az < 180) return 3;
+        if (az <= 240) return 4;
+        if (az <= 300) return 5;
+        return 6;
+      }
+      if (nSrc === 5) {
+        if (az < 15 || az > 345) return 0;
+        if (az < 120) return 1;
+        if (az < 180) return 2;
+        if (az <= 240) return 3;
+        return 4;
+      }
+      const nearest = Math.max(1, 360 / Math.max(1, nSrc));
+      let a = Math.round(az / nearest) * nearest;
+      if (a >= 360) a = 0;
+      return Math.min(nSrc - 1, Math.floor(a / nearest));
     }
 
     async function ensureH5WasmLoaded() {
@@ -602,7 +631,7 @@
             if (url.toLowerCase().endsWith(".npy")) {
               const npy = parseNpyArrayBuffer(buf);
               const roomNpy = npyRoomToFourCh(npy);
-              ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true };
+              ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null };
               pill.textContent = `ASH NPY (${roomNpy.numFrames} smp)`;
               showToast(`Fetched ASH-Toolset room: ${sp.name}`, "success");
               return;
@@ -666,6 +695,7 @@
             : await parseSofaArrayBuffer(buf, listener.name);
           if (listener.flipPolarity && sofa.irFlat) {
             for (let i = 0; i < sofa.irFlat.length; i++) sofa.irFlat[i] = -sofa.irFlat[i];
+            sofa.catalogFlipApplied = true;
           }
           sofa.ashPreprocessed = cand.kind === "npy";
           ashState.loadedListenerSofa = sofa;
@@ -946,12 +976,13 @@
       return sections;
     }
 
-    // scipy.signal.sosfilt equivalent (zero initial state, DF2T per section).
-    function sosFilterAsh(arr, sosSections) {
+    // scipy.signal.sosfilt equivalent (DF2T per section, optional zi state).
+    function sosFilterAsh(arr, sosSections, zis = null) {
       let x = new Float64Array(arr);
-      for (const s of sosSections) {
+      for (let si = 0; si < sosSections.length; si++) {
+        const s = sosSections[si];
         const y = new Float64Array(x.length);
-        let z1 = 0, z2 = 0;
+        let z1 = zis ? zis[si].z1 : 0, z2 = zis ? zis[si].z2 : 0;
         for (let i = 0; i < x.length; i++) {
           const inS = x[i];
           const outS = s.b0 * inS + z1;
@@ -962,6 +993,38 @@
         x = y;
       }
       return x;
+    }
+
+    // scipy.signal.sosfilt_zi equivalent: per-section steady-state DF2T
+    // state for a constant input x0 (cascade DC gains propagate sectionwise).
+    function sosZiSteadyStateAsh(sosSections, x0) {
+      const zis = [];
+      let u = x0;
+      for (const s of sosSections) {
+        const gSection = (s.b0 + s.b1 + s.b2) / (1.0 + s.a1 + s.a2);
+        const out = u * gSection;
+        zis.push({ z1: out - s.b0 * u, z2: s.b2 * u - s.a2 * out });
+        u = out;
+      }
+      return zis;
+    }
+
+    // scipy.signal.sosfiltfilt equivalent (padtype='even', Gustafsson zi).
+    function sosFiltfiltAsh(arr, sosSections) {
+      const n = arr.length;
+      if (n <= 1 || !sosSections.length) return new Float64Array(arr);
+      const padlen = Math.min(20000, n - 1);
+      const xp = new Float64Array(n + 2 * padlen);
+      xp.set(arr, padlen);
+      // scipy even_ext: plain mirror about the edge samples (no 2*x0 offset):
+      // left = x[padlen], x[padlen-1], ..., x[1]; right = x[n-2], ..., x[n-1-padlen].
+      for (let j = 0; j < padlen; j++) xp[j] = arr[padlen - j];
+      for (let j = 0; j < padlen; j++) xp[padlen + n + j] = arr[n - 2 - j];
+      let y = sosFilterAsh(xp, sosSections, sosZiSteadyStateAsh(sosSections, xp[0]));
+      y.reverse();
+      y = sosFilterAsh(y, sosSections, sosZiSteadyStateAsh(sosSections, y[0]));
+      y.reverse();
+      return y.slice(padlen, padlen + n);
     }
 
     // Zero-phase (filtfilt) Butterworth magnitude: |H|^2 of a Butterworth whose
@@ -995,10 +1058,14 @@
       return re.slice(padLen, padLen + len);
     }
 
-    // Upstream get_filter_sos + apply_sos_filter dispatch.
+    // Upstream get_filter_sos + apply_sos_filter dispatch. Zero-phase uses
+    // true sosfiltfilt (order halved first, as upstream get_filter_sos does).
     function applyButterworthAsh(arr, cutoff, fs, order, bType, zeroPhase) {
       if (!(cutoff >= 8)) return new Float64Array(arr);
-      if (zeroPhase) return applyButterworthZeroPhaseAsh(arr, cutoff, fs, order, bType);
+      if (zeroPhase) {
+        const effOrder = Math.max(1, Math.floor(order / 2));
+        return sosFiltfiltAsh(arr, designButterworthSosAsh(cutoff, fs, effOrder, bType));
+      }
       return sosFilterAsh(arr, designButterworthSosAsh(cutoff, fs, order, bType));
     }
 
@@ -1108,7 +1175,7 @@
       const off = rowIdx * rowLen;
       const row = new Float64Array(rowLen);
       for (let i = 0; i < rowLen; i++) row[i] = Number(npyArr.values[off + i]) || 0;
-      return fs !== 44100 ? resampleIrLinear(row, 44100, fs) : row;
+      return fs !== 44100 ? resampleIrSincAsh(row, 44100, fs) : row;
     }
 
     async function fetchAshEqFir(kind, key, fs) {
@@ -1150,7 +1217,7 @@
           for (let i = 0; i < perCh; i++) row[i] = Number(m.values[c * perCh + i]) || 0;
           return row;
         });
-        return fs !== 44100 ? chs.map((r) => resampleIrLinear(r, 44100, fs)) : chs;
+        return fs !== 44100 ? chs.map((r) => resampleIrSincAsh(r, 44100, fs)) : chs;
       } catch (err) {
         console.warn(`ASH LF BRIR fetch failed (${key}):`, err);
         return null;
@@ -1205,11 +1272,60 @@
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const row = parseMonoWavFir(await res.arrayBuffer());
         if (!row) return new Float64Array([1.0]);
-        return fs !== 44100 ? resampleIrLinear(row, 44100, fs) : row;
+        return fs !== 44100 ? resampleIrSincAsh(row, 44100, fs) : row;
       } catch (err) {
         console.warn("ASH headphone roll-off compensation fetch failed:", err);
         return new Float64Array([1.0]);
       }
+    }
+
+    // Windowed-sinc resampling (Kaiser beta=5, 32-tap half-width), matching
+    // scipy.signal.resample_poly quality closely enough that HF magnitude
+    // response is flat to ~20 kHz (linear interpolation loses ~4 dB @16 kHz
+    // on 44.1->48 kHz paths). Used for HRIR/room/LF/EQ-FIR rate conversion.
+    function resampleIrSincAsh(ir, srcFs, dstFs) {
+      if (!ir || srcFs === dstFs) return ir ? new Float64Array(ir) : new Float64Array(256);
+      const ratio = dstFs / srcFs;
+      const outLen = Math.max(1, Math.round(ir.length * ratio));
+      const out = new Float64Array(outLen);
+      const fx = Math.min(1, srcFs / dstFs); // anti-alias cutoff (relative)
+      const beta = 5.0;
+      const i0beta = (() => {
+        // I0(beta) via series (beta=5: converges quickly)
+        let sum = 1, term = 1;
+        for (let k = 1; k < 40; k++) {
+          term *= (beta * beta / 4) / (k * k);
+          sum += term;
+          if (term < sum * 1e-15) break;
+        }
+        return sum;
+      })();
+      const i0 = (x) => {
+        let sum = 1, term = 1;
+        const x24 = (x * x) / 4;
+        for (let k = 1; k < 40; k++) {
+          term *= x24 / (k * k);
+          sum += term;
+          if (term < sum * 1e-15) break;
+        }
+        return sum;
+      };
+      const halfWidth = 32 / fx; // in input-sample units
+      for (let i = 0; i < outLen; i++) {
+        const t = i / ratio;
+        const n0 = Math.max(0, Math.ceil(t - halfWidth));
+        const n1 = Math.min(ir.length - 1, Math.floor(t + halfWidth));
+        let acc = 0;
+        for (let n = n0; n <= n1; n++) {
+          const u = (t - n) * fx;
+          const sinc = Math.abs(u) < 1e-12 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u);
+          const wArg = Math.abs(t - n) / halfWidth;
+          const kw = wArg >= 1 ? 0 : i0(beta * Math.sqrt(Math.max(0, 1 - wArg * wArg))) / i0beta;
+          acc += (ir[n] || 0) * sinc * kw;
+        }
+        out[i] = acc * fx;
+      }
+      return out;
     }
 
     function resampleIrLinear(ir, srcFs, dstFs) {
