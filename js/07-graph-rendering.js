@@ -22,14 +22,55 @@
       ctx.save();
       ctx.scale(dpr, dpr);
 
+      // Theme-aware palette (dark = original colours; light = white plot,
+      // slate grid/axes, 600-level curve colours for contrast on white).
+      const isLight = document.documentElement.getAttribute("data-theme") === "light";
+      const P = isLight ? {
+        bg: ["#ffffff", "#f8fafc", "#eef2f6"],
+        zoneBg: ["rgba(2, 132, 199, 0.10)", "rgba(100, 116, 139, 0.10)", "rgba(234, 88, 12, 0.10)", "rgba(219, 39, 119, 0.08)"],
+        zoneFg: ["#0369a1", "#475569", "#c2410c", "#be185d"],
+        gridMajor: "rgba(100, 116, 139, 0.30)", gridMinor: "rgba(100, 116, 139, 0.13)",
+        zeroLine: "rgba(71, 85, 105, 0.5)",
+        axisText: "#475569", border: "rgba(15, 23, 42, 0.28)",
+        boundsFill: "rgba(16, 185, 129, 0.16)", boundsStroke: "rgba(5, 150, 105, 0.5)", target: "rgba(5, 150, 105, 0.95)",
+        live: ["rgba(2, 132, 199, 0.20)", "rgba(2, 132, 199, 0.08)", "rgba(2, 132, 199, 0.02)"], liveStroke: "rgba(100, 116, 139, 0.4)",
+        brirLL: "rgba(219, 39, 119, 0.75)", brirRR: "rgba(225, 29, 72, 0.75)", brirLR: "rgba(147, 51, 234, 0.6)", brirRL: "rgba(79, 70, 229, 0.6)",
+        base: "rgba(100, 116, 139, 0.9)", preApo: "rgba(217, 119, 6, 0.95)",
+        netL: "rgba(147, 51, 234, 0.95)", netR: "rgba(192, 38, 211, 0.95)",
+        finalLGlow: "rgba(2, 132, 199, 0.18)", finalL: "#0284c7",
+        finalRGlow: "rgba(234, 88, 12, 0.18)", finalR: "#ea580c",
+        bandFill: "rgba(147, 51, 234, 0.15)", bandStroke: "rgba(147, 51, 234, 0.85)",
+        handleFill: "rgba(147, 51, 234, 0.9)", handleFocus: "#a855f7",
+        badgeBg: "rgba(255, 255, 255, 0.97)", badgeStroke: "rgba(147, 51, 234, 0.8)", badgeText: "#581c87",
+        hoverLine: "rgba(71, 85, 105, 0.45)", dotL: "#0891b2", dotR: "#ea580c"
+      } : {
+        bg: ["#0a1224", "#050916", "#03060f"],
+        zoneBg: ["rgba(56, 189, 248, 0.08)", "rgba(148, 163, 184, 0.07)", "rgba(251, 146, 60, 0.11)", "rgba(244, 114, 182, 0.08)"],
+        zoneFg: ["#7dd3fc", "#cbd5e1", "#fdba74", "#f9a8d4"],
+        gridMajor: "rgba(148, 163, 184, 0.22)", gridMinor: "rgba(148, 163, 184, 0.08)",
+        zeroLine: "rgba(226, 232, 240, 0.35)",
+        axisText: "#94a3b8", border: "rgba(255, 255, 255, 0.16)",
+        boundsFill: "rgba(52, 211, 153, 0.20)", boundsStroke: "rgba(52, 211, 153, 0.45)", target: "rgba(52, 211, 153, 0.85)",
+        live: ["rgba(125, 211, 252, 0.14)", "rgba(125, 211, 252, 0.06)", "rgba(125, 211, 252, 0.01)"], liveStroke: "rgba(148, 163, 184, 0.24)",
+        brirLL: "rgba(244, 114, 182, 0.65)", brirRR: "rgba(251, 113, 133, 0.65)", brirLR: "rgba(192, 132, 252, 0.45)", brirRL: "rgba(129, 140, 248, 0.45)",
+        base: "rgba(148, 163, 184, 0.75)", preApo: "rgba(251, 191, 36, 0.85)",
+        netL: "rgba(192, 132, 252, 0.85)", netR: "rgba(232, 121, 249, 0.85)",
+        finalLGlow: "rgba(56, 189, 248, 0.24)", finalL: "#38bdf8",
+        finalRGlow: "rgba(251, 146, 60, 0.24)", finalR: "#fb923c",
+        bandFill: "rgba(192, 132, 252, 0.16)", bandStroke: "rgba(216, 180, 254, 0.75)",
+        handleFill: "rgba(192, 132, 252, 0.85)", handleFocus: "#d8b4fe",
+        badgeBg: "rgba(15, 23, 42, 0.94)", badgeStroke: "rgba(192, 132, 252, 0.75)", badgeText: "#f3e8ff",
+        hoverLine: "rgba(226, 232, 240, 0.4)", dotL: "#22d3ee", dotR: "#fb923c"
+      };
+
       const pad = { top: 28, right: 20, bottom: 36, left: 54 };
       const plotW = Math.max(50, width - pad.left - pad.right);
       const plotH = Math.max(50, height - pad.top - pad.bottom);
 
       const bgGrad = ctx.createRadialGradient(width * 0.22, height * 0.14, 10, width * 0.5, height * 0.5, width * 0.85);
-      bgGrad.addColorStop(0, "#0a1224");
-      bgGrad.addColorStop(0.55, "#050916");
-      bgGrad.addColorStop(1, "#03060f");
+      bgGrad.addColorStop(0, P.bg[0]);
+      bgGrad.addColorStop(0.55, P.bg[1]);
+      bgGrad.addColorStop(1, P.bg[2]);
       ctx.fillStyle = bgGrad;
       ctx.fillRect(0, 0, width, height);
 
@@ -40,10 +81,10 @@
 
       // Top Acoustic Region Strip (Bass, Midrange, Ear Gain, Treble)
       const zones = [
-        { label: "BASS", f0: 20, f1: 200, bg: "rgba(56, 189, 248, 0.08)", fg: "#7dd3fc" },
-        { label: "MIDRANGE", f0: 200, f1: 2000, bg: "rgba(148, 163, 184, 0.07)", fg: "#cbd5e1" },
-        { label: "EAR GAIN", f0: 2000, f1: 4000, bg: "rgba(251, 146, 60, 0.11)", fg: "#fdba74" },
-        { label: "TREBLE", f0: 4000, f1: 20000, bg: "rgba(244, 114, 182, 0.08)", fg: "#f9a8d4" }
+        { label: "BASS", f0: 20, f1: 200, bg: P.zoneBg[0], fg: P.zoneFg[0] },
+        { label: "MIDRANGE", f0: 200, f1: 2000, bg: P.zoneBg[1], fg: P.zoneFg[1] },
+        { label: "EAR GAIN", f0: 2000, f1: 4000, bg: P.zoneBg[2], fg: P.zoneFg[2] },
+        { label: "TREBLE", f0: 4000, f1: 20000, bg: P.zoneBg[3], fg: P.zoneFg[3] }
       ];
       ctx.font = "600 9px 'JetBrains Mono', monospace";
       ctx.textAlign = "center";
@@ -77,7 +118,7 @@
       for (const gf of gridFreqs) {
         if (gf < state.fMin || gf > state.fMax) continue;
         const x = xOfF(gf);
-        ctx.strokeStyle = majorFreqs.has(gf) ? "rgba(148, 163, 184, 0.22)" : "rgba(148, 163, 184, 0.08)";
+        ctx.strokeStyle = majorFreqs.has(gf) ? P.gridMajor : P.gridMinor;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(x, pad.top);
@@ -90,7 +131,7 @@
       const firstDb = Math.ceil(state.yMin / dbStep) * dbStep;
       for (let db = firstDb; db <= state.yMax; db += dbStep) {
         const y = yOfDb(db);
-        ctx.strokeStyle = Math.abs(db) < 1e-6 ? "rgba(226, 232, 240, 0.35)" : "rgba(148, 163, 184, 0.12)";
+        ctx.strokeStyle = Math.abs(db) < 1e-6 ? P.zeroLine : P.gridMinor;
         ctx.lineWidth = Math.abs(db) < 1e-6 ? 1.25 : 1;
         ctx.beginPath();
         ctx.moveTo(pad.left, y);
@@ -134,9 +175,9 @@
           ctx.lineTo(lastX, baseBottomY);
           ctx.closePath();
           const grad = ctx.createLinearGradient(0, pad.top, 0, baseBottomY);
-          grad.addColorStop(0.0, "rgba(125, 211, 252, 0.14)");
-          grad.addColorStop(0.55, "rgba(125, 211, 252, 0.06)");
-          grad.addColorStop(1.0, "rgba(125, 211, 252, 0.01)");
+          grad.addColorStop(0.0, P.live[0]);
+          grad.addColorStop(0.55, P.live[1]);
+          grad.addColorStop(1.0, P.live[2]);
           ctx.fillStyle = grad;
           ctx.fill();
 
@@ -151,7 +192,7 @@
             if (!strokeStarted) { ctx.moveTo(x, y); strokeStarted = true; }
             else ctx.lineTo(x, y);
           }
-          ctx.strokeStyle = "rgba(148, 163, 184, 0.24)";
+          ctx.strokeStyle = P.liveStroke;
           ctx.lineWidth = 1.1;
           ctx.stroke();
         }
@@ -177,9 +218,9 @@
             ctx.lineTo(x, y);
           }
           ctx.closePath();
-          ctx.fillStyle = "rgba(52, 211, 153, 0.20)";
+          ctx.fillStyle = P.boundsFill;
           ctx.fill();
-          ctx.strokeStyle = "rgba(52, 211, 153, 0.45)";
+          ctx.strokeStyle = P.boundsStroke;
           ctx.lineWidth = 1;
           ctx.stroke();
           ctx.restore();
@@ -187,7 +228,7 @@
 
         ctx.save();
         ctx.setLineDash([7, 4]);
-        ctx.strokeStyle = "rgba(52, 211, 153, 0.85)";
+        ctx.strokeStyle = P.target;
         ctx.lineWidth = 2.0;
         ctx.beginPath();
         for (let i = 0; i < GRID_SIZE; i++) {
@@ -219,36 +260,36 @@
 
       // 3. Optional 4ch BRIR Paths
       if (state.visibleCurves.brirPaths && comp.brirPaths) {
-        drawPolyline(comp.brirPaths.LL, "rgba(244, 114, 182, 0.65)", 1.2);
-        drawPolyline(comp.brirPaths.RR, "rgba(251, 113, 133, 0.65)", 1.2, [3, 3]);
-        drawPolyline(comp.brirPaths.LR, "rgba(192, 132, 252, 0.45)", 1.0);
-        drawPolyline(comp.brirPaths.RL, "rgba(129, 140, 248, 0.45)", 1.0, [2, 2]);
+        drawPolyline(comp.brirPaths.LL, P.brirLL, 1.2);
+        drawPolyline(comp.brirPaths.RR, P.brirRR, 1.2, [3, 3]);
+        drawPolyline(comp.brirPaths.LR, P.brirLR, 1.0);
+        drawPolyline(comp.brirPaths.RL, P.brirRL, 1.0, [2, 2]);
       }
 
       // 4. Base Compensated IEM FR
       if (state.visibleCurves.baseIem && state.iemLoaded) {
-        drawPolyline(comp.baseR, "rgba(148, 163, 184, 0.75)", 1.5, [3, 3]);
+        drawPolyline(comp.baseR, P.base, 1.5, [3, 3]);
       }
 
       // 5. Pre-APO Chain
       if (state.visibleCurves.preEqChain) {
-        drawPolyline(comp.preApoR, "rgba(251, 191, 36, 0.85)", 1.6, [6, 4]);
+        drawPolyline(comp.preApoR, P.preApo, 1.6, [6, 4]);
       }
 
       // 6. Net EQ + DSP Delta Curve
       if (state.visibleCurves.netEqCurve) {
-        drawPolyline(comp.netDspL, "rgba(192, 132, 252, 0.85)", 1.6);
-        drawPolyline(comp.netDspR, "rgba(232, 121, 249, 0.85)", 1.6, [4, 3]);
+        drawPolyline(comp.netDspL, P.netL, 1.6);
+        drawPolyline(comp.netDspR, P.netR, 1.6, [4, 3]);
       }
 
       // 7. Primary Final Left (Cyan) & Final Right (Orange) — crisp GPU-friendly strokes
       if (state.visibleCurves.leftFinal) {
-        drawPolyline(comp.finalL, "rgba(56, 189, 248, 0.24)", 5.2);
-        drawPolyline(comp.finalL, "#38bdf8", 2.35);
+        drawPolyline(comp.finalL, P.finalLGlow, 5.2);
+        drawPolyline(comp.finalL, P.finalL, 2.35);
       }
       if (state.visibleCurves.rightFinal) {
-        drawPolyline(comp.finalR, "rgba(251, 146, 60, 0.24)", 5.2);
-        drawPolyline(comp.finalR, "#fb923c", 2.35);
+        drawPolyline(comp.finalR, P.finalRGlow, 5.2);
+        drawPolyline(comp.finalR, P.finalR, 2.35);
       }
 
       // 8. Active / Hovered Main Corrections Band Preview Curve & Interactive Handles
@@ -270,9 +311,9 @@
           }
           ctx.lineTo(xOfF(freqGrid[GRID_SIZE - 1]), zeroY);
           ctx.closePath();
-          ctx.fillStyle = "rgba(192, 132, 252, 0.16)";
+          ctx.fillStyle = P.bandFill;
           ctx.fill();
-          ctx.strokeStyle = "rgba(216, 180, 254, 0.75)";
+          ctx.strokeStyle = P.bandStroke;
           ctx.lineWidth = 1.5;
           ctx.setLineDash([4, 3]);
           ctx.beginPath();
@@ -294,7 +335,7 @@
           ctx.save();
           ctx.beginPath();
           ctx.arc(h.x, h.y, isFocused ? 6.5 : 4.2, 0, Math.PI * 2);
-          ctx.fillStyle = isFocused ? "#d8b4fe" : "rgba(192, 132, 252, 0.85)";
+          ctx.fillStyle = isFocused ? P.handleFocus : P.handleFill;
           ctx.fill();
           ctx.lineWidth = isFocused ? 2 : 1.25;
           ctx.strokeStyle = isFocused ? "#ffffff" : "#0f172a";
@@ -310,14 +351,14 @@
             const tw = ctx.measureText(badgeText).width + 14;
             const bx = Math.max(pad.left + 6, Math.min(pad.left + plotW - tw - 6, h.x - tw / 2));
             const by = h.y > pad.top + 34 ? h.y - 28 : h.y + 14;
-            ctx.fillStyle = "rgba(15, 23, 42, 0.94)";
-            ctx.strokeStyle = "rgba(192, 132, 252, 0.75)";
+            ctx.fillStyle = P.badgeBg;
+            ctx.strokeStyle = P.badgeStroke;
             ctx.lineWidth = 1;
             ctx.beginPath();
             ctx.roundRect(bx, by, tw, 20, 6);
             ctx.fill();
             ctx.stroke();
-            ctx.fillStyle = "#f3e8ff";
+            ctx.fillStyle = P.badgeText;
             ctx.textAlign = "left";
             ctx.textBaseline = "middle";
             ctx.fillText(badgeText, bx + 7, by + 10);
@@ -329,7 +370,7 @@
       // Hover Crosshair Vertical Guide & Dots
       if (state.hoverIdx >= 0 && state.hoverIdx < GRID_SIZE) {
         const hx = xOfF(freqGrid[state.hoverIdx]);
-        ctx.strokeStyle = "rgba(226, 232, 240, 0.4)";
+        ctx.strokeStyle = P.hoverLine;
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(hx, pad.top);
@@ -342,19 +383,19 @@
           ctx.arc(hx, yOfDb(val), 4, 0, Math.PI * 2);
           ctx.fill();
         };
-        if (state.visibleCurves.leftFinal) drawDot(comp.finalL[state.hoverIdx], "#22d3ee");
-        if (state.visibleCurves.rightFinal) drawDot(comp.finalR[state.hoverIdx], "#fb923c");
+        if (state.visibleCurves.leftFinal) drawDot(comp.finalL[state.hoverIdx], P.dotL);
+        if (state.visibleCurves.rightFinal) drawDot(comp.finalR[state.hoverIdx], P.dotR);
       }
 
       ctx.restore();
 
       // Plot Border
-      ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+      ctx.strokeStyle = P.border;
       ctx.lineWidth = 1;
       ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
       // Left Axis dB Tick Labels
-      ctx.fillStyle = "#94a3b8";
+      ctx.fillStyle = P.axisText;
       ctx.font = "11px 'JetBrains Mono', monospace";
       ctx.textAlign = "right";
       ctx.textBaseline = "middle";

@@ -47,6 +47,12 @@
         }
         root.setAttribute("data-theme", themeName);
         syncThemeColor();
+        // Graph canvas paints its own theme-dependent palette: repaint it.
+        try {
+          if (typeof window.renderCanvas === "function") {
+            requestAnimationFrame(() => { try { window.renderCanvas(); } catch (_) {} });
+          }
+        } catch (_) {}
       }
       // Single toggle button cycling Auto -> Light -> Dark (same cookie values
       // and resolution semantics as the blog's three-button chooser).
