@@ -1,6 +1,6 @@
     /**
      * ============================================================================
-     * 9. HIGH-DPI INTERACTIVE GRAPH RENDERING & ISO TABLE
+     * 9. HIGH-DPI INTERACTIVE GRAPH RENDERING
      * ============================================================================
      */
     function renderCanvas() {

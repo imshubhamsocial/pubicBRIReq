@@ -1,0 +1,112 @@
+# AGENTS.md — working on this project
+
+Browser app: B&K 5128 / 4ch BRIR / EffeTune DSP analyzer with an integrated
+ASH-Toolset binaural synthesizer and a MUSHRA studio. See `README.md` for the
+user-facing description. This file is for coding agents/humans editing code.
+
+## Standing rule from the owner
+
+**Do not assume — research, reiterate, measure, validate.** For any claim
+about upstream behaviour (ASH-Toolset synthesis, EffeTune playback kernels,
+published target curves), look at the reference implementation/data first and
+verify numerically or headlessly before changing code. Correct the user
+respectfully if a request rests on a wrong premise.
+
+## Architecture — read this before editing
+
+- **No build step, no bundler, no modules.** `index.html` loads classic
+  `<script src="js/NN-*.js">` tags in a fixed order (01 → 19, with
+  `16a-ash-catalog.js` loaded *before* `16-ash-toolset.js`). All files share
+  one global lexical scope: top-level `const`/`let`/`function` in one file are
+  visible in later files. Renaming a global or reordering scripts can break
+  everything silently — check the load-order comment at the bottom of
+  `index.html`.
+- **Preserve every element ID and handler binding** when restructuring HTML.
+  JS reads controls almost exclusively by `getElementById`. Presentation-only
+  relocations (which panel a node lives in) happen in `js/18-ui-tabs.js` by
+  *moving* existing nodes — don't recreate duplicates.
+- **Cache-busting:** script tags carry `?v=YYYYMMDD-N`. Bump the version on
+  all script tags whenever you change JS behaviour, otherwise browsers may run
+  a stale mix (this has bitten us: dead buttons, missing graph band).
+- Tailwind comes from the CDN Play runtime: utility classes are generated
+  from the DOM at runtime, including classes added later by JS. Still prefer
+  classes already present in the initial HTML for critical styling.
+
+## Where to change what
+
+| Task | File(s) |
+|---|---|
+| Speaker targets, `TARGET_BOUNDS_DB`, default target (`olive_all`), `state` | `js/01-targets-and-state.js` (+ option list in `index.html`) |
+| Analyzer chain math, target RMSE/adherence | `js/04-calculation-engine.js` |
+| Graph drawing incl. ±2.5 dB bounds band (gated on `speakerTarget && targetBounds !== false`) | `js/07-graph-rendering.js` |
+| Legend toggles, zoom/pan/hover | `js/10-graph-interaction.js` |
+| Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/15-mushra-audition.js` |
+| Playback DSP (EffeTune chain application, BRIR convolver) | `js/12-audio-engine.js`, IR prep in `js/03-brir-fft-and-parsers.js` |
+| ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
+| ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
+| Advanced-settings controls (`adv*` IDs read in 17) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/18-ui-tabs.js` |
+| Tabs (`analyze`/`mushra`), Display/SUM/Effetune popovers (portaled to `<body>`, fixed positioning in `wireDropdown`) | `js/18-ui-tabs.js` |
+| Theme logic | `js/19-theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync |
+| MUSHRA generation/LUFS | `js/14-mushra-loudness-and-generation.js` |
+| MUSHRA deck/reveal | `js/15-mushra-audition.js` |
+
+## Invariants — do not break
+
+1. **ASH synthesis stays 1:1 with upstream** `generate_integrated_brir`:
+   pseudo-BRIR direction-grid DF average (elevation-band reweighted), LF
+   division/sub-BRIR chain, upstream crop, and export scaling
+   `reduction_gain/max_amp`. Do not reintroduce invented LF warmth, band
+   flattening, or arbitrary peak normalizations. Helpers in `16` were
+   validated against upstream/SciPy — change them only with a numeric check.
+2. **EffeTune playback semantics:** IR preparation (`prepareBrirEffeTune`,
+   `js/03`) and kernel application (`js/12`, `js/04`) mirror upstream
+   `prepareIr` (leading-silence slice, energy normalization, preset
+   `dw/de/dl/pd/dc/co/dt/tr`, RBJ PEQs with shelf-Q clamp 2.0, balance law).
+   The reference chain in `test_suite/` is the ground truth.
+3. **Theme contract:** cookie `theme_preference` (`auto|light|dark`, 365 d);
+   `<html data-theme>` is always resolved to `dark`/`light`, never `auto`.
+   The tab-bar button cycles Auto → Light → Dark.
+4. **Removed features stay removed** unless explicitly re-requested: Dry/Wet
+   slider/buttons, the ISO frequency matrix table, and the MUSHRA
+   speaker-target-finder (per-stimulus tag questions + predicted-target
+   synthesis). MUSHRA stimuli are rating-only (0–100 score slider).
+5. **Popovers must stay portaled** to `<body>`; in-flow popovers lose to the
+   graph section's stacking context/canvas.
+6. **`test_suite/` fixtures are reference data — treat as read-only.** The
+   AS-043 reference BRIR and RED Olive preset define correctness targets.
+7. `js/16a-ash-catalog.js` is a generated snapshot (see its header). Prefer
+   regenerating over hand-editing; if you must touch it, keep the format.
+
+## Validation (always run before declaring done)
+
+```sh
+for f in js/*.js; do node --check "$f" || echo "FAIL $f"; done   # syntax
+python3 -m http.server 8123                                     # serve repo root
+```
+
+Then exercise the change in a real browser engine (headless Chromium via
+Playwright has been used throughout: serve on 8123, allow
+`cdn.tailwindcss.com`, abort other external requests unless testing the ASH
+fetch paths, assert zero `pageerror`s, and screenshot-verify visual changes).
+Notes from experience:
+
+- The template track (`test_suite/20 - 看花.flac`) auto-loads, so playback
+  tests need no file upload; reference preset/BRIR/IEM files can be fed via
+  the real file inputs.
+- Canvas assertions are most reliable via `getImageData` sampling (recompute
+  plot geometry from `state.fMin/fMax/yMin/yMax`) plus a screenshot you
+  actually view.
+- Earlier ad-hoc Playwright scripts (`e2e*.py`) lived in the session temp
+  dir, not the repo, and some reference long-removed UI — check before reuse.
+- Number inputs render decimal separators per OS locale (`0,5` vs `0.5`);
+  always read/write `.value` with `.`-decimal strings.
+
+## Misc
+
+- Repo: `github.com/palipeli/pubicBRIReq`; `.gitignore` contains only
+  `.DS_Store`. Do not commit unless the user asks.
+- Keep changes minimal and consistent with surrounding style/naming; comments
+  concise (no chain-of-thought in code comments).
+- Dark/light styling lives in CSS custom properties at the top of
+  `index.html` plus `[data-theme="light"]` overrides — check both themes for
+  contrast/border changes.
