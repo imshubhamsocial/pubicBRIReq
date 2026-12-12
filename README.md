@@ -68,15 +68,24 @@ Notes:
 
 - Acoustic space dropdown labelled ID-first (e.g. `AS-043 — Listening Room,
   3W (RT60 ~0.38s)`), listener type/dataset/subject from the ASH catalog or a
-  user-supplied `.sofa`, room target (Flat by default; ASH/Harman/HATS/Toole/
-  rtings variants plus local B&K 1974 and −1 dB/oct tilt), driver-to-ear
-  interaction, loudness compensation, and LF-extension response.
+  user-supplied `.sofa`, room target (ASH Target by default, as upstream;
+  Flat/Harman/HATS/Toole/rtings variants plus local B&K 1974 and −1 dB/oct
+  tilt), driver-to-ear interaction, loudness compensation, and LF-extension
+  response. Defaults follow upstream ASH-Toolset (`direct_gain` +3.0 dB,
+  spatial_res Low): generation runs natively at 44.1 kHz and the Sample Rate
+  select is the export rate (final resample only). Spaces with
+  `f_crossover = 0` (including Car Interior AS-202 and Anechoic AS-148)
+  disable LF-extension integration in Auto mode, matching upstream.
+  Synthesis is verified sample-exact against upstream-generated fixtures in
+  `golden/` (see `golden/README.md`; SOFA-hosted listeners that are
+  CORS-blocked fall back to the precompiled repo dataset, a documented
+  deviation).
 - **Generate IR** synthesizes and loads the 4ch BRIR; **Sync ASH Catalog**
   refreshes the space/listener catalog from GitHub; **Export IR** writes the
   4ch WAV.
 - **Advanced Settings** panel (below the graph): the exact ASH-Toolset
-  configuration — FIR lengths, SOFA export conversion, HP target curve,
-  symmetry/polarity, diffuse-field calibration, suppression, calibration
+  configuration — FIR lengths, symmetry/polarity, diffuse-field calibration
+  (incl. CTF retain modes for SOFA-built listeners), suppression, calibration
   method/factor/smoothing/cutoffs, tail crop, max output length, and
   zero-phase options.
 
@@ -131,6 +140,7 @@ js/                 Classic scripts sharing one global scope (see AGENTS.md)
   19-theme.js                    Dark/light/auto theme (cookie, system listener)
 fonts/vt323.woff2                Tab font
 media/bg-dark.webp, bg-light.webp  Theme wallpapers
+golden/                          Upstream ASH-Toolset golden BRIRs + expectations.json
 test_suite/                      Reference fixtures (above)
 ```
 

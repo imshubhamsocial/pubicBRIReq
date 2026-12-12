@@ -270,8 +270,8 @@
         if (az <= 240) return 3;
         return 4;
       }
-      const nearest = Math.max(1, 360 / Math.max(1, nSrc));
-      let a = Math.round(az / nearest) * nearest;
+      const nearest = Math.max(1, Math.trunc(360 / Math.max(1, nSrc)));
+      let a = roundHalfEven(az / nearest) * nearest;
       if (a >= 360) a = 0;
       return Math.min(nSrc - 1, Math.floor(a / nearest));
     }
@@ -324,15 +324,24 @@
         }
 
         let sourcePositions = null;
-        let sourceCoordType = "spherical";
+        let posType = "spherical";
+        let posUnits = "degree";
         const spDs = f.get("SourcePosition");
         if (spDs && spDs.value) {
           sourcePositions = spDs.value;
           try {
-            const tAttr = spDs.attrs && (spDs.attrs["Type"]?.value || spDs.attrs["Type"]);
-            if (tAttr && String(tAttr).toLowerCase().includes("cartesian")) {
-              sourceCoordType = "cartesian";
-            }
+            const decodeAttr = (v) => {
+              if (v == null) return "";
+              if (typeof v === "string") return v;
+              if (ArrayBuffer.isView(v) || Array.isArray(v)) return new TextDecoder().decode(new Uint8Array(v)).replace(/\0.*$/, "");
+              return String(v);
+            };
+            const tRaw = spDs.attrs?.["Type"]?.value ?? spDs.attrs?.["Type"];
+            const uRaw = spDs.attrs?.["Units"]?.value ?? spDs.attrs?.["Units"];
+            const tStr = decodeAttr(tRaw).toLowerCase();
+            if (tStr) posType = tStr;
+            const uStr = decodeAttr(uRaw).toLowerCase();
+            if (uStr) posUnits = uStr;
           } catch (_) {}
         }
 
@@ -350,19 +359,10 @@
         const R = irShape[1] || 2;
         const N = irShape[2] || Math.floor(irFlat.length / (M * R));
 
-        // Convert Cartesian SourcePosition [x, y, z] to spherical [azDeg, elDeg, r] if needed
-        if (sourcePositions && sourceCoordType === "cartesian" && sourcePositions.length >= M * 3) {
-          const sph = new Float64Array(M * 3);
-          for (let m = 0; m < M; m++) {
-            const x = Number(sourcePositions[m * 3]) || 0;
-            const y = Number(sourcePositions[m * 3 + 1]) || 0;
-            const z = Number(sourcePositions[m * 3 + 2]) || 0;
-            const r = Math.hypot(x, y, z) || 1;
-            sph[m * 3] = (Math.atan2(y, x) * 180) / Math.PI;
-            sph[m * 3 + 1] = (Math.asin(Math.max(-1, Math.min(1, z / r))) * 180) / Math.PI;
-            sph[m * 3 + 2] = r;
-          }
-          sourcePositions = sph;
+        // Upstream sofa_normalise_source_positions: spherical, degrees,
+        // azimuth 0..360, elevation clipped to -90..90.
+        if (sourcePositions && sourcePositions.length >= M * 3) {
+          sourcePositions = sofaNormaliseSourcePositionsAsh(sourcePositions, posType, posUnits, M);
         }
 
         return {
@@ -373,6 +373,8 @@
           irLen: N,
           irFlat,
           sourcePositions,
+          // Upstream readers return Data.IR raw; Data.Delay is not applied by
+          // sofa_dataset_transform. Kept for metadata/debug only.
           delays,
           delayShape
         };
@@ -382,57 +384,113 @@
       }
     }
 
-    function extractSofaStereoPair(sofaData, targetAzDeg = 30, dirCorrection = "none") {
-      const { nMeasurements, nReceivers, irLen, irFlat, sourcePositions } = sofaData;
+    // Python round() semantics (ties to even), used by upstream index math.
+    function roundHalfEven(x) {
+      const f = Math.floor(x);
+      const diff = x - f;
+      if (diff > 0.5) return f + 1;
+      if (diff < 0.5) return f;
+      return f % 2 === 0 ? f : f + 1;
+    }
 
-      const findNearestIdx = (wantAz) => {
-        if (!sourcePositions || sourcePositions.length < nMeasurements * 3) {
-          return Math.min(nMeasurements - 1, wantAz >= 0 ? 0 : Math.min(1, nMeasurements - 1));
+    // Upstream hrir_processing.sofa_normalise_source_positions: cartesian ->
+    // spherical, radians -> degrees, azimuth to 0..360, elevation clip -90..90.
+    function sofaNormaliseSourcePositionsAsh(positions, posType, posUnits, mCount) {
+      const out = new Float64Array(mCount * 3);
+      const isCart = String(posType || "").toLowerCase().includes("cartesian");
+      const isRad = String(posUnits || "").toLowerCase().includes("rad");
+      for (let m = 0; m < mCount; m++) {
+        let az = Number(positions[m * 3]) || 0;
+        let el = Number(positions[m * 3 + 1]) || 0;
+        let r = Number(positions[m * 3 + 2]) || 0;
+        if (isCart) {
+          const x = az, y = el, z = r;
+          r = Math.hypot(x, y, z);
+          az = (Math.atan2(y, x) * 180) / Math.PI;
+          el = (Math.asin(Math.max(-1, Math.min(1, r > 0 ? z / r : 0))) * 180) / Math.PI;
+        } else if (isRad) {
+          az = (az * 180) / Math.PI;
+          el = (el * 180) / Math.PI;
         }
-        let bestIdx = 0;
-        let bestScore = Infinity;
-        const normWant = ((wantAz % 360) + 360) % 360;
-        for (let m = 0; m < nMeasurements; m++) {
-          let az = Number(sourcePositions[m * 3]) || 0;
-          const el = Number(sourcePositions[m * 3 + 1]) || 0;
-          if (dirCorrection === "invert_az") az = -az;
-          else if (dirCorrection === "rot_180") az = az + 180;
-          else if (dirCorrection === "rot_90") az = az + 90;
-          else if (dirCorrection === "rot_m90") az = az - 90;
-          const normAz = ((az % 360) + 360) % 360;
-          let dAz = Math.abs(normAz - normWant);
-          if (dAz > 180) dAz = 360 - dAz;
-          const score = dAz + Math.abs(el) * 2.5;
-          if (score < bestScore) {
-            bestScore = score;
-            bestIdx = m;
+        az = ((az % 360) + 360) % 360;
+        if (Math.abs(az - 360) < 1e-9) az = 0;
+        el = Math.max(-90, Math.min(90, el));
+        out[m * 3] = az; out[m * 3 + 1] = el; out[m * 3 + 2] = r;
+      }
+      return out;
+    }
+
+    // Upstream direction-fix values (target-side transforms), parsed from the
+    // UI select values. Returns null for "none".
+    function ashDirFixFromUi(uiValue) {
+      switch (uiValue) {
+        case "flip_azimuth": return "flip_azimuth";
+        case "front_back": return "front_back";
+        case "back_cw_start": return "back_cw_start";
+        case "left_start": return "left_start";
+        case "right_start": return "right_start";
+        case "invert_elevation": return "invert_elevation";
+        case "offset_5": return { kind: "offset", az: 5 };
+        case "offset_m5": return { kind: "offset", az: -5 };
+        case "offset_10": return { kind: "offset", az: 10 };
+        case "offset_m10": return { kind: "offset", az: -10 };
+        case "elevation_offset_5": return { kind: "elevation_offset", el: 5 };
+        case "elevation_offset_m5": return { kind: "elevation_offset", el: -5 };
+        case "elevation_offset_10": return { kind: "elevation_offset", el: 10 };
+        case "elevation_offset_m10": return { kind: "elevation_offset", el: -10 };
+        default: return null;
+      }
+    }
+
+    // Upstream hrir_processing.sofa_find_nearest_direction: direction fix is
+    // applied to the TARGET angles, distance is plain Euclidean in (az, el)
+    // degrees with NO azimuth wrap handling (upstream quirk, kept).
+    function sofaFindNearestDirectionAsh(positions, nMeasurements, targetAzimuth, targetElevation, fixValue) {
+      let tAz = targetAzimuth;
+      let tEl = targetElevation;
+      if (fixValue != null) {
+        if (typeof fixValue === "string") {
+          if (fixValue === "flip_azimuth") tAz = ((-tAz) % 360 + 360) % 360;
+          else if (fixValue === "front_back") tAz = (tAz + 180) % 360;
+          else if (fixValue === "left_start") tAz = (tAz + 90) % 360;
+          else if (fixValue === "right_start") tAz = (((tAz - 90) % 360) + 360) % 360;
+          else if (fixValue === "invert_elevation") tEl = -tEl;
+          else if (fixValue === "back_cw_start") {
+            tAz = (tAz + 180) % 360;
+            tAz = ((-tAz) % 360 + 360) % 360;
           }
+        } else if (fixValue.kind === "offset") {
+          tAz = (((tAz + fixValue.az) % 360) + 360) % 360;
+        } else if (fixValue.kind === "elevation_offset") {
+          tEl = tEl + fixValue.el;
         }
-        return bestIdx;
-      };
+        tEl = Math.max(-90, Math.min(90, tEl));
+      }
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < nMeasurements; i++) {
+        const dAz = (Number(positions[i * 3]) || 0) - tAz;
+        const dEl = (Number(positions[i * 3 + 1]) || 0) - tEl;
+        const dist = Math.sqrt(dEl * dEl + dAz * dAz);
+        if (dist < bestDist) { bestDist = dist; bestIdx = i; }
+      }
+      return bestIdx;
+    }
 
-      // In SOFA SimpleFreeFieldHRIR: +30° is Left of listener, 330° (-30°) is Right of listener
-      const idxLeftSpk = findNearestIdx(targetAzDeg);
-      const idxRightSpk = findNearestIdx(-targetAzDeg);
-
-      const sliceIr = (mIdx, earIdx) => {
-        const out = new Float64Array(irLen);
-        const base = (mIdx * nReceivers + Math.min(earIdx, nReceivers - 1)) * irLen;
-        for (let i = 0; i < irLen; i++) out[i] = Number(irFlat[base + i]) || 0;
-        return out;
-      };
-
-      const earL = dirCorrection === "swap_lr" ? 1 : 0;
-      const earR = dirCorrection === "swap_lr" ? 0 : 1;
-
-      return {
-        LL: sliceIr(idxLeftSpk, earL),
-        LR: sliceIr(idxLeftSpk, earR),
-        RL: sliceIr(idxRightSpk, earL),
-        RR: sliceIr(idxRightSpk, earR),
-        idxLeftSpk,
-        idxRightSpk
-      };
+    // Upstream generate_rounded_directions_from_indices (spatial_res 0: 5 deg).
+    function roundedDirectionsFromIndicesAsh(nearestIndices, positions) {
+      const out = [];
+      for (const idxRaw of nearestIndices) {
+        const idx = Math.trunc(idxRaw);
+        if (idx < 0) continue;
+        const az = Number(positions[idx * 3]) || 0;
+        const el = Number(positions[idx * 3 + 1]) || 0;
+        let azR = 5 * roundHalfEven(az / 5);
+        azR = ((azR % 360) + 360) % 360;
+        const elR = 5 * roundHalfEven(el / 5);
+        out.push([Math.trunc(azR), Math.trunc(elR)]);
+      }
+      return out;
     }
 
     async function fetchAshCatalog(force = false) {
@@ -474,7 +532,9 @@
                     col1,
                     col2,
                     rt60: Math.round((Number(r.meas_rt60) || 0)) / 1000.0,
-                    fCrossover: parseInt(r.f_crossover, 10) || (isAnechoic ? 0 : 100),
+                    // Upstream Auto mode uses the CSV f_crossover verbatim; 0 disables
+                    // sub integration (0 < MIN_FILT_FREQ). Never invent a fallback.
+                    fCrossover: parseInt(r.f_crossover, 10) || 0,
                     orderCrossover: parseInt(r.order_crossover, 10) || 9,
                     fadeStart: Number(r.fade_start) || 0,
                     lowRt60: (r.low_rt60 || "").toLowerCase() === "yes",
@@ -605,20 +665,19 @@
       const sp = ashState.spaces.find((s) => s.id === spaceId);
       const pill = document.getElementById("ashRoomStatusPill");
 
-      if (!sp || sp.category === "anechoic" || sp.id === "AS-148") {
-        ashState.loadedRoomIr = { id: sp?.id || "AS-148", name: sp?.name || "Anechoic Chamber - AS-148", fs: Number(document.getElementById("ashSampleRateSelect").value) || 48000, rt60: 0, channels: null };
-        pill.textContent = "Anechoic (0.00s)";
-        if (document.getElementById("ashLfAutoCheck").checked) {
-          document.getElementById("ashLfXoverSlider").value = "0";
-          document.getElementById("ashLfXoverVal").textContent = "0 Hz";
-        }
-        return;
-      }
-
+      // Upstream: Auto crossover = metadata f_crossover verbatim (0 disables sub
+      // integration). Spaces with meas_rt60 = 0 (e.g. AS-148 Anechoic) skip the
+      // reverberation integration entirely in generate_integrated_brir.
       if (document.getElementById("ashLfAutoCheck").checked) {
-        const autoHz = sp.fCrossover || (sp.rt60 > 0.6 ? 90 : sp.rt60 > 0.35 ? 100 : 120);
+        const autoHz = sp ? (sp.fCrossover || 0) : 0;
         document.getElementById("ashLfXoverSlider").value = String(autoHz);
         document.getElementById("ashLfXoverVal").textContent = `${autoHz} Hz`;
+      }
+
+      if (!sp || !sp.path || !(sp.rt60 > 0)) {
+        ashState.loadedRoomIr = { id: sp?.id || "AS-148", name: sp?.name || "Anechoic Chamber - AS-148", fs: 44100, rt60: sp?.rt60 || 0, channels: null };
+        pill.textContent = !(sp?.rt60 > 0) ? "Anechoic (0.00s)" : "No room file";
+        return;
       }
 
       if (sp.path) {
@@ -654,7 +713,7 @@
         }
       }
 
-      ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: Number(document.getElementById("ashSampleRateSelect").value) || 48000, rt60: sp.rt60 || 0.35, channels: null };
+      ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: 44100, rt60: sp.rt60 || 0, channels: null };
       pill.textContent = `Room Model (RT60 ${(sp.rt60 || 0.35).toFixed(2)}s)`;
     }
 
@@ -698,6 +757,8 @@
             sofa.catalogFlipApplied = true;
           }
           sofa.ashPreprocessed = cand.kind === "npy";
+          sofa.loadedKind = cand.kind;
+          sofa.loadedListenerKey = `${listener.id}|${cand.kind}`;
           ashState.loadedListenerSofa = sofa;
           const tag = cand.kind === "npy" ? "NPY" : "SOFA";
           pill.textContent = `${tag} Loaded (${sofa.irLen} smp)`;
@@ -876,29 +937,6 @@
     // half) | "linear" (local extra: zero-phase symmetric FIR, same magnitude).
     function buildMinPhaseFilterAsh(halfMag, nFft, truncateLen, mode = "enhanced") {
       const half = (nFft >> 1) + 1;
-      if (mode === "linear") {
-        const re = new Float64Array(nFft);
-        const im = new Float64Array(nFft);
-        for (let k = 0; k < half; k++) {
-          re[k] = Math.max(1e-8, Math.abs(halfMag[k]));
-          if (k > 0 && k < nFft - k) re[nFft - k] = re[k];
-        }
-        computeRadix2IFFT(re, im);
-        const out = new Float64Array(truncateLen);
-        const center = Math.floor(truncateLen / 2);
-        for (let i = 0; i < truncateLen; i++) {
-          let src = i - center;
-          src = ((src % nFft) + nFft) % nFft;
-          out[i] = re[src];
-        }
-        const taper = Math.max(1, Math.floor(truncateLen * 0.125));
-        for (let i = 0; i < taper; i++) {
-          const w = hannWindowValue(2 * taper, taper + i);
-          out[i] *= w;
-          out[truncateLen - 1 - i] *= w;
-        }
-        return out;
-      }
       const logRe = new Float64Array(nFft);
       const logIm = new Float64Array(nFft);
       for (let k = 0; k < half; k++) {
@@ -1027,37 +1065,6 @@
       return y.slice(padlen, padlen + n);
     }
 
-    // Zero-phase (filtfilt) Butterworth magnitude: |H|^2 of a Butterworth whose
-    // order upstream halves when filtfilt=True (get_filter_sos). Warped
-    // (bilinear) frequency ratio matches scipy's digital Butterworth exactly.
-    function butterworthFiltfiltMask(freq, cutoff, fs, orderOrig, bType) {
-      const N = Math.max(1, Math.floor(orderOrig / 2));
-      if (freq <= 0) return bType === "hp" ? 0.0 : 1.0;
-      const u = Math.tan((Math.PI * freq) / fs) / Math.tan((Math.PI * cutoff) / fs);
-      const up = Math.pow(u * u, N);
-      return bType === "hp" ? up / (1.0 + up) : 1.0 / (1.0 + up);
-    }
-
-    function applyButterworthZeroPhaseAsh(arr, cutoff, fs, order, bType) {
-      const len = arr.length;
-      if (len === 0) return new Float64Array(arr);
-      const padLen = Math.min(32768, Math.max(1024, Math.ceil((8.0 * fs) / Math.max(1, cutoff))));
-      const nFft = nextPowerOf2(len + 2 * padLen);
-      const re = new Float64Array(nFft);
-      const im = new Float64Array(nFft);
-      re.set(arr, padLen);
-      computeRadix2FFT(re, im);
-      const half = nFft >> 1;
-      for (let k = 0; k < nFft; k++) {
-        const bin = k <= half ? k : nFft - k;
-        const g = butterworthFiltfiltMask((bin * fs) / nFft, cutoff, fs, order, bType);
-        re[k] *= g;
-        im[k] *= g;
-      }
-      computeRadix2IFFT(re, im);
-      return re.slice(padLen, padLen + len);
-    }
-
     // Upstream get_filter_sos + apply_sos_filter dispatch. Zero-phase uses
     // true sosfiltfilt (order halved first, as upstream get_filter_sos does).
     function applyButterworthAsh(arr, cutoff, fs, order, bType, zeroPhase) {
@@ -1149,12 +1156,15 @@
     const ASH_ROOM_TARGET_FIR_INDEX = {
       flat: 0, ash: 1, harman: 2, hats: 3, toole: 4, rtings: 5,
       ash_low: 6, harman_low: 7, hats_low: 8, toole_low: 9, rtings_low: 10,
-      ash_flat_highs: 11, harman_flat_highs: 12, hats_flat_highs: 13, toole_flat_highs: 14, rtings_flat_highs: 15
+      ash_flat_highs: 11, harman_flat_highs: 12, hats_flat_highs: 13, toole_flat_highs: 14, rtings_flat_highs: 15,
+      audioadvice3: 16, audioadvice4: 17, audioadvice5: 18, nad: 19,
+      harman4db: 20, harman6db: 21, harman8db: 22, stormlcr: 23, stormsurround: 24,
+      audioadvice3fh: 25, audioadvice4fh: 26, audioadvice5fh: 27, nadfh: 28, stormlcrfh: 29, stormsurroundfh: 30
     };
-    const ASH_HP_COMP_FIR_INDEX = { none: 0, ie: 1, oe: 2, one: 2, standard: 2, ffku: 3, ffavg: 4, rf: 7 };
+    const ASH_HP_COMP_FIR_INDEX = { none: 0, ie: 1, oe: 2, one: 2, standard: 2, ffku: 3, ffavg: 4, oe37: 5, oe41: 6, rf: 7 };
     const ASH_ELF_FIR_INDEX = {
       none: 0, ash_ie: 1, ash_oe: 2, iso100_50: 3, iso100_75: 4, iso100: 5,
-      iso80_50: 6, iso80_75: 7, iso80: 8, ash_ie_red: 9,
+      iso80_50: 6, iso80_75: 7, iso80: 8, ash_ie_red: 9, ash_oe_v37: 10,
       mild: 6, moderate: 8, low: 3 // legacy local keys -> nearest upstream ELF entries
     };
 
@@ -1170,33 +1180,35 @@
       return ashState.npyCache.get(relPath);
     }
 
-    function ashNpyMatrixRow(npyArr, rowIdx, fs) {
+    // All ASH EQ/LF datasets are native 44.1 kHz and the whole synthesis runs
+    // at 44.1 kHz (upstream CN.FS); no resampling here.
+    function ashNpyMatrixRow(npyArr, rowIdx) {
       const rowLen = npyArr.shape[npyArr.shape.length - 1];
       const off = rowIdx * rowLen;
       const row = new Float64Array(rowLen);
       for (let i = 0; i < rowLen; i++) row[i] = Number(npyArr.values[off + i]) || 0;
-      return fs !== 44100 ? resampleIrSincAsh(row, 44100, fs) : row;
+      return row;
     }
 
-    async function fetchAshEqFir(kind, key, fs) {
+    async function fetchAshEqFir(kind, key) {
       try {
         if (kind === "room") {
           const idx = ASH_ROOM_TARGET_FIR_INDEX[key];
           if (idx === undefined) return null;
           const m = await fetchAshNpyMatrix("data/interim/room_targets/room_targets_firs.npy");
-          return ashNpyMatrixRow(m, idx, fs);
+          return ashNpyMatrixRow(m, idx);
         }
         if (kind === "pinna") {
           const idx = ASH_HP_COMP_FIR_INDEX[key];
           if (idx === undefined) return null;
           const m = await fetchAshNpyMatrix("data/interim/headphone_comp/headphone_ear_comp_dataset.npy");
-          return ashNpyMatrixRow(m, idx, fs);
+          return ashNpyMatrixRow(m, idx);
         }
         if (kind === "elf") {
           const idx = ASH_ELF_FIR_INDEX[key];
           if (idx === undefined) return null;
           const m = await fetchAshNpyMatrix("data/interim/loudness_comp/loudness_comp_dataset.npy");
-          return ashNpyMatrixRow(m, idx, fs);
+          return ashNpyMatrixRow(m, idx);
         }
       } catch (err) {
         console.warn(`ASH ${kind} FIR fetch failed (${key}):`, err);
@@ -1206,7 +1218,7 @@
 
     // Upstream LF-extension BRIRs: data/interim/lf_brir/lf_brir_dataset_<a-p>.npy,
     // shape [2, N] at 44100 Hz (L/R ear responses, direction-independent).
-    async function fetchAshLfBrir(key, fs) {
+    async function fetchAshLfBrir(key) {
       const letter = String(key || "").replace(/^resp_/, "");
       if (!/^[a-p]$/.test(letter)) return null;
       try {
@@ -1217,7 +1229,7 @@
           for (let i = 0; i < perCh; i++) row[i] = Number(m.values[c * perCh + i]) || 0;
           return row;
         });
-        return fs !== 44100 ? chs.map((r) => resampleIrSincAsh(r, 44100, fs)) : chs;
+        return chs;
       } catch (err) {
         console.warn(`ASH LF BRIR fetch failed (${key}):`, err);
         return null;
@@ -1265,142 +1277,414 @@
     // Upstream 'low_frequency_roll-off_compensation.wav'; when the option is
     // off upstream convolve data_lf_comp_eq=impulse[0:32] (a delta), so we
     // return a single delta tap in that case.
-    async function fetchAshHpRolloffFir(enabled, fs) {
+    async function fetchAshHpRolloffFir(enabled) {
       if (!enabled) return new Float64Array([1.0]);
       try {
         const res = await fetch(`${ASH_GITHUB_RAW_BASE}data/interim/low_frequency_roll-off_compensation.wav`);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const row = parseMonoWavFir(await res.arrayBuffer());
         if (!row) return new Float64Array([1.0]);
-        return fs !== 44100 ? resampleIrSincAsh(row, 44100, fs) : row;
+        return row;
       } catch (err) {
         console.warn("ASH headphone roll-off compensation fetch failed:", err);
         return new Float64Array([1.0]);
       }
     }
 
-    // Windowed-sinc resampling (Kaiser beta=5, 32-tap half-width), matching
-    // scipy.signal.resample_poly quality closely enough that HF magnitude
-    // response is flat to ~20 kHz (linear interpolation loses ~4 dB @16 kHz
-    // on 44.1->48 kHz paths). Used for HRIR/room/LF/EQ-FIR rate conversion.
-    function resampleIrSincAsh(ir, srcFs, dstFs) {
-      if (!ir || srcFs === dstFs) return ir ? new Float64Array(ir) : new Float64Array(256);
-      const ratio = dstFs / srcFs;
-      const outLen = Math.max(1, Math.round(ir.length * ratio));
-      const out = new Float64Array(outLen);
-      const fx = Math.min(1, srcFs / dstFs); // anti-alias cutoff (relative)
-      const beta = 5.0;
-      const i0beta = (() => {
-        // I0(beta) via series (beta=5: converges quickly)
-        let sum = 1, term = 1;
-        for (let k = 1; k < 40; k++) {
-          term *= (beta * beta / 4) / (k * k);
-          sum += term;
-          if (term < sum * 1e-15) break;
-        }
-        return sum;
-      })();
-      const i0 = (x) => {
-        let sum = 1, term = 1;
-        const x24 = (x * x) / 4;
-        for (let k = 1; k < 40; k++) {
-          term *= x24 / (k * k);
-          sum += term;
-          if (term < sum * 1e-15) break;
-        }
-        return sum;
-      };
-      const halfWidth = 32 / fx; // in input-sample units
-      for (let i = 0; i < outLen; i++) {
-        const t = i / ratio;
-        const n0 = Math.max(0, Math.ceil(t - halfWidth));
-        const n1 = Math.min(ir.length - 1, Math.floor(t + halfWidth));
+    // =========================================================================
+    // scipy.signal.resample_poly port (window=('kaiser', 5.0), padtype='constant'),
+    // matching upstream hf.resample_signal(mode='Performance') exactly:
+    // firwin(2*half_len+1, 1/max(up,down)) with half_len=10*max(up,down),
+    // h *= up, zero pre-pad of (down - half_len % down) taps, upfirdn, then
+    // drop n_pre_remove = (half_len + n_pre_pad) // down output samples.
+    // The FIR is symmetric, so direct polyphase evaluation is identical.
+    // =========================================================================
+    function besselI0Ash(x) {
+      let sum = 1, term = 1;
+      const x24 = (x * x) / 4;
+      for (let k = 1; k < 60; k++) {
+        term *= x24 / (k * k);
+        sum += term;
+        if (term < sum * 1e-16) break;
+      }
+      return sum;
+    }
+
+    function kaiserWindowAsh(n, beta) {
+      const out = new Float64Array(n);
+      if (n <= 1) { out.fill(1); return out; }
+      const i0b = besselI0Ash(beta);
+      for (let k = 0; k < n; k++) {
+        const arg = (2 * k) / (n - 1) - 1;
+        out[k] = besselI0Ash(beta * Math.sqrt(Math.max(0, 1 - arg * arg))) / i0b;
+      }
+      return out;
+    }
+
+    function firwinKaiserLowpassAsh(numTaps, cutoff, beta) {
+      const alpha = (numTaps - 1) / 2;
+      const win = kaiserWindowAsh(numTaps, beta);
+      const h = new Float64Array(numTaps);
+      let sum = 0;
+      for (let i = 0; i < numTaps; i++) {
+        const m = i - alpha;
+        const u = cutoff * m;
+        const sinc = Math.abs(u) < 1e-15 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u);
+        h[i] = cutoff * sinc * win[i];
+        sum += h[i];
+      }
+      if (sum !== 0) for (let i = 0; i < numTaps; i++) h[i] /= sum;
+      return h;
+    }
+
+    function gcdAsh(a, b) {
+      a = Math.abs(a); b = Math.abs(b);
+      while (b !== 0) { const t = a % b; a = b; b = t; }
+      return a || 1;
+    }
+
+    function resamplePolyAsh(x, srcFs, dstFs) {
+      if (!x || x.length === 0) return new Float64Array(0);
+      if (srcFs === dstFs) return new Float64Array(x);
+      let up = Math.round(dstFs), down = Math.round(srcFs);
+      const g = gcdAsh(up, down);
+      up = Math.trunc(up / g); down = Math.trunc(down / g);
+      if (up === 1 && down === 1) return new Float64Array(x);
+      const nIn = x.length;
+      const nOut = Math.floor((nIn * up) / down) + ((nIn * up) % down !== 0 ? 1 : 0);
+      const maxRate = Math.max(up, down);
+      const halfLen = 10 * maxRate;
+      const h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
+      for (let i = 0; i < h.length; i++) h[i] *= up;
+      const nPrePad = down - (halfLen % down);
+      const nPreRemove = Math.trunc((halfLen + nPrePad) / down);
+      const hpLen = nPrePad + h.length;
+      const out = new Float64Array(nOut);
+      for (let j = 0; j < nOut; j++) {
+        const t = (nPreRemove + j) * down;
+        let n0 = Math.max(0, Math.floor((t - hpLen) / up) + 1);
+        let n1 = Math.min(nIn - 1, Math.floor(t / up));
         let acc = 0;
         for (let n = n0; n <= n1; n++) {
-          const u = (t - n) * fx;
-          const sinc = Math.abs(u) < 1e-12 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u);
-          const wArg = Math.abs(t - n) / halfWidth;
-          const kw = wArg >= 1 ? 0 : i0(beta * Math.sqrt(Math.max(0, 1 - wArg * wArg))) / i0beta;
-          acc += (ir[n] || 0) * sinc * kw;
+          const hi = t - n * up;
+          if (hi >= nPrePad) acc += x[n] * h[hi - nPrePad];
         }
-        out[i] = acc * fx;
+        out[j] = acc;
       }
       return out;
     }
 
-    function resampleIrLinear(ir, srcFs, dstFs) {
-      if (!ir || srcFs === dstFs) return ir ? new Float64Array(ir) : new Float64Array(256);
-      const ratio = dstFs / srcFs;
-      const outLen = Math.max(64, Math.round(ir.length * ratio));
-      const out = new Float64Array(outLen);
-      for (let i = 0; i < outLen; i++) {
-        const pos = i / ratio;
-        const idx = Math.floor(pos);
-        const frac = pos - idx;
-        const v0 = ir[Math.min(ir.length - 1, idx)] || 0;
-        const v1 = ir[Math.min(ir.length - 1, idx + 1)] || 0;
-        out[i] = v0 + (v1 - v0) * frac;
-      }
+    // Upstream hf.resample_signal length enforcement: exact target length
+    // round(in_len * dst / src) (Python round, half-even), crop or zero-pad.
+    function resampleSignalExactLenAsh(x, srcFs, dstFs) {
+      const y = resamplePolyAsh(x, srcFs, dstFs);
+      if (srcFs === dstFs) return y;
+      const targetLen = roundHalfEven((x.length * dstFs) / srcFs);
+      if (y.length === targetLen) return y;
+      const out = new Float64Array(targetLen);
+      out.set(y.subarray(0, Math.min(y.length, targetLen)));
       return out;
     }
 
-    function generateFibonacciSphereDirections(numDirs = 192) {
-      const dirs = [];
-      const half = Math.max(1, Math.floor(numDirs / 2));
-      const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-      for (let i = 0; i < half; i++) {
-        const y = 1 - (i / Math.max(1, half - 1)) * 2;
-        const elDeg = (Math.asin(Math.max(-1, Math.min(1, y))) * 180) / Math.PI;
-        const azDeg = ((goldenAngle * i) * 180 / Math.PI) % 180;
-        dirs.push({ azDeg, elDeg });
-        dirs.push({ azDeg: -azDeg, elDeg });
+    // =========================================================================
+    // Upstream HRIR dataset build (hrir_processing.sofa_workflow_new_dataset +
+    // sofa_dataset_transform), spatial_res 0 output grid:
+    // elevations -60..60 step 5 (25), azimuths 0..355 step 5 (72), 2 ch, 256 smp @44.1k.
+    // src: {fs, nMeasurements, nReceivers, irLen, irFlat, sourcePositions}
+    // Raw SOFA paths get the DF EQ + LF suppression; ashPreprocessed (ASH repo
+    // NPY) sources already carry both baked in and skip them, as upstream does
+    // for its precompiled datasets.
+    // =========================================================================
+    const ASH_GRID_ELEVS = [];
+    for (let e = -60; e <= 60; e += 5) ASH_GRID_ELEVS.push(e);
+    const ASH_GRID_AZIMS = [];
+    for (let a = 0; a < 360; a += 5) ASH_GRID_AZIMS.push(a);
+    const ASH_TOTAL_SAMPLES_HRIR = 256;
+
+    async function buildAshHrirGridDataset(src, opts) {
+      const dirFix = ashDirFixFromUi(opts.dirFixUi);
+      const yieldUi = () => new Promise((r) => setTimeout(r, 0));
+      const positions = src.sourcePositions;
+      const grid = ASH_GRID_ELEVS.map(() => ASH_GRID_AZIMS.map(() => ({ L: new Float64Array(ASH_TOTAL_SAMPLES_HRIR), R: new Float64Array(ASH_TOTAL_SAMPLES_HRIR) })));
+      const nearestIndices = [];
+      const lpSosShift = designButterworthSosAsh(10000, 44100, 8, "lp");
+      let populateSamples = Math.min(ASH_TOTAL_SAMPLES_HRIR, src.irLen);
+      if (src.fs !== 44100) populateSamples = roundHalfEven((populateSamples * 44100) / src.fs);
+      let cellCount = 0;
+      for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
+        for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
+          const idx = sofaFindNearestDirectionAsh(positions, src.nMeasurements, ASH_GRID_AZIMS[a], ASH_GRID_ELEVS[e], dirFix);
+          nearestIndices.push(idx);
+          const chans = [];
+          for (let c = 0; c < 2; c++) {
+            const recIdx = Math.min(c, src.nReceivers - 1);
+            const raw = new Float64Array(src.irLen);
+            const base = (idx * src.nReceivers + recIdx) * src.irLen;
+            for (let i = 0; i < src.irLen; i++) raw[i] = Number(src.irFlat[base + i]) || 0;
+            chans.push(src.fs !== 44100 ? resamplePolyAsh(raw, src.fs, 44100) : raw);
+          }
+          // shift_2d_impulse_response(target 58) on the resampled pair
+          const lpChans = chans.map((ch) => sosFilterAsh(ch, lpSosShift));
+          let earliest = Infinity;
+          for (const arr of lpChans) {
+            let bi = 0;
+            for (let i = 1; i < arr.length; i++) if (arr[i] > arr[bi]) bi = i;
+            if (bi < earliest) earliest = bi;
+          }
+          const targetIdx = Math.min(58, Math.min(chans[0].length, chans[1].length) - 1);
+          const shift = targetIdx - earliest;
+          const copyN = Math.min(populateSamples, chans[0].length, ASH_TOTAL_SAMPLES_HRIR);
+          const cell = grid[e][a];
+          const dsts = [cell.L, cell.R];
+          for (let c = 0; c < 2; c++) {
+            for (let i = 0; i < copyN; i++) {
+              const sIdx = i - shift;
+              dsts[c][i] = sIdx >= 0 && sIdx < chans[c].length ? chans[c][sIdx] : 0;
+            }
+          }
+          cellCount++;
+          if (cellCount % 180 === 0) {
+            if (opts.onProgress) await opts.onProgress(cellCount / (ASH_GRID_ELEVS.length * ASH_GRID_AZIMS.length), "Stage 1/6: Building HRIR grid (nearest-direction mapping)...");
+            await yieldUi();
+          }
+        }
       }
-      return dirs;
+
+      if (opts.preprocessed) {
+        return { grid, positions, nearestIndices, ctf: null };
+      }
+
+      // DF EQ: per-elevation dB means (fr_flat = 0), averaged over elevations.
+      if (opts.onProgress) await opts.onProgress(0.55, "Stage 2/6: HRIR diffuse-field EQ (raw SOFA workflow)...");
+      const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
+      const elevResults = [];
+      for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
+        const sumDb = new Float64Array(dfHalf);
+        let count = 0;
+        for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
+          for (const key of ["L", "R"]) {
+            const mag = rfftMagnitudeAsh(grid[e][a][key], dfNf);
+            for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
+            count++;
+          }
+        }
+        const elevAvg = new Float64Array(dfHalf);
+        if (count > 0) for (let b = 0; b < dfHalf; b++) elevAvg[b] = sumDb[b] / count;
+        elevResults.push(elevAvg);
+        if (opts.onProgress) await opts.onProgress(0.55 + 0.2 * (e / ASH_GRID_ELEVS.length), "Stage 2/6: HRIR diffuse-field EQ (averaging elevations)...");
+        await yieldUi();
+      }
+      let numResults = 0;
+      const avgDb = new Float64Array(dfHalf);
+      for (const res of elevResults) {
+        let s = 0;
+        for (let b = 0; b < dfHalf; b++) s += Math.abs(res[b]);
+        if (s > 0) { numResults++; for (let b = 0; b < dfHalf; b++) avgDb[b] += res[b]; }
+      }
+      if (numResults > 0) for (let b = 0; b < dfHalf; b++) avgDb[b] /= numResults;
+      const avgMag = new Float64Array(dfHalf);
+      for (let b = 0; b < dfHalf; b++) avgMag[b] = Math.pow(10.0, avgDb[b] / 20.0);
+
+      // Sparse-direction CTF adjustment (upstream: <16 unique rounded dirs
+      // or single-elevation datasets), multiplied into the average magnitude.
+      const roundedDirs = roundedDirectionsFromIndicesAsh(nearestIndices, positions);
+      const uniqueRounded = new Set(roundedDirs.map(([az, el]) => `${az},${el}`));
+      const uniqueElevations = new Set();
+      for (let m = 0; m < src.nMeasurements; m++) uniqueElevations.add(Math.round((Number(positions[m * 3 + 1]) || 0) * 1000) / 1000);
+      let adjMagSm = null;
+      if (uniqueRounded.size < 16 || uniqueElevations.size === 1) {
+        if (opts.onProgress) await opts.onProgress(0.78, "Stage 2/6: Sparse-direction CTF adjustment filter...");
+        adjMagSm = await adjustCtfBasedOnDirectionsAsh(roundedDirs, opts.onProgress);
+        for (let b = 0; b < dfHalf; b++) avgMag[b] *= adjMagSm[b];
+      }
+
+      const lvlMag = levelSpectrumEndsAsh(avgMag, 120, 18500, dfNf, 44100, 7);
+      const avgMagSm = smoothGaussianOctaveAsh(avgMag, dfNf, 6);
+      const lvlMagSm = smoothGaussianOctaveAsh(lvlMag, dfNf, 6);
+      const invMag = new Float64Array(dfHalf);
+      for (let b = 0; b < dfHalf; b++) invMag[b] = Math.pow(10.0, (-20.0 * Math.log10(Math.max(lvlMagSm[b], 1e-12))) / 20.0);
+      const dfFir = buildMinPhaseFilterAsh(invMag, dfNf, 1024, "enhanced");
+      const fir256 = dfFir.slice(0, ASH_TOTAL_SAMPLES_HRIR);
+      // apply_eq_to_hrirs: convolve with first 256 taps, keep first 256 samples
+      for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
+        for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
+          for (const key of ["L", "R"]) {
+            const conv = convolveFft(grid[e][a][key], fir256);
+            const out = new Float64Array(ASH_TOTAL_SAMPLES_HRIR);
+            out.set(conv.subarray(0, Math.min(ASH_TOTAL_SAMPLES_HRIR, conv.length)));
+            grid[e][a][key] = out;
+          }
+        }
+        if (e % 6 === 5) await yieldUi();
+      }
+
+      // LF suppression (upstream apply_hp_to_hrirs, order CN.ORDER = 9)
+      if (opts.lfSuppression) {
+        if (opts.onProgress) await opts.onProgress(0.88, "Stage 2/6: HRIR LF suppression (Butterworth HP)...");
+        for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
+          for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
+            for (const key of ["L", "R"]) {
+              grid[e][a][key] = applyButterworthAsh(grid[e][a][key], opts.suppCutoffHz, 44100, 9, "hp", opts.suppZeroPhase);
+            }
+          }
+          if (e % 6 === 5) await yieldUi();
+        }
+      }
+
+      // Upstream saves the built dataset as float32 and generation reloads it
+      // as float64 — replicate that rounding exactly.
+      for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
+        for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
+          for (const key of ["L", "R"]) {
+            const arr = grid[e][a][key];
+            for (let i = 0; i < arr.length; i++) arr[i] = Math.fround(arr[i]);
+          }
+        }
+      }
+
+      // CTF magnitudes for the optional DF-calibration reversal modes:
+      // min-phase FIR round-trips exactly as upstream's saved CTF WAVs.
+      const ctfMagDbOf = (magHalf, truncLen) => {
+        const fir = buildMinPhaseFilterAsh(magHalf, dfNf, truncLen, "enhanced");
+        const mag = rfftMagnitudeAsh(fir, dfNf);
+        const db = new Float64Array(dfHalf);
+        for (let b = 0; b < dfHalf; b++) db[b] = 20.0 * Math.log10(Math.max(mag[b], 1e-12));
+        return db;
+      };
+      const ctf = {
+        plainDb: ctfMagDbOf(avgMagSm, 4096),
+        leDb: ctfMagDbOf(lvlMagSm, 4096),
+        adjDb: adjMagSm ? ctfMagDbOf(adjMagSm, 1024) : null
+      };
+      return { grid, positions, nearestIndices, ctf };
     }
 
-    function buildAnalyticalHrir(azDeg, elDeg, fs, len = 512) {
-      // Spherical-head Woodworth ITD + frequency-dependent head-shadowing ILD + directional pinna cues
-      // Calibrated to -6.5 dB (0.475) reference direct level so mono L+R sums near 0 dB unity
-      const azRad = (azDeg * Math.PI) / 180;
-      const elRad = (elDeg * Math.PI) / 180;
-      const headRadius = 0.0875;
-      const c = 343.0;
-      const sinAz = Math.sin(azRad) * Math.cos(elRad);
-      const cosAz = Math.cos(azRad) * Math.cos(elRad);
-      const itdSec = (headRadius / c) * (Math.abs(sinAz) + Math.abs(Math.asin(Math.max(-1, Math.min(1, sinAz)))));
-      const baseOffset = 60;
-      const delayL = baseOffset + (sinAz < 0 ? Math.round(itdSec * fs) : 0);
-      const delayR = baseOffset + (sinAz > 0 ? Math.round(itdSec * fs) : 0);
-      const refGain = 0.460; // -6.74 dB per channel -> exact -0.75 dB mono sum
-      const L = new Float64Array(len);
-      const R = new Float64Array(len);
-      if (delayL < len) L[delayL] = refGain;
-      if (delayR < len) R[delayR] = refGain;
-
-      // Contralateral acoustic head shadow (matches real HATS -16 dB HF ILD so LL+RL never cancels at 4-16 kHz)
-      const shadowDbL = sinAz < 0 ? -16.0 * Math.abs(sinAz) : 1.0 * Math.abs(sinAz);
-      const shadowDbR = sinAz > 0 ? -16.0 * Math.abs(sinAz) : 1.0 * Math.abs(sinAz);
-      const shL = computeBiquadCoeffs("hs", 1800, shadowDbL, 0.55, fs);
-      const shR = computeBiquadCoeffs("hs", 1800, shadowDbR, 0.55, fs);
-
-      // Front-to-back directional pinna gain (survives diffuse-field calibration at ±30° frontal!)
-      const frontPinnaDb = 4.0 * cosAz; // +3.5 dB @ ±30°, -4.0 dB @ rear
-      const pinna = computeBiquadCoeffs("pk", 3300, frontPinnaDb, 1.1, fs);
-      const hfFrontShelf = computeBiquadCoeffs("hs", 12500, 6.0 * cosAz, 0.7, fs);
-      const notchF = Math.min(fs * 0.42, 7600 + 1800 * Math.sin(elRad));
-      const notch = computeBiquadCoeffs("pk", notchF, -1.8 * (1.0 - 0.5 * Math.max(0, cosAz)), 2.5, fs);
-
-      const tmpL = new Float32Array(len);
-      const tmpR = new Float32Array(len);
-      applyBiquadBuffer(L, tmpL, shL);
-      applyBiquadBuffer(tmpL, tmpL, pinna);
-      applyBiquadBuffer(tmpL, tmpL, hfFrontShelf);
-      applyBiquadBuffer(tmpL, tmpL, notch);
-      applyBiquadBuffer(R, tmpR, shR);
-      applyBiquadBuffer(tmpR, tmpR, pinna);
-      applyBiquadBuffer(tmpR, tmpR, hfFrontShelf);
-      applyBiquadBuffer(tmpR, tmpR, notch);
-      for (let i = 0; i < len; i++) { L[i] = tmpL[i]; R[i] = tmpR[i]; }
-      return { L, R };
+    // Upstream adjust_ctf_based_on_directions: adjustment = (all-direction
+    // reference CTF) - (selected-directions CTF), dB domain, 1/12-oct smoothed.
+    async function adjustCtfBasedOnDirectionsAsh(roundedDirs, onProgress) {
+      const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
+      const ref = await fetchAshNpyMatrix("data/interim/hrir/intrp/hrir_averaged_reference.npy");
+      const s = ref.shape;
+      const hasLead = s.length === 5;
+      const nElev = hasLead ? s[1] : s[0];
+      const nAzim = hasLead ? s[2] : s[1];
+      const nCh = hasLead ? s[3] : s[2];
+      const nSamp = s[s.length - 1];
+      const dirDb = async (flatIdx, ch, acc) => {
+        const base = (flatIdx * nCh + ch) * nSamp;
+        const seg = new Float64Array(nSamp);
+        for (let i = 0; i < nSamp; i++) seg[i] = Number(ref.values[base + i]) || 0;
+        const mag = rfftMagnitudeAsh(seg, dfNf);
+        for (let b = 0; b < dfHalf; b++) acc[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
+      };
+      // All-direction mean (cached on ashState; 1800 dirs x 2 ch FFTs, once)
+      if (!ashState.ctfRefAllDb) {
+        ashState.ctfRefAllDb = (async () => {
+          const allDb = new Float64Array(dfHalf);
+          let cnt = 0;
+          const total = nElev * nAzim;
+          for (let d = 0; d < total; d++) {
+            for (let ch = 0; ch < nCh; ch++) { await dirDb(d, ch, allDb); cnt++; }
+            if (d % 180 === 179) {
+              if (onProgress) onProgress(0.8 + 0.08 * (d / total), "Stage 2/6: CTF reference average (sparse adjustment)...");
+              await new Promise((r) => setTimeout(r, 0));
+            }
+          }
+          if (cnt > 0) for (let b = 0; b < dfHalf; b++) allDb[b] /= cnt;
+          return allDb;
+        })();
+      }
+      const allDb = await ashState.ctfRefAllDb;
+      const selected = new Set();
+      for (const [azR, elR] of roundedDirs) {
+        let eIdx = roundHalfEven((elR - (-60)) / 5);
+        eIdx = Math.max(0, Math.min(nElev - 1, eIdx));
+        let aIdx = ((roundHalfEven(azR / 5) % nAzim) + nAzim) % nAzim;
+        aIdx = Math.max(0, Math.min(nAzim - 1, aIdx));
+        selected.add(eIdx * nAzim + aIdx);
+      }
+      const selDb = new Float64Array(dfHalf);
+      let selCnt = 0;
+      for (const flatIdx of selected) {
+        for (let ch = 0; ch < nCh; ch++) { await dirDb(flatIdx, ch, selDb); selCnt++; }
+      }
+      if (selCnt > 0) for (let b = 0; b < dfHalf; b++) selDb[b] /= selCnt;
+      const adjMag = new Float64Array(dfHalf);
+      for (let b = 0; b < dfHalf; b++) adjMag[b] = Math.pow(10.0, (allDb[b] - selDb[b]) / 20.0);
+      return smoothGaussianOctaveAsh(adjMag, dfNf, 12);
     }
 
+    // Upstream brir_generation.sub_brir_align (port): level/polarity/shift
+    // alignment of the LFR sub-BRIR against the pre-division LL sample.
+    // subIr is mutated in place; both channels share shift + polarity.
+    function subBrirAlignAsh(subIr, brirSample, fCrossover, orderVar, nFft) {
+      const fs = 44100;
+      const effOrder = Math.max(1, Math.trunc(orderVar / 2));
+      const lpSos = designButterworthSosAsh(fCrossover, fs, effOrder, "lp");
+      const shiftQuota = Math.trunc((1.05 * fs) / fCrossover / 2);
+      const minShift = Math.floor((-shiftQuota / 2) / 10) * 10;
+      const maxShift = Math.ceil((shiftQuota / 2) / 10) * 10;
+      const peakWindow = Math.trunc((fs / fCrossover) * 0.95);
+      const fb0 = Math.trunc((20 * nFft) / fs);
+      const fb1 = Math.trunc((170 * nFft) / fs);
+      const magS = rfftMagnitudeAsh(subIr[0], nFft);
+      let sumS = 0, cntS = 0;
+      for (let b = fb0; b < fb1 && b < magS.length; b++) { sumS += magS[b]; cntS++; }
+      const avgMag = cntS ? sumS / cntS : 0;
+      if (avgMag) for (let c = 0; c < 2; c++) for (let i = 0; i < nFft; i++) subIr[c][i] /= avgMag;
+      const brirLp = sosFiltfiltAsh(brirSample, lpSos);
+      const subLp = sosFiltfiltAsh(subIr[0], lpSos);
+      const n = brirLp.length;
+      const evalAlign = (pol) => {
+        let bestOverall = -Infinity, bestShift = minShift;
+        for (let sh = minShift; sh < maxShift; sh += 10) {
+          let best = 0;
+          for (let hop = 0; hop < 48; hop++) {
+            const start = hop * 25;
+            const end = Math.min(start + peakWindow, n);
+            if (end <= start) continue;
+            let mx = -Infinity, mn = Infinity;
+            for (let i = start; i < end; i++) {
+              let si = (i - sh) % n;
+              if (si < 0) si += n;
+              const v = brirLp[i] + pol * subLp[si];
+              if (v > mx) mx = v;
+              if (v < mn) mn = v;
+            }
+            const pp = mx - mn;
+            if (pp > best) best = pp;
+          }
+          if (best > bestOverall) { bestOverall = best; bestShift = sh; }
+        }
+        return { best: bestOverall, shift: bestShift };
+      };
+      const resP = evalAlign(1), resN = evalAlign(-1);
+      const usePos = resP.best > resN.best;
+      const chosenShift = usePos ? resP.shift : resN.shift;
+      const chosenPol = usePos ? 1 : -1;
+      for (let c = 0; c < 2; c++) {
+        const src = subIr[c];
+        const rolled = new Float64Array(nFft);
+        for (let i = 0; i < nFft; i++) {
+          let si = (i - chosenShift) % nFft;
+          if (si < 0) si += nFft;
+          rolled[i] = src[si] * chosenPol;
+        }
+        if (chosenShift < 0) {
+          for (let i = nFft + chosenShift; i < nFft; i++) rolled[i] = 0;
+          for (let i = 0; i < Math.min(30, nFft); i++) rolled[i] *= hannWindowValue(60, i);
+        }
+        subIr[c].set(rolled);
+      }
+      return { shift: chosenShift, polarity: chosenPol };
+    }
+
+    // Upstream brir_export post-process direction set (variant 1, spatial_res 0):
+    // elevations -30..30 step 15, azimuths %15==0 or in AZ_ANGLES_ALL_WAV_CIRC.
+    const ASH_POST_ELEVS = [-30, -15, 0, 15, 30];
+    const ASH_POST_AZIMS_CIRC = [0, 5, 15, 20, 25, 30, 35, 40, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300, 315, 320, 325, 330, 335, 340, 345, 355];
+    function ashPostAzimuths() {
+      const set = new Set(ASH_POST_AZIMS_CIRC);
+      for (let az = 0; az < 360; az += 15) set.add(az);
+      return [...set].sort((a, b) => a - b);
+    }
