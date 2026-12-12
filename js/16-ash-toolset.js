@@ -3,9 +3,105 @@
      * 15. ASH TOOLSET BINAURAL ENGINE (GITHUB FETCHER, SOFA PARSER & 4CH WAV EXPORT)
      * ============================================================================
      */
-    const ASH_GITHUB_RAW_BASE = "https://raw.githubusercontent.com/ShanonPearce/ASH-Toolset/main/";
+    // Pinned to the upstream commit the goldens were generated against
+    // (metadata v4.2.2); bump deliberately with new goldens, never track main.
+    const ASH_UPSTREAM_COMMIT = "8e36665b24880e4abd73f6dd924f1d839a2aab0e";
+    const ASH_GITHUB_RAW_BASE = `https://raw.githubusercontent.com/ShanonPearce/ASH-Toolset/${ASH_UPSTREAM_COMMIT}/`;
     const ASH_REVERB_META_URL = `${ASH_GITHUB_RAW_BASE}data/interim/reverberation/reverberation_metadata_v3.csv`;
     const ASH_HRIR_META_URL = `${ASH_GITHUB_RAW_BASE}data/interim/hrir/hrir_metadata.csv`;
+    // Upstream load_hrirs_list skips the SOFA rebuild for these listeners
+    // (gdrive_url_high rows) and always uses the precompiled repo NPY.
+    const ASH_GDRIVE_HIGH_IDS = new Set(["B&K-4128", "MMHR-B&K-4128C", "MMHR-DADEC", "MMHR-HMSII.2", "MMHR-KEMAR", "PKU-KEMAR-N", "PKU-KEMAR-L"]);
+
+    function ashRepoRelPath(url) {
+      const s = String(url || "");
+      if (s.startsWith(ASH_GITHUB_RAW_BASE)) return s.slice(ASH_GITHUB_RAW_BASE.length);
+      const m = s.match(/\/ShanonPearce\/ASH-Toolset\/(?:main|[0-9a-f]{40})\/(.+)$/);
+      return m ? m[1] : s;
+    }
+
+    // CORS fallback for SOFA hosts that send no ACAO header (sofacoustics.org).
+    // Templates come from ?ashProxy=, localStorage, or the Advanced UI field;
+    // "{url}" in a template is replaced with the encoded target URL.
+    function ashProxyTemplates() {
+      const out = [];
+      try { const q = new URLSearchParams(location.search).get("ashProxy"); if (q) out.push(q); } catch (_) {}
+      try { const s = localStorage.getItem("ashCorsProxy"); if (s && s.trim()) out.push(s.trim()); } catch (_) {}
+      const el = document.getElementById("advCorsProxy");
+      if (el && el.value && el.value.trim() && !out.includes(el.value.trim())) out.push(el.value.trim());
+      return out.filter(Boolean);
+    }
+
+    const ASH_IDB_NAME = "pubicAshCacheV1";
+    function ashIdbOpen() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+        const rq = indexedDB.open(ASH_IDB_NAME, 1);
+        rq.onupgradeneeded = () => { rq.result.createObjectStore("blobs"); };
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error);
+      });
+    }
+    async function ashCacheGet(key) {
+      try {
+        const db = await ashIdbOpen();
+        const hit = await new Promise((resolve, reject) => {
+          const tx = db.transaction("blobs", "readonly");
+          const rq = tx.objectStore("blobs").get(key);
+          rq.onsuccess = () => resolve(rq.result || null);
+          rq.onerror = () => reject(rq.error);
+        });
+        db.close();
+        return hit && hit.buf ? hit.buf : null;
+      } catch (_) { return null; }
+    }
+    async function ashCachePut(key, buf) {
+      try {
+        if (!buf || buf.byteLength > 96 * 1024 * 1024) return;
+        const db = await ashIdbOpen();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction("blobs", "readwrite");
+          tx.objectStore("blobs").put({ buf: buf.slice(0) }, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      } catch (_) {}
+    }
+
+    // Single fetch path for all ASH datasets: IndexedDB cache (pinned URLs are
+    // immutable), then direct, then configured CORS proxies. Throws on failure
+    // so synthesis fails closed instead of silently dropping a dataset.
+    async function fetchAshArrayBuffer(url, opts = {}) {
+      const useCache = opts.cache !== false;
+      if (useCache) {
+        const hit = await ashCacheGet(url);
+        if (hit) return { buf: hit, viaProxy: false, fromCache: true };
+      }
+      let lastErr = null;
+      try {
+        const res = await fetch(url);
+        if (res.ok) {
+          const buf = await res.arrayBuffer();
+          if (useCache) await ashCachePut(url, buf);
+          return { buf, viaProxy: false, fromCache: false };
+        }
+        lastErr = new Error(`HTTP ${res.status} fetching ${url}`);
+      } catch (e) { lastErr = e; }
+      for (const tpl of ashProxyTemplates()) {
+        const purl = tpl.includes("{url}") ? tpl.split("{url}").join(encodeURIComponent(url)) : tpl + encodeURIComponent(url);
+        try {
+          const res = await fetch(purl);
+          if (res.ok) {
+            const buf = await res.arrayBuffer();
+            if (useCache) await ashCachePut(url, buf);
+            return { buf, viaProxy: true, fromCache: false };
+          }
+          lastErr = new Error(`HTTP ${res.status} via proxy for ${url}`);
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr || new Error(`ASH fetch failed: ${url}`);
+    }
 
     const ASH_CURATED_SPACES = (typeof ASH_BUILTIN_SPACES !== "undefined" && Array.isArray(ASH_BUILTIN_SPACES))
       ? ASH_BUILTIN_SPACES
@@ -58,7 +154,9 @@
       loadedRoomIr: null, // { id, name, fs, rt60, channels: [Float64Array...] }
       loadedListenerSofa: null, // { name, fs, irs, sourcePositions, nMeasurements, irLen }
       h5ReadyPromise: null,
-      npyCache: new Map() // ASH EQ-FIR / LF-BRIR .npy matrices by repo path
+      npyCache: new Map(), // ASH EQ-FIR / LF-BRIR .npy matrices by repo path
+      userRoomTargetFir: null, // Float64Array from user .npy upload (upstream user room targets)
+      userSubChs: null // [L,R] Float64Arrays from user .npy upload (upstream AS-import sub responses)
     };
 
     function classifySpaceCategory(name, col1 = "", col2 = "") {
@@ -502,25 +600,27 @@
 
       ashState.catalogPromise = (async () => {
         try {
+          const catOpts = { cache: !force };
           const [metaRes, reverbRes, hrirRes] = await Promise.allSettled([
-            fetch(`${ASH_GITHUB_RAW_BASE}metadata.json`),
-            fetch(ASH_REVERB_META_URL),
-            fetch(ASH_HRIR_META_URL)
+            fetchAshArrayBuffer(`${ASH_GITHUB_RAW_BASE}metadata.json`, catOpts),
+            fetchAshArrayBuffer(ASH_REVERB_META_URL, catOpts),
+            fetchAshArrayBuffer(ASH_HRIR_META_URL, catOpts)
           ]);
+          const dec = (r) => new TextDecoder().decode(r.value.buf);
 
-          if (metaRes.status === "fulfilled" && metaRes.value.ok) {
-            ashState.metadata = await metaRes.value.json();
+          if (metaRes.status === "fulfilled") {
+            try { ashState.metadata = JSON.parse(dec(metaRes)); } catch (_) {}
           }
 
           let spaces = [...ASH_CURATED_SPACES];
-          if (reverbRes.status === "fulfilled" && reverbRes.value.ok) {
-            const rows = parseCsvRows(await reverbRes.value.text());
+          if (reverbRes.status === "fulfilled") {
+            const rows = parseCsvRows(dec(reverbRes));
             if (rows.length > 0) {
               spaces = rows
                 .filter((r) => r.id)
                 .map((r) => {
                   const ghub = r.ghub_link || "";
-                  const path = ghub.startsWith(ASH_GITHUB_RAW_BASE) ? ghub.slice(ASH_GITHUB_RAW_BASE.length) : (ghub || null);
+                  const path = ashRepoRelPath(ghub) || null;
                   const col1 = r.collection_1 || "";
                   const col2 = r.collection_2 || "";
                   const isAnechoic = r.id === "AS-148" || col1.toLowerCase() === "anechoic";
@@ -547,8 +647,8 @@
           ashState.spaces = spaces;
 
           let datasets = ASH_CURATED_DATASETS;
-          if (hrirRes.status === "fulfilled" && hrirRes.value.ok) {
-            const rows = parseCsvRows(await hrirRes.value.text());
+          if (hrirRes.status === "fulfilled") {
+            const rows = parseCsvRows(dec(hrirRes));
             if (rows.length > 0) {
               const dummyMap = new Map();
               const humanMap = new Map();
@@ -617,8 +717,9 @@
         return sp.category === cat;
       });
       sel.innerHTML = filtered.map((sp) => `<option value="${sp.id}">${sp.id} — ${String(sp.name).replace(/\s*-\s*AS-\d+\s*$/, "")}${sp.rt60 > 0 ? ` (RT60 ~${sp.rt60.toFixed(2)}s)` : ""}</option>`).join("");
+      // No valid previous selection -> upstream GUI default (first CSV space).
       if (filtered.some((sp) => sp.id === prev)) sel.value = prev;
-      else if (filtered.some((sp) => sp.id === "AS-043")) sel.value = "AS-043";
+      else if (filtered.length) sel.value = filtered[0].id;
     }
 
     function populateAshDatasetSelect() {
@@ -643,6 +744,8 @@
       const prev = dsSel.value;
       dsSel.innerHTML = list.map((d) => `<option value="${d.id}">${d.name}</option>`).join("");
       if (list.some((d) => d.id === prev)) dsSel.value = prev;
+      // Upstream GUI default listener lives in the MMHR dataset (dummy heads).
+      else if (lType === "dummy" && list.some((d) => d.id === "MMHR")) dsSel.value = "MMHR";
       populateAshListenerSelect();
     }
 
@@ -657,7 +760,14 @@
         lSel.innerHTML = `<option value="">No listeners in dataset</option>`;
         return;
       }
+      const prevIdx = lSel.value;
       lSel.innerHTML = ds.listeners.map((l, idx) => `<option value="${idx}">${l.name}</option>`).join("");
+      if (prevIdx !== "" && ds.listeners[Number(prevIdx)]) lSel.value = prevIdx;
+      // Upstream GUI default listener (hrir_metadata.csv default=Yes row).
+      else if (lType === "dummy" && ds.id === "MMHR") {
+        const pref = ds.listeners.findIndex((l) => l.id === "MMHR-B&K-4128C");
+        if (pref >= 0) lSel.value = String(pref);
+      }
     }
 
     async function fetchSelectedRoomFile() {
@@ -681,12 +791,12 @@
       }
 
       if (sp.path) {
-        const url = sp.path.startsWith("http") ? sp.path : `${ASH_GITHUB_RAW_BASE}${sp.path}`;
+        const relPath = ashRepoRelPath(sp.path);
+        const url = relPath.startsWith("http") ? relPath : `${ASH_GITHUB_RAW_BASE}${relPath}`;
         pill.textContent = "Fetching room...";
         try {
-          const res = await fetch(encodeURI(url));
-          if (res.ok) {
-            const buf = await res.arrayBuffer();
+          {
+            const { buf } = await fetchAshArrayBuffer(encodeURI(url));
             if (url.toLowerCase().endsWith(".npy")) {
               const npy = parseNpyArrayBuffer(buf);
               const roomNpy = npyRoomToFourCh(npy);
@@ -730,9 +840,16 @@
 
       if (!listener) return;
       const candidates = [];
-      if (listener.url) candidates.push({ kind: "sofa", url: listener.url });
-      if (listener.urlAlt) candidates.push({ kind: "sofa", url: listener.urlAlt });
-      if (listener.npyPath) candidates.push({ kind: "npy", url: `${ASH_GITHUB_RAW_BASE}${listener.npyPath}` });
+      // Canonical target is the upstream GUI-cold semantics: SOFA-built
+      // datasets, except gdrive_url_high listeners which upstream always
+      // takes from the precompiled repo NPY (no SOFA build).
+      if (ASH_GDRIVE_HIGH_IDS.has(listener.id)) {
+        if (listener.npyPath) candidates.push({ kind: "npy", url: `${ASH_GITHUB_RAW_BASE}${listener.npyPath}` });
+      } else {
+        if (listener.url) candidates.push({ kind: "sofa", url: listener.url });
+        if (listener.urlAlt) candidates.push({ kind: "sofa", url: listener.urlAlt });
+        if (listener.npyPath) candidates.push({ kind: "npy", url: `${ASH_GITHUB_RAW_BASE}${listener.npyPath}` });
+      }
 
       if (candidates.length === 0) {
         pill.textContent = "External Dataset";
@@ -746,12 +863,12 @@
       let lastErr = null;
       for (const cand of candidates) {
         try {
-          const res = await fetch(encodeURI(cand.url));
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          const buf = await res.arrayBuffer();
+          const { buf, viaProxy, fromCache } = await fetchAshArrayBuffer(encodeURI(cand.url));
           const sofa = cand.kind === "npy"
             ? npyHrirToSofaData(parseNpyArrayBuffer(buf), listener.name)
             : await parseSofaArrayBuffer(buf, listener.name);
+          sofa.loadedViaProxy = viaProxy;
+          sofa.loadedFromCache = fromCache;
           if (listener.flipPolarity && sofa.irFlat) {
             for (let i = 0; i < sofa.irFlat.length; i++) sofa.irFlat[i] = -sofa.irFlat[i];
             sofa.catalogFlipApplied = true;
@@ -762,7 +879,10 @@
           ashState.loadedListenerSofa = sofa;
           const tag = cand.kind === "npy" ? "NPY" : "SOFA";
           pill.textContent = `${tag} Loaded (${sofa.irLen} smp)`;
-          metaBox.textContent = `${tag} Loaded: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz${listener.flipPolarity ? " (polarity flipped)" : ""}`;
+          const prov = cand.kind === "npy"
+            ? (ASH_GDRIVE_HIGH_IDS.has(listener.id) ? "precompiled (upstream gdrive-high path)" : "precompiled repo NPY — deviation from fresh upstream SOFA build")
+            : "SOFA fresh build (upstream GUI-cold path)";
+          metaBox.textContent = `${tag} Loaded: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz | ${prov}${sofa.loadedViaProxy ? " via CORS proxy" : ""}${listener.flipPolarity ? " | polarity flipped" : ""}`;
           showToast(`Fetched & parsed ${tag} listener: ${listener.name}`, "success");
           return;
         } catch (err) {
@@ -770,8 +890,8 @@
         }
       }
 
-      pill.textContent = "SOFA Fetch Fallback";
-      metaBox.textContent = `Could not fetch ${listener.name} (${lastErr?.message || "CORS/network"}). Using analytical HATS HRIR or upload local .sofa.`;
+      pill.textContent = "SOFA Fetch Failed";
+      metaBox.textContent = `Could not fetch ${listener.name} (${lastErr?.message || "CORS/network"}). Generation is blocked — set a CORS proxy in Advanced Settings or upload the .sofa locally.`;
       ashState.loadedListenerSofa = null;
     }
 
@@ -967,6 +1087,220 @@
         }
       }
       return out;
+    }
+
+    // ---- Spatial-resolution direction grids (upstream CN.SP... tables) ----
+    // Process grid (variant 0): elev multiple of PR step, azim multiple of 5.
+    function ashProcessElevs(spatialRes) {
+      const out = [];
+      if (spatialRes === 0) { for (let e = -60; e <= 60; e += 15) out.push(e); }
+      else { for (let e = -60; e <= 60; e += 5) out.push(e); }
+      return out;
+    }
+    // Post-processing grid (variant 1) — also the max_amp domain upstream.
+    function ashPostGrid(spatialRes) {
+      if (spatialRes === 2) {
+        const elevs = [], azims = [];
+        for (let e = -60; e <= 60; e += 5) elevs.push(e);
+        for (let a = 0; a < 360; a += 5) azims.push(a);
+        return { elevs, azims };
+      }
+      const azSet = new Set(ASH_POST_AZIMS_CIRC);
+      for (let a = 0; a < 360; a += 15) azSet.add(a);
+      const azims = [...azSet].sort((x, y) => x - y);
+      if (spatialRes === 1) {
+        // elev %15==0 within -45..45, plus ELEV_ANGLES_WAV_MED extras
+        const es = new Set([-45, -30, -15, -10, -5, 0, 5, 10, 15, 30, 45]);
+        return { elevs: [...es].sort((x, y) => x - y), azims };
+      }
+      return { elevs: [-30, -15, 0, 15, 30], azims };
+    }
+
+    function solveCholeskyAsh(amat, bvec) {
+      const n = bvec.length;
+      const L = Float64Array.from(amat);
+      for (let i = 0; i < n; i++) {
+        for (let j = 0; j <= i; j++) {
+          let s = L[i * n + j];
+          for (let k = 0; k < j; k++) s -= L[i * n + k] * L[j * n + k];
+          if (i === j) {
+            if (!(s > 0) || !isFinite(s)) return null;
+            L[i * n + j] = Math.sqrt(s);
+          } else {
+            L[i * n + j] = s / L[j * n + j];
+          }
+        }
+        for (let j = i + 1; j < n; j++) L[i * n + j] = 0;
+      }
+      const y = new Float64Array(n);
+      for (let i = 0; i < n; i++) {
+        let s = bvec[i];
+        for (let k = 0; k < i; k++) s -= L[i * n + k] * y[k];
+        y[i] = s / L[i * n + i];
+      }
+      const x = new Float64Array(n);
+      for (let i = n - 1; i >= 0; i--) {
+        let s = y[i];
+        for (let k = i + 1; k < n; k++) s -= L[k * n + i] * x[k];
+        x[i] = s / L[i * n + i];
+      }
+      return x;
+    }
+
+    // Upstream equalize_brirs_parametric calibration mode (50 peaking SOS,
+    // bounds f0/gain/Q). scipy fits with L-BFGS-B on the same objective; we
+    // fit the identical residual with bound-projected Levenberg–Marquardt and
+    // an analytic Jacobian — validated by response diff, not bit-exactness.
+    function buildParametricEqAsh(halfMagInv, lowHz, highHz) {
+      const fs = 44100, nFftP = 8192, halfP = (nFftP >> 1) + 1, numF = 50, nPar = numF * 3;
+      const invLen = halfMagInv.length;
+      const diffDb = new Float64Array(halfP);
+      for (let i = 0; i < halfP; i++) {
+        const pos = (i * (invLen - 1)) / (halfP - 1);
+        const lo = Math.floor(pos), hi = Math.min(invLen - 1, lo + 1), t = pos - lo;
+        const mag = Math.max(halfMagInv[lo] * (1 - t) + halfMagInv[hi] * t, 1e-12);
+        diffDb[i] = Math.max(-20, Math.min(20, 20.0 * Math.log10(mag)));
+      }
+      const fitSet = new Set();
+      for (let j = 0; j < 512; j++) {
+        const v = Math.exp((Math.log(4096) * j) / 511);
+        fitSet.add(Math.max(1, Math.min(4096, Math.trunc(v))));
+      }
+      const fitIdx = [...fitSet].sort((a, b) => a - b);
+      const nFit = fitIdx.length;
+      const target = new Float64Array(nFit);
+      const zw = new Float64Array(nFit), z1r = new Float64Array(nFit), z1i = new Float64Array(nFit);
+      const z2r = new Float64Array(nFit), z2i = new Float64Array(nFit);
+      for (let i = 0; i < nFit; i++) {
+        const idx = fitIdx[i];
+        target[i] = diffDb[idx];
+        const w = (2.0 * Math.PI * idx) / nFftP;
+        zw[i] = w;
+        z1r[i] = Math.cos(w); z1i[i] = -Math.sin(w);
+        z2r[i] = Math.cos(2 * w); z2i[i] = -Math.sin(2 * w);
+      }
+      const p = new Float64Array(nPar), loB = new Float64Array(nPar), hiB = new Float64Array(nPar);
+      for (let k = 0; k < numF; k++) {
+        const f0 = Math.exp(Math.log(lowHz) + ((Math.log(highHz) - Math.log(lowHz)) * k) / (numF - 1));
+        const pos = Math.min(halfP - 1.001, (f0 * nFftP) / fs);
+        const lo = Math.floor(pos), g0 = diffDb[lo] + (diffDb[lo + 1] - diffDb[lo]) * (pos - lo);
+        // Optimise in [ln f0, gain, ln Q] — raw-Hz parameters are badly scaled for LM.
+        p[k * 3] = Math.log(f0); p[k * 3 + 1] = g0; p[k * 3 + 2] = 0.0;
+        loB[k * 3] = Math.log(lowHz); hiB[k * 3] = Math.log(highHz);
+        loB[k * 3 + 1] = -15; hiB[k * 3 + 1] = 15;
+        loB[k * 3 + 2] = Math.log(0.5); hiB[k * 3 + 2] = Math.log(5.0);
+      }
+      const C20 = 20.0 / Math.LN10;
+      function evalResp(pp, wantJac) {
+        const resp = new Float64Array(nFit);
+        const jac = wantJac ? new Float64Array(nFit * nPar) : null;
+        for (let k = 0; k < numF; k++) {
+          const f0 = Math.exp(pp[k * 3]), gain = pp[k * 3 + 1], Q = Math.exp(pp[k * 3 + 2]);
+          const A = Math.pow(10.0, gain / 40.0);
+          const w0 = (2.0 * Math.PI * f0) / fs;
+          const sinW0 = Math.sin(w0), cosW0 = Math.cos(w0);
+          const alpha = sinW0 / (2.0 * Q);
+          const b0 = 1 + alpha * A, b1 = -2 * cosW0, b2 = 1 - alpha * A;
+          const a0 = 1 + alpha / A, a1 = -2 * cosW0, a2 = 1 - alpha / A;
+          // coeff derivatives wrt [f0, gain, Q]
+          const dw = (2.0 * Math.PI) / fs;
+          const dA = (A * Math.LN10) / 40.0;
+          const dalphaF = (cosW0 / (2.0 * Q)) * dw, dcosF = -sinW0 * dw;
+          const dalphaQ = -alpha / Q;
+          const derivs = [
+            [dalphaF * A, -2 * dcosF, -dalphaF * A, dalphaF / A, -2 * dcosF, -dalphaF / A],
+            [alpha * dA, 0, -alpha * dA, (-alpha * dA) / (A * A), 0, (alpha * dA) / (A * A)],
+            [dalphaQ * A, 0, -dalphaQ * A, dalphaQ / A, 0, -dalphaQ / A]
+          ];
+          for (let i = 0; i < nFit; i++) {
+            const Nr = b0 + b1 * z1r[i] + b2 * z2r[i];
+            const Ni = b1 * z1i[i] + b2 * z2i[i];
+            const Dr = a0 + a1 * z1r[i] + a2 * z2r[i];
+            const Di = a1 * z1i[i] + a2 * z2i[i];
+            const dd = Dr * Dr + Di * Di;
+            const Hr = (Nr * Dr + Ni * Di) / dd;
+            const Hi = (Ni * Dr - Nr * Di) / dd;
+            const mag = Math.hypot(Hr, Hi);
+            resp[i] += 20.0 * Math.log10(mag + 1e-12);
+            if (jac) {
+              const nn = Nr * Nr + Ni * Ni;
+              const fac = C20 * (mag / (mag + 1e-12));
+              for (let q = 0; q < 3; q++) {
+                const dv = derivs[q];
+                const Npr = dv[0] + dv[1] * z1r[i] + dv[2] * z2r[i];
+                const Npi = dv[1] * z1i[i] + dv[2] * z2i[i];
+                const Dpr = dv[3] + dv[4] * z1r[i] + dv[5] * z2r[i];
+                const Dpi = dv[4] * z1i[i] + dv[5] * z2i[i];
+                const dre = (Npr * Nr + Npi * Ni) / nn - (Dpr * Dr + Dpi * Di) / dd;
+                // chain rule into log-parameter space: d/dlnf0 = f0*d/df0, d/dlnQ = Q*d/dQ
+                jac[i * nPar + k * 3 + q] = fac * dre * (q === 0 ? f0 : q === 2 ? Q : 1);
+              }
+            }
+          }
+        }
+        return { resp, jac };
+      }
+      let cur = evalResp(p, true);
+      let r = new Float64Array(nFit);
+      let cost = 0;
+      for (let i = 0; i < nFit; i++) { r[i] = cur.resp[i] - target[i]; cost += r[i] * r[i]; }
+      let lambda = 1e-3, stale = 0;
+      for (let iter = 0; iter < 250; iter++) {
+        const JTJ = new Float64Array(nPar * nPar);
+        const JTr = new Float64Array(nPar);
+        for (let i = 0; i < nFit; i++) {
+          const rowOff = i * nPar, ri = r[i];
+          for (let a = 0; a < nPar; a++) {
+            const ja = cur.jac[rowOff + a];
+            if (ja === 0) continue;
+            JTr[a] += ja * ri;
+            for (let b = a; b < nPar; b++) JTJ[a * nPar + b] += ja * cur.jac[rowOff + b];
+          }
+        }
+        for (let a = 0; a < nPar; a++) for (let b = a + 1; b < nPar; b++) JTJ[b * nPar + a] = JTJ[a * nPar + b];
+        let accepted = false;
+        for (let attempt = 0; attempt < 30; attempt++) {
+          const Amat = Float64Array.from(JTJ);
+          for (let d = 0; d < nPar; d++) Amat[d * nPar + d] += lambda * JTJ[d * nPar + d] + 1e-12;
+          const neg = new Float64Array(nPar);
+          for (let d = 0; d < nPar; d++) neg[d] = -JTr[d];
+          const delta = solveCholeskyAsh(Amat, neg);
+          if (!delta) { lambda *= 10; continue; }
+          const pTrial = new Float64Array(nPar);
+          for (let d = 0; d < nPar; d++) pTrial[d] = Math.max(loB[d], Math.min(hiB[d], p[d] + delta[d]));
+          const tr = evalResp(pTrial, false);
+          let tc = 0;
+          for (let i = 0; i < nFit; i++) { const e = tr.resp[i] - target[i]; tc += e * e; }
+          if (tc < cost) {
+            const rel = (cost - tc) / Math.max(cost, 1e-30);
+            p.set(pTrial);
+            cost = tc;
+            lambda = Math.max(lambda / 3, 1e-12);
+            accepted = true;
+            if (rel < 1e-11) stale++; else stale = 0;
+            break;
+          }
+          lambda *= 10;
+          if (lambda > 1e13) break;
+        }
+        if (!accepted) break;
+        cur = evalResp(p, true);
+        for (let i = 0; i < nFit; i++) r[i] = cur.resp[i] - target[i];
+        if (stale >= 3) break;
+      }
+      const sections = [];
+      for (let k = 0; k < numF; k++) {
+        const f0 = Math.exp(p[k * 3]), gain = p[k * 3 + 1], Q = Math.exp(p[k * 3 + 2]);
+        const A = Math.pow(10.0, gain / 40.0);
+        const w0 = (2.0 * Math.PI * f0) / fs;
+        const alpha = Math.sin(w0) / (2.0 * Q), cosW0 = Math.cos(w0);
+        const b0 = 1 + alpha * A, b1 = -2 * cosW0, b2 = 1 - alpha * A;
+        const a0 = 1 + alpha / A, a1 = -2 * cosW0, a2 = 1 - alpha / A;
+        sections.push({ b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 });
+      }
+      const impulse = new Float64Array(nFftP);
+      impulse[0] = 1.0;
+      return sosFilterAsh(impulse, sections);
     }
 
     // scipy.signal.butter(..., output='sos') equivalent: digital Butterworth
@@ -1171,11 +1505,13 @@
     async function fetchAshNpyMatrix(relPath) {
       if (!ashState.npyCache) ashState.npyCache = new Map();
       if (!ashState.npyCache.has(relPath)) {
-        ashState.npyCache.set(relPath, (async () => {
-          const res = await fetch(`${ASH_GITHUB_RAW_BASE}${relPath}`);
-          if (!res.ok) throw new Error(`HTTP ${res.status} fetching ${relPath}`);
-          return parseNpyArrayBuffer(await res.arrayBuffer());
-        })());
+        const p = (async () => {
+          const { buf } = await fetchAshArrayBuffer(`${ASH_GITHUB_RAW_BASE}${relPath}`);
+          return parseNpyArrayBuffer(buf);
+        })();
+        // Never cache a rejected promise: a later retry must be able to succeed.
+        p.catch(() => { if (ashState.npyCache.get(relPath) === p) ashState.npyCache.delete(relPath); });
+        ashState.npyCache.set(relPath, p);
       }
       return ashState.npyCache.get(relPath);
     }
@@ -1190,50 +1526,53 @@
       return row;
     }
 
+    // Throws on fetch failure (fail-closed): upstream generation would error
+    // on a missing dict entry, and silently dropping an EQ component changes
+    // the sound. Returns null only for local-only keys with no upstream row
+    // (bk1974/tilt1db legacy room targets, handled by biquads in js/17).
     async function fetchAshEqFir(kind, key) {
-      try {
-        if (kind === "room") {
-          const idx = ASH_ROOM_TARGET_FIR_INDEX[key];
-          if (idx === undefined) return null;
-          const m = await fetchAshNpyMatrix("data/interim/room_targets/room_targets_firs.npy");
-          return ashNpyMatrixRow(m, idx);
+      if (kind === "room") {
+        if (key === "user") {
+          if (!ashState.userRoomTargetFir) throw new Error("User room target .npy not uploaded.");
+          return ashState.userRoomTargetFir;
         }
-        if (kind === "pinna") {
-          const idx = ASH_HP_COMP_FIR_INDEX[key];
-          if (idx === undefined) return null;
-          const m = await fetchAshNpyMatrix("data/interim/headphone_comp/headphone_ear_comp_dataset.npy");
-          return ashNpyMatrixRow(m, idx);
-        }
-        if (kind === "elf") {
-          const idx = ASH_ELF_FIR_INDEX[key];
-          if (idx === undefined) return null;
-          const m = await fetchAshNpyMatrix("data/interim/loudness_comp/loudness_comp_dataset.npy");
-          return ashNpyMatrixRow(m, idx);
-        }
-      } catch (err) {
-        console.warn(`ASH ${kind} FIR fetch failed (${key}):`, err);
+        const idx = ASH_ROOM_TARGET_FIR_INDEX[key];
+        if (idx === undefined) return null;
+        const m = await fetchAshNpyMatrix("data/interim/room_targets/room_targets_firs.npy");
+        return ashNpyMatrixRow(m, idx);
       }
-      return null;
+      if (kind === "pinna") {
+        const idx = ASH_HP_COMP_FIR_INDEX[key];
+        if (idx === undefined) throw new Error(`Unknown driver-to-ear key: ${key}`);
+        const m = await fetchAshNpyMatrix("data/interim/headphone_comp/headphone_ear_comp_dataset.npy");
+        return ashNpyMatrixRow(m, idx);
+      }
+      if (kind === "elf") {
+        const idx = ASH_ELF_FIR_INDEX[key];
+        if (idx === undefined) throw new Error(`Unknown loudness-comp key: ${key}`);
+        const m = await fetchAshNpyMatrix("data/interim/loudness_comp/loudness_comp_dataset.npy");
+        return ashNpyMatrixRow(m, idx);
+      }
+      throw new Error(`Unknown EQ FIR kind: ${kind}`);
     }
 
     // Upstream LF-extension BRIRs: data/interim/lf_brir/lf_brir_dataset_<a-p>.npy,
     // shape [2, N] at 44100 Hz (L/R ear responses, direction-independent).
     async function fetchAshLfBrir(key) {
-      const letter = String(key || "").replace(/^resp_/, "");
-      if (!/^[a-p]$/.test(letter)) return null;
-      try {
-        const m = await fetchAshNpyMatrix(`data/interim/lf_brir/lf_brir_dataset_${letter}.npy`);
-        const perCh = Math.floor(m.values.length / 2);
-        const chs = [0, 1].map((c) => {
-          const row = new Float64Array(perCh);
-          for (let i = 0; i < perCh; i++) row[i] = Number(m.values[c * perCh + i]) || 0;
-          return row;
-        });
-        return chs;
-      } catch (err) {
-        console.warn(`ASH LF BRIR fetch failed (${key}):`, err);
-        return null;
+      if (key === "user") {
+        if (!ashState.userSubChs) throw new Error("User LF-extension .npy not uploaded.");
+        return ashState.userSubChs;
       }
+      const letter = String(key || "").replace(/^resp_/, "");
+      if (!/^[a-p]$/.test(letter)) throw new Error(`Unknown LF-extension key: ${key}`);
+      const m = await fetchAshNpyMatrix(`data/interim/lf_brir/lf_brir_dataset_${letter}.npy`);
+      const perCh = Math.floor(m.values.length / 2);
+      const chs = [0, 1].map((c) => {
+        const row = new Float64Array(perCh);
+        for (let i = 0; i < perCh; i++) row[i] = Number(m.values[c * perCh + i]) || 0;
+        return row;
+      });
+      return chs;
     }
 
     function parseMonoWavFir(arrayBuffer) {
@@ -1279,16 +1618,10 @@
     // return a single delta tap in that case.
     async function fetchAshHpRolloffFir(enabled) {
       if (!enabled) return new Float64Array([1.0]);
-      try {
-        const res = await fetch(`${ASH_GITHUB_RAW_BASE}data/interim/low_frequency_roll-off_compensation.wav`);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const row = parseMonoWavFir(await res.arrayBuffer());
-        if (!row) return new Float64Array([1.0]);
-        return row;
-      } catch (err) {
-        console.warn("ASH headphone roll-off compensation fetch failed:", err);
-        return new Float64Array([1.0]);
-      }
+      const { buf } = await fetchAshArrayBuffer(`${ASH_GITHUB_RAW_BASE}data/interim/low_frequency_roll-off_compensation.wav`);
+      const row = parseMonoWavFir(buf);
+      if (!row) throw new Error("Could not parse ASH low_frequency_roll-off_compensation.wav");
+      return row;
     }
 
     // =========================================================================
@@ -1679,12 +2012,6 @@
       return { shift: chosenShift, polarity: chosenPol };
     }
 
-    // Upstream brir_export post-process direction set (variant 1, spatial_res 0):
-    // elevations -30..30 step 15, azimuths %15==0 or in AZ_ANGLES_ALL_WAV_CIRC.
-    const ASH_POST_ELEVS = [-30, -15, 0, 15, 30];
+    // Upstream AZ_ANGLES_ALL_WAV_CIRC (channel_config_azimuths.csv "yes" set);
+    // ashPostGrid() above builds the per-spatial_res post sets from it.
     const ASH_POST_AZIMS_CIRC = [0, 5, 15, 20, 25, 30, 35, 40, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180, 195, 210, 225, 240, 255, 270, 285, 300, 315, 320, 325, 330, 335, 340, 345, 355];
-    function ashPostAzimuths() {
-      const set = new Set(ASH_POST_AZIMS_CIRC);
-      for (let az = 0; az < 360; az += 15) set.add(az);
-      return [...set].sort((a, b) => a - b);
-    }

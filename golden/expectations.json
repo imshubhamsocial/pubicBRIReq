@@ -140,15 +140,15 @@
   "hp_rolloff_comp": true,
   "export_fs": 44100,
   "frames": 20432,
-  "max_amp": 1.5802136659622192,
-  "scale": 0.3171642192589764,
+  "max_amp": 2.592728853225708,
+  "scale": 0.1933049161711326,
   "peaks": [
-   0.31910836696624756,
-   0.06685220450162888,
-   0.06041902303695679,
-   0.26413169503211975
+   0.3264143466949463,
+   0.06821906566619873,
+   0.061303019523620605,
+   0.2662205696105957
   ],
-  "sha256_wav_pcm24": "e29a6ac6de83b67a08264641aa40efe69e769fa5c11365112677694d1d3ede74",
+  "sha256_wav_pcm24": "eed0dfb6cafdea184c0b6d08b4c912db9c4332da6cab60d48f64f8a9a70847ac",
   "file": "G6_AS006_simple.wav"
  },
  "G1u_AS043_freshSOFAbuild": {
@@ -175,5 +175,167 @@
   ],
   "sha256_wav_pcm24": "f87a81be0a2c7730d52a89013404087aab7ce61db66cf33e6062733853ab92bd",
   "file": "G1u_AS043_freshSOFAbuild.wav"
+ },
+ "G7_AS043_medium": {
+  "space": "AS-043 Listening Room, 3W",
+  "listener": "SADIE-KU-100",
+  "dataset": "repoNPY",
+  "direct_gain_db": 3.0,
+  "room_target": "Flat",
+  "hp_comp": "OE",
+  "elf": "None",
+  "sub": "LFR-I",
+  "crossover_f": 105,
+  "df_mode": "Enhanced",
+  "fir_len": 4096,
+  "export_fs": 44100,
+  "spatial_res": 1,
+  "frames": 24310,
+  "max_amp": 1.55350923538208,
+  "scale": 0.4302156062845921,
+  "peaks": [
+   0.34192538261413574,
+   0.07945609092712402,
+   0.07426607608795166,
+   0.31116628646850586
+  ],
+  "sha256_wav_pcm24": "f88e36d3dd4fc04ef77716e639a6cc094d148e5975382c9a59c1c21470990ee1",
+  "file": "G7_medium_AS043.wav"
+ },
+ "G8_AS043_high": {
+  "space": "AS-043 Listening Room, 3W",
+  "listener": "SADIE-KU-100",
+  "dataset": "repoNPY",
+  "direct_gain_db": 3.0,
+  "room_target": "Flat",
+  "hp_comp": "OE",
+  "elf": "None",
+  "sub": "LFR-I",
+  "crossover_f": 105,
+  "df_mode": "Enhanced",
+  "fir_len": 4096,
+  "export_fs": 44100,
+  "spatial_res": 2,
+  "frames": 24310,
+  "max_amp": 1.55350923538208,
+  "scale": 0.4302156062845921,
+  "peaks": [
+   0.34192538261413574,
+   0.07945609092712402,
+   0.07426607608795166,
+   0.31116628646850586
+  ],
+  "sha256_wav_pcm24": "f88e36d3dd4fc04ef77716e639a6cc094d148e5975382c9a59c1c21470990ee1",
+  "file": "G8_high_AS043.wav"
+ },
+ "G9_AS043_48k": {
+  "space": "AS-043 Listening Room, 3W",
+  "listener": "SADIE-KU-100",
+  "dataset": "repoNPY",
+  "direct_gain_db": 3.0,
+  "room_target": "Flat",
+  "hp_comp": "OE",
+  "elf": "None",
+  "sub": "LFR-I",
+  "crossover_f": 105,
+  "df_mode": "Enhanced",
+  "fir_len": 4096,
+  "export_fs": 48000,
+  "frames": 26460,
+  "max_amp": 1.415268898010254,
+  "scale": 0.47223811567416524,
+  "peaks": [
+   0.3801463842391968,
+   0.0829625129699707,
+   0.07989275455474854,
+   0.395666241645813
+  ],
+  "sha256_wav_pcm24": "927172b8eb7d3c8cc4a19cc403fa691f2d31d2e3ace407be8f758526ccf59961",
+  "file": "G9_48k_AS043.wav"
+ },
+ "G10_AS043_parametric": {
+  "space": "AS-043 Listening Room, 3W",
+  "listener": "SADIE-KU-100",
+  "dataset": "repoNPY",
+  "direct_gain_db": 3.0,
+  "room_target": "Flat",
+  "hp_comp": "OE",
+  "elf": "None",
+  "sub": "LFR-I",
+  "crossover_f": 105,
+  "df_mode": "Parametric",
+  "fir_len": 4096,
+  "export_fs": 44100,
+  "frames": 24310,
+  "max_amp": 1.3264843225479126,
+  "scale": 0.5038460735705182,
+  "peaks": [
+   0.37556374073028564,
+   0.08972012996673584,
+   0.08738970756530762,
+   0.34441304206848145
+  ],
+  "sha256_wav_pcm24": "afb7c04aa6d9da6a2327d59acb9e896972d625937bb6792a7d3a2b68065a510c",
+  "file": "G10_parametric_AS043.wav"
+ },
+ "G11_AS043_speaker": {
+  "space": "AS-043 Listening Room, 3W",
+  "listener": "SADIE-KU-100",
+  "dataset": "repoNPY",
+  "direct_gain_db": 3.0,
+  "room_target": "Flat",
+  "hp_comp": "OE",
+  "elf": "None",
+  "sub": "LFR-I",
+  "crossover_f": 105,
+  "df_mode": "Enhanced",
+  "fir_len": 4096,
+  "export_fs": 44100,
+  "fl": {
+   "az": 45,
+   "elev": 15,
+   "gain_db": 2.0
+  },
+  "fr": {
+   "az": 330,
+   "elev": 0,
+   "gain_db": -3.0
+  },
+  "frames": 24310,
+  "max_amp": 1.415268898010254,
+  "scale": 0.47223811567416524,
+  "peaks": [
+   0.431354284286499,
+   0.05900835990905762,
+   0.05876302719116211,
+   0.24421250820159912
+  ],
+  "sha256_wav_pcm24": "c50d09784368bdc0202efdef3e4b15f1f4bce4318db46d051445a22609a7b26b",
+  "file": "G11_speaker_AS043.wav"
+ },
+ "G12_AS015_5sector": {
+  "space": "AS-015 Broadcast Studio, WDR",
+  "listener": "SADIE-KU-100",
+  "dataset": "repoNPY",
+  "direct_gain_db": 3.0,
+  "room_target": "Flat",
+  "hp_comp": "OE",
+  "elf": "None",
+  "sub": "LFR-I",
+  "crossover_f": 100,
+  "df_mode": "Enhanced",
+  "fir_len": 4096,
+  "export_fs": 44100,
+  "frames": 53396,
+  "max_amp": 1.4690483808517456,
+  "scale": 0.45495024281032376,
+  "peaks": [
+   0.38751959800720215,
+   0.08791625499725342,
+   0.08057832717895508,
+   0.3690875768661499
+  ],
+  "sha256_wav_pcm24": "0d7b01f7dc5111d78add001e47067895a05c51d4a79c97fa10b00cac8383eecf",
+  "file": "G12_AS015_5sector.wav"
  }
 }

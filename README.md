@@ -32,9 +32,10 @@ python3 -m http.server 8123
 Notes:
 
 - Tailwind is loaded from a CDN (`cdn.tailwindcss.com`), and ASH catalog/data
-  (SOFA HRIRs, room/EQ FIR datasets) is fetched at runtime from
-  `raw.githubusercontent.com/ShanonPearce/ASH-Toolset/main/`, so first use
-  needs internet access. If catalog sync fails, a built-in snapshot
+  (SOFA HRIRs, room/EQ FIR datasets) is fetched at runtime from the pinned
+  upstream commit `8e36665…` on `raw.githubusercontent.com/ShanonPearce/ASH-Toolset/`,
+  so first use needs internet access (datasets are then cached in
+  IndexedDB). If catalog sync fails, a built-in snapshot
   (`js/16a-ash-catalog.js`, ASH-Toolset v4.2.2: 199 spaces, 56 dummy heads,
   1115 human listeners) is used instead.
 - On load, `test_suite/20 - 看花.flac` is fetched and added as the default
@@ -68,26 +69,42 @@ Notes:
 
 - Acoustic space dropdown labelled ID-first (e.g. `AS-043 — Listening Room,
   3W (RT60 ~0.38s)`), listener type/dataset/subject from the ASH catalog or a
-  user-supplied `.sofa`, room target (ASH Target by default, as upstream;
+  user-supplied `.sofa`, room target (Flat by default — local preference;
+  upstream defaults to ASH Target;
   Flat/Harman/HATS/Toole/rtings variants plus local B&K 1974 and −1 dB/oct
-  tilt), driver-to-ear interaction, loudness compensation, and LF-extension
-  response. Defaults follow upstream ASH-Toolset (`direct_gain` +3.0 dB,
-  spatial_res Low): generation runs natively at 44.1 kHz and the Sample Rate
-  select is the export rate (final resample only). Spaces with
-  `f_crossover = 0` (including Car Interior AS-202 and Anechoic AS-148)
-  disable LF-extension integration in Auto mode, matching upstream.
-  Synthesis is verified sample-exact against upstream-generated fixtures in
-  `golden/` (see `golden/README.md`; SOFA-hosted listeners that are
-  CORS-blocked fall back to the precompiled repo dataset, a documented
-  deviation).
+  tilt and user `.npy` FIRs), driver-to-ear interaction, loudness
+  compensation, LF-extension response (incl. user `.npy`), and per-speaker
+  FL/FR azimuth/elevation/gain export configuration. Defaults follow
+  upstream ASH-Toolset (`direct_gain` +3.0 dB, default
+  listener MMHR B&K 4128C, first space AS-001, 24-bit export), except the
+  export sample rate defaults to 48 kHz, the room target to Flat, and the
+  spatial resolution to High (local preferences): generation
+  runs natively at 44.1 kHz and the Sample Rate select is the export rate
+  (final resample only). Spaces with `f_crossover = 0` (including Car
+  Interior AS-202 and Anechoic AS-148) disable LF-extension integration in
+  Auto mode, matching upstream. All ASH datasets are fetched from the
+  pinned upstream commit `8e36665…` (v4.2.2) and cached in IndexedDB.
+  Synthesis is verified sample-exact (≤1 PCM24 LSB) against upstream
+  fixtures in `golden/` across spatial resolutions, spaces, speaker
+  configs and export rates (see `golden/README.md`); the canonical target
+  is fresh-GUI semantics (SOFA-built HRIRs, with the precompiled repo
+  dataset only for upstream's `gdrive_url_high` listeners or as a labelled
+  fallback). Because sofacoustics.org sends no CORS headers, most hosted
+  SOFAs need a CORS proxy (Advanced Settings → SOFA CORS Proxy, template
+  with `{url}`) or a local `.sofa` upload; generation fails closed with an
+  explicit message when a required dataset cannot be fetched. Known
+  deviation: Parametric EQ calibration uses a Levenberg–Marquardt fit
+  (upstream's scipy L-BFGS-B stops under-converged at its evaluation cap;
+  results differ by ≤2.2 dB worst-band — see `golden/README.md`).
 - **Generate IR** synthesizes and loads the 4ch BRIR; **Sync ASH Catalog**
   refreshes the space/listener catalog from GitHub; **Export IR** writes the
   4ch WAV.
 - **Advanced Settings** panel (below the graph): the exact ASH-Toolset
-  configuration — FIR lengths, symmetry/polarity, diffuse-field calibration
-  (incl. CTF retain modes for SOFA-built listeners), suppression, calibration
-  method/factor/smoothing/cutoffs, tail crop, max output length, and
-  zero-phase options.
+  configuration — spatial resolution (Low/Medium/High), FIR lengths,
+  symmetry/polarity, diffuse-field calibration (incl. CTF retain modes for
+  SOFA-built listeners and the Parametric EQ mode), suppression,
+  calibration method/factor/smoothing/cutoffs, tail crop, max output
+  length, zero-phase options, CORS proxy, and user `.npy` uploads.
 
 ### MUSHRA tab
 

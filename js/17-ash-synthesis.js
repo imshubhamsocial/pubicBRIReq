@@ -1,12 +1,15 @@
     /**
      * ASH-Toolset binaural BRIR synthesis — 1:1 port of upstream
-     * brir_generation.generate_integrated_brir (spatial_res 0) +
-     * brir_export.export_brir true-stereo scaling, at native 44.1 kHz
+     * brir_generation.generate_integrated_brir (spatial_res Low/Medium/High)
+     * + brir_export.export_brir true-stereo scaling, at native 44.1 kHz
      * (CN.FS / CN.N_FFT). The UI sample-rate select is the EXPORT rate:
      * upstream resamples only the final scaled/cropped true-stereo WAV.
-     * Deviations (documented): custom room WAV/SOFA inputs and the
-     * baked-in LF suppression of precompiled ASH NPY listeners for
-     * anechoic spaces (upstream GUI rebuilds those from SOFA).
+     * Canonical target is upstream GUI-cold semantics (SOFA-built HRIR
+     * datasets; precompiled NPY only for gdrive_url_high listeners).
+     * Documented local deviations: custom room WAV/SOFA inputs (upstream
+     * equivalent is AS-Import sector datasets), local bk1974/tilt1db room
+     * targets, and baked-in LF suppression of precompiled ASH NPY listeners
+     * for anechoic spaces (upstream GUI rebuilds those from SOFA).
      */
     async function synthesizeAsh4chBrir() {
       const tStart = performance.now();
@@ -31,24 +34,36 @@
       if (synBtn) synBtn.disabled = true;
       try {
         const exportFs = parseInt(document.getElementById("ashSampleRateSelect").value, 10) || 44100;
-        const firLen = Math.max(256, Math.min(32768, parseInt(document.getElementById("advGeneralFirLen").value, 10) || 4096));
+        // Parameter domains mirror the upstream GUI widgets (clamps in __main__.py).
+        const clampNum = (v, lo, hi, dflt) => (isFinite(v) ? Math.max(lo, Math.min(hi, v)) : dflt);
+        const firLen = Math.trunc(clampNum(parseInt(document.getElementById("advGeneralFirLen").value, 10), 256, 8192, 4096));
         const directGainDbRaw = parseFloat(document.getElementById("ashDirectGainSlider").value) || 0;
-        const spkAngle = parseFloat(document.getElementById("ashSpeakerAngleSelect").value) || 30;
+        const spatialResEl = document.getElementById("advSpatialRes");
+        const spatialRes = clampNum(spatialResEl ? parseInt(spatialResEl.value, 10) : 0, 0, 2, 0);
+        // Per-speaker export config (upstream fde_* defaults: FL az -30/elev 0/gain 0, FR +30/0/0).
+        const readSpk = (azId, elId, gId, azDflt) => ({
+          azDeg: clampNum(parseInt(document.getElementById(azId)?.value, 10), 0, 355, azDflt),
+          elevDeg: clampNum(parseInt(document.getElementById(elId)?.value, 10), -60, 60, 0),
+          gainDb: clampNum(parseFloat(document.getElementById(gId)?.value), -100, 20, 0)
+        });
+        const spkFl = readSpk("ashFlAzimSelect", "ashFlElevSelect", "ashFlGainInput", 30);
+        const spkFr = readSpk("ashFrAzimSelect", "ashFrElevSelect", "ashFrGainInput", 330);
         const forceSym = document.getElementById("advForceSymmetry").value;
         const directPol = document.getElementById("advDirectPolarity").value;
         const lfNoiseSupp = document.getElementById("advLfNoiseSupp").checked;
         const suppCutoffHz = Math.max(20, Math.min(200, parseFloat(document.getElementById("advSuppCutoff").value) || 120));
         const zeroPhaseSupp = document.getElementById("advZeroPhaseSupp").checked;
         const earlyReflDelayRaw = parseFloat(document.getElementById("advEarlyReflDelay").value);
-        const earlyReflDelayMs = Math.max(0, Math.min(20, isFinite(earlyReflDelayRaw) ? earlyReflDelayRaw : 0.5));
+        const earlyReflDelayMs = Math.round(clampNum(earlyReflDelayRaw, 0, 10, 0.5) * 10) / 10;
         const hrtfDfCalMode = document.getElementById("advDfCalib").value; // upstream hrtf_df_cal_mode
         const calibMethod = document.getElementById("advCalibMethod")?.value || "Min. Phase FIR - Enhanced";
-        const calibFactor = Math.max(0, Math.min(1, parseFloat(document.getElementById("advCalibFactor").value) || 1.0));
-        const calibSmoothN = Math.max(1, Math.min(48, parseInt(document.getElementById("advCalibSmoothN").value, 10) || 6));
-        const calibLowHz = Math.max(5, Math.min(200, parseFloat(document.getElementById("advCalibLowHz").value) || 10));
-        const calibHighHz = Math.max(5000, Math.min(24000, parseFloat(document.getElementById("advCalibHighHz").value) || 19500));
-        const tailCropDb = parseFloat(document.getElementById("advTailCropDb").value) || -90.0;
-        const maxOutLen = Math.max(1024, Math.min(524288, parseInt(document.getElementById("advMaxOutLen").value, 10) || 131072));
+        const calibFactorRaw = parseFloat(document.getElementById("advCalibFactor").value);
+        const calibFactor = clampNum(calibFactorRaw, 0, 1, 1.0);
+        const calibSmoothN = Math.trunc(clampNum(parseInt(document.getElementById("advCalibSmoothN").value, 10), 1, 48, 6));
+        const calibLowHz = clampNum(parseFloat(document.getElementById("advCalibLowHz").value), 1, 500, 10);
+        const calibHighHz = clampNum(parseFloat(document.getElementById("advCalibHighHz").value), 5000, 22050, 19500);
+        const tailCropDb = Math.round(clampNum(parseFloat(document.getElementById("advTailCropDb").value), -120, -60, -90.0) * 10) / 10;
+        const maxOutLen = Math.trunc(clampNum(parseInt(document.getElementById("advMaxOutLen").value, 10), 128, 131072, 131072));
         const zeroPhaseLfExt = document.getElementById("advZeroPhaseLfExt").checked;
         const lfExt = document.getElementById("ashLfExtSelect").value;
         const lfXover = parseFloat(document.getElementById("ashLfXoverSlider").value) || 0;
@@ -106,8 +121,8 @@
         });
         const grid = built.grid; // [25 elev][72 azim] {L,R} 256 smp @44100
 
-        // Direct gain (round 2dp, clamp +-10 dB — CN.DIRECT_GAIN_MAX/MIN)
-        let directGainDb = Math.round(directGainDbRaw * 100) / 100;
+        // Direct gain (GUI %.1f rounding, then generation round 2dp, clamp +-10 dB)
+        let directGainDb = Math.round(Math.round(directGainDbRaw * 10) / 10 * 100) / 100;
         directGainDb = Math.max(-10, Math.min(10, directGainDb));
         const directGainLin = db2mag(directGainDb);
         // Polarity: catalog flip already applied at fetch; net flip per mode
@@ -184,8 +199,8 @@
                 return rs.fs !== fs ? resamplePolyAsh(raw, rs.fs, fs) : raw;
               });
             };
-            const fl = pickPair(((spkAngle % 360) + 360) % 360);
-            const fr = pickPair(((360 - (spkAngle % 360)) % 360 + 360) % 360);
+            const fl = pickPair(spkFl.azDeg);
+            const fr = pickPair(spkFr.azDeg);
             customRoomChs = [fl[0], fl[1], fr[0], fr[1]].map((ch) => {
               const a = new Float64Array(nFft);
               a.set(ch.subarray(0, Math.min(ch.length, nFft)));
@@ -195,6 +210,18 @@
             customRoomChs = customRoomChs.map(applyFadeDelay);
           }
         }
+
+        // Custom-room deviation: a 4ch WAV/SOFA room has only FL/FR ear pairs,
+        // so every direction takes the nearer speaker's pair. This keeps the
+        // DF-calibration and post-peak grids consistent with the TS sum
+        // (previously they excluded the custom room entirely).
+        const circDistDeg = (a, b) => { const x = Math.abs((((a - b) % 360) + 360) % 360); return Math.min(x, 360 - x); };
+        const customPairForAz = (azDeg) => {
+          if (!customRoomChs) return null;
+          return circDistDeg(azDeg, spkFl.azDeg) <= circDistDeg(azDeg, spkFr.azDeg)
+            ? [customRoomChs[0], customRoomChs[1]]
+            : [customRoomChs[2], customRoomChs[3]];
+        };
 
         // Raw (pre-LF-division) BRIR pair for one grid direction
         const rawDirBrir = (elevDeg, azDeg) => {
@@ -208,20 +235,21 @@
             const sL = sec[0], sR = sec[1];
             for (let i = 0; i < nFft; i++) { sigL[i] += sL[i]; sigR[i] += sR[i]; }
           }
+          const cp = customPairForAz(azDeg);
+          if (cp) for (let i = 0; i < nFft; i++) { sigL[i] += cp[0][i]; sigR[i] += cp[1][i]; }
           return [sigL, sigR];
         };
 
-        // ---- True-stereo channels (elev 0, FL=+angle / FR=-angle)
+        // ---- True-stereo channels (upstream fde FL/FR elev/azim selections)
         await updateProg(34, "Stage 4/6: Integrating HRIRs and reverberation...");
-        const flAzDeg = ((spkAngle % 360) + 360) % 360;
-        const frAzDeg = ((360 - (spkAngle % 360)) % 360 + 360) % 360;
-        const flAzIdx = Math.trunc(flAzDeg / 5) * 5;
-        const frAzIdx = Math.trunc(frAzDeg / 5) * 5;
-        let ts = [...rawDirBrir(0, flAzIdx), ...rawDirBrir(0, frAzIdx)];
-        if (customRoomChs) for (let c = 0; c < 4; c++) for (let i = 0; i < nFft; i++) ts[c][i] += customRoomChs[c][i];
+        const flAzIdx = Math.trunc(spkFl.azDeg / 5) * 5;
+        const frAzIdx = Math.trunc(spkFr.azDeg / 5) * 5;
+        let ts = [...rawDirBrir(spkFl.elevDeg, flAzIdx), ...rawDirBrir(spkFr.elevDeg, frAzIdx)];
 
-        // ---- LF level alignment (pre-division sample retained for sub align)
-        const lfSamplePre = new Float64Array(ts[0]);
+        // ---- LF level alignment. Upstream always uses the elev0/az30 LL
+        // sample (brir_sample) for LF division, sub alignment and crop,
+        // regardless of the exported speaker positions.
+        const lfSamplePre = new Float64Array(rawDirBrir(0, 30)[0]);
         let avgMagB = 1.0;
         {
           const magB = rfftMagnitudeAsh(lfSamplePre, nFft);
@@ -253,7 +281,7 @@
             }
             hpSos = designButterworthSosAsh(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, "hp");
           } else {
-            showToast("ASH LF-extension dataset unavailable (network); kept original room LF without crossover.", "warn");
+            throw new Error(`ASH LF-extension dataset unavailable for ${lfExt} — generation aborted (fail-closed).`);
           }
         }
         const subActive = Boolean(subIr);
@@ -264,13 +292,19 @@
           return out;
         };
         if (subActive) for (let c = 0; c < 4; c++) ts[c] = applyLfStage(ts[c], c % 2);
+        // Upstream crop sample: post-LF elev0/az30 LL (divided), not ts[0].
+        const cropSampleSig = (() => {
+          const s = new Float64Array(lfSamplePre);
+          if (avgMagB > 0) for (let i = 0; i < s.length; i++) s[i] /= avgMagB;
+          return subActive ? applyLfStage(s, 0) : s;
+        })();
 
         // ---- Crop length from the post-LF LL sample (upstream order)
         let cropSamples;
         {
-          const sampleAbs = new Float64Array(ts[0].length);
+          const sampleAbs = new Float64Array(cropSampleSig.length);
           let pk = 0;
-          for (let i = 0; i < sampleAbs.length; i++) { const a = Math.abs(ts[0][i]); sampleAbs[i] = a; if (a > pk) pk = a; }
+          for (let i = 0; i < sampleAbs.length; i++) { const a = Math.abs(cropSampleSig[i]); sampleAbs[i] = a; if (a > pk) pk = a; }
           if (pk > 0) for (let i = 0; i < sampleAbs.length; i++) sampleAbs[i] /= pk * 2.0;
           cropSamples = getCropIndexRelativeAsh(sampleAbs, tailCropDb, 8000, 100);
           let outMax = measRt60Ms <= 0 ? 512 : measRt60Ms <= 400 ? 33075 : measRt60Ms <= 1250 ? 64500 : measRt60Ms <= 1500 ? 99225 : 127890;
@@ -282,7 +316,7 @@
         // ---- Integrated DF calibration over the exact process grid
         await updateProg(58, "Stage 5/6: Integrated DF calibration (648-dir grid)...");
         const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
-        const processElevs = [-60, -45, -30, -15, 0, 15, 30, 45, 60];
+        const processElevs = ashProcessElevs(spatialRes);
         const elevResults = [];
         for (let ei = 0; ei < processElevs.length; ei++) {
           const sumDb = new Float64Array(dfHalf);
@@ -335,12 +369,16 @@
             showToast("CTF retain mode needs a SOFA-built HRIR dataset (precompiled NPY has no CTF); using Enable Calibration.", "warn");
           }
         }
+        const isParametricCalib = calibMethod.includes("Parametric");
         const calibModeUp = calibMethod.includes("Simple") ? "simple" : "enhanced";
-        let eqFilter = buildMinPhaseFilterAsh(invDf, dfNf, firLen, calibModeUp);
+        let eqFilter = isParametricCalib
+          ? buildParametricEqAsh(invDf, calibLowHz, calibHighHz)
+          : buildMinPhaseFilterAsh(invDf, dfNf, firLen, calibModeUp);
         const roomTargetFir = await fetchAshEqFir("room", roomTarget);
         const pinnaFir = await fetchAshEqFir("pinna", document.getElementById("ashDriverEarSelect").value);
         const elfFir = await fetchAshEqFir("elf", document.getElementById("ashLoudnessSelect").value);
         const lfCompFir = await fetchAshHpRolloffFir(document.getElementById("ashHpRolloffCheck").checked);
+        if (!pinnaFir || !elfFir) throw new Error("ASH EQ dataset missing (driver-ear/loudness FIR) — generation aborted (fail-closed).");
         for (const firPart of [roomTargetFir, pinnaFir, lfCompFir, elfFir]) {
           if (firPart && firPart.length > 1) eqFilter = convolveFft(eqFilter, firPart);
         }
@@ -363,15 +401,27 @@
           legacyEqBiquads.push(computeBiquadCoeffs("ls", 250, 3.0, 0.45, fs));
           legacyEqBiquads.push(computeBiquadCoeffs("hs", 4000, -3.0, 0.45, fs));
         }
-        if (legacyEqBiquads.length > 0) {
-          const tmp = new Float32Array(cropSamples);
-          for (let c = 0; c < 4; c++) {
-            for (const bq of legacyEqBiquads) {
-              applyBiquadBuffer(tsEq[c], tmp, bq);
-              for (let i = 0; i < cropSamples; i++) tsEq[c][i] = tmp[i];
-            }
+        const applyLegacyEq = (data) => {
+          if (!legacyEqBiquads.length) return data;
+          const tmp = new Float32Array(data.length);
+          let cur = data;
+          for (const bq of legacyEqBiquads) {
+            applyBiquadBuffer(cur, tmp, bq);
+            cur = Float64Array.from(tmp);
           }
+          return cur;
+        };
+        if (legacyEqBiquads.length > 0) {
+          for (let c = 0; c < 4; c++) tsEq[c] = applyLegacyEq(tsEq[c]);
         }
+
+        // Upstream apply_eq_to_brirs zeroes every non-post direction in the
+        // exported array; a speaker position outside the post grid therefore
+        // exports as silence. Mirror that for the TS channels.
+        const postGrid = ashPostGrid(spatialRes);
+        const inPostGrid = (elev, az) => postGrid.elevs.includes(elev) && postGrid.azims.includes(az);
+        if (!inPostGrid(spkFl.elevDeg, flAzIdx)) { tsEq[0].fill(0); tsEq[1].fill(0); }
+        if (!inPostGrid(spkFr.elevDeg, frAzIdx)) { tsEq[2].fill(0); tsEq[3].fill(0); }
 
         // ---- max_amp over the exact post-process grid (upstream export)
         await updateProg(84, "Stage 6/6: Computing export peak over post grid...");
@@ -381,10 +431,9 @@
           if (a > peakGlobal) peakGlobal = a;
         }
         {
-          const postAz = ashPostAzimuths();
           let dirCount = 0;
-          for (const elevDeg of ASH_POST_ELEVS) {
-            for (const azDeg of postAz) {
+          for (const elevDeg of postGrid.elevs) {
+            for (const azDeg of postGrid.azims) {
               const pair = rawDirBrir(elevDeg, azDeg);
               for (let ear = 0; ear < 2; ear++) {
                 let sig = pair[ear];
@@ -392,8 +441,9 @@
                 if (subActive) sig = applyLfStage(sig, ear);
                 const conv = convolveFft(sig.subarray(0, cropSamples), eqFilter);
                 const lim = Math.min(cropSamples, conv.length);
-                for (let i = 0; i < lim; i++) {
-                  const a = Math.abs(conv[i]);
+                const seg = applyLegacyEq(Float64Array.from(conv.subarray(0, lim)));
+                for (let i = 0; i < seg.length; i++) {
+                  const a = Math.abs(seg[i]);
                   if (a > peakGlobal) peakGlobal = a;
                 }
               }
@@ -401,17 +451,18 @@
               if (dirCount % 24 === 0) await yieldUi();
             }
           }
-          // Legacy local-target biquads also move peaks: recompute TS peak
-          // after biquads (already included tsEq above).
         }
         if (!(peakGlobal > 0)) peakGlobal = 1e-12;
 
-        // ---- Export scaling (upstream brir_export), float32, resample to UI rate
+        // ---- Export scaling (upstream brir_export), float32, resample to UI rate.
+        // Per-speaker gains (fde_gain_*) apply here, after max_amp, as upstream.
         const reductionGain = db2mag((10 - directGainDb) * -0.5);
         const exportScale = reductionGain / peakGlobal;
-        let finalChs = tsEq.map((ch) => {
+        const pairGains = [db2mag(spkFl.gainDb), db2mag(spkFl.gainDb), db2mag(spkFr.gainDb), db2mag(spkFr.gainDb)];
+        let finalChs = tsEq.map((ch, c) => {
           const o = new Float32Array(cropSamples);
-          for (let i = 0; i < cropSamples; i++) o[i] = ch[i] * exportScale;
+          const s = exportScale * pairGains[c];
+          for (let i = 0; i < cropSamples; i++) o[i] = ch[i] * s;
           return o;
         });
         if (exportFs !== fs) {
@@ -432,6 +483,23 @@
         state.brirMaxAmpEst = peakGlobal;
         state.brirAvgMagBLf = avgMagB;
         state.brirCropSamples = cropSamples;
+        state.brirProvenance = {
+          upstreamCommit: ASH_UPSTREAM_COMMIT,
+          spatialRes,
+          spaceId: selectedSpaceId,
+          listenerKind: sofa.loadedKind || (sofa.ashPreprocessed ? "npy" : "sofa"),
+          listenerViaProxy: Boolean(sofa.loadedViaProxy),
+          gdriveHigh: ASH_GDRIVE_HIGH_IDS.has(sofa.name) || Boolean(sofa.ashPreprocessed && ASH_GDRIVE_HIGH_IDS.has(String(sofa.loadedListenerKey || "").split("|")[0])),
+          fl: { ...spkFl }, fr: { ...spkFr },
+          calibMethod, directGainDb, exportFs
+        };
+        {
+          const metaBoxEl = document.getElementById("ashSofaMetaBox");
+          if (metaBoxEl) {
+            const p = state.brirProvenance;
+            metaBoxEl.textContent += ` | Synth: upstream@${ASH_UPSTREAM_COMMIT.slice(0, 7)} res${spatialRes} ${p.listenerKind}${p.listenerViaProxy ? " via proxy" : ""} FL(${spkFl.azDeg}°/${spkFl.elevDeg}°/${spkFl.gainDb}dB) FR(${spkFr.azDeg}°/${spkFr.elevDeg}°/${spkFr.gainDb}dB)`;
+          }
+        }
         const lSel = document.getElementById("ashListenerSelect");
         const lName = document.getElementById("ashListenerTypeSelect").value === "user_sofa"
           ? (ashState.loadedListenerSofa?.name || "UserSOFA")
@@ -447,6 +515,9 @@
         await updateProg(100, `Complete: ${room.name} (${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz)`);
         if (timerTxt) timerTxt.textContent = `${elapsedSec}s (100%)`;
         showToast(`Synthesized 4ch True-Stereo BRIR in ${elapsedSec}s (${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz).`, "success");
+      } catch (err) {
+        console.error("ASH synthesis failed:", err);
+        showToast(`ASH synthesis failed: ${err.message || err}`, "error");
       } finally {
         if (synBtn) synBtn.disabled = false;
       }
@@ -580,6 +651,102 @@
         showToast(`Loaded custom room IR: ${file.name}`, "success");
       } catch (err) {
         showToast(`Room IR error: ${err.message}`, "error");
+      }
+      e.target.value = "";
+    });
+
+    // ---- Speaker config / spatial-res / proxy / user-.npy wiring ----
+    const ASH_ELEV_LISTS = {
+      0: [-30, -15, 0, 15, 30],
+      1: [-45, -30, -15, -10, -5, 0, 5, 10, 15, 30, 45],
+      2: [-50, -45, -40, -35, -30, -25, -20, -15, -10, -5, 0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
+    };
+    function populateAshElevSelects() {
+      const res = parseInt(document.getElementById("advSpatialRes")?.value || "0", 10) || 0;
+      const list = ASH_ELEV_LISTS[res] || ASH_ELEV_LISTS[0];
+      for (const id of ["ashFlElevSelect", "ashFrElevSelect"]) {
+        const el = document.getElementById(id);
+        if (!el) continue;
+        const prev = el.value;
+        el.innerHTML = list.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}°</option>`).join("");
+        el.value = list.includes(Number(prev)) ? prev : "0";
+      }
+    }
+    function syncSpeakerPresetFromIndependent() {
+      const preset = document.getElementById("ashSpeakerAngleSelect");
+      const fl = parseInt(document.getElementById("ashFlAzimSelect")?.value || "30", 10);
+      const fr = parseInt(document.getElementById("ashFrAzimSelect")?.value || "330", 10);
+      if (!preset) return;
+      const sym = ((360 - fl) % 360) === fr ? String(fl) : "custom";
+      preset.value = [...preset.options].some((o) => o.value === sym) ? sym : "custom";
+    }
+    document.getElementById("ashSpeakerAngleSelect")?.addEventListener("change", (e) => {
+      if (e.target.value === "custom") return;
+      const a = parseInt(e.target.value, 10);
+      if (!isFinite(a)) return;
+      const fl = document.getElementById("ashFlAzimSelect"), fr = document.getElementById("ashFrAzimSelect");
+      if (fl) fl.value = String(a);
+      if (fr) fr.value = String((360 - a) % 360);
+    });
+    for (const id of ["ashFlAzimSelect", "ashFrAzimSelect"]) {
+      document.getElementById(id)?.addEventListener("change", syncSpeakerPresetFromIndependent);
+    }
+    document.getElementById("advSpatialRes")?.addEventListener("change", populateAshElevSelects);
+    populateAshElevSelects();
+    syncSpeakerPresetFromIndependent();
+    {
+      const proxyEl = document.getElementById("advCorsProxy");
+      if (proxyEl) {
+        try { proxyEl.value = localStorage.getItem("ashCorsProxy") || proxyEl.value || ""; } catch (_) {}
+        proxyEl.addEventListener("change", () => {
+          try {
+            if (proxyEl.value.trim()) localStorage.setItem("ashCorsProxy", proxyEl.value.trim());
+            else localStorage.removeItem("ashCorsProxy");
+          } catch (_) {}
+        });
+      }
+    }
+    document.getElementById("ashUserRoomTargetInput")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const npy = parseNpyArrayBuffer(await file.arrayBuffer());
+        const rowLen = npy.shape[npy.shape.length - 1];
+        const vals = npy.values.length > rowLen && npy.shape.length > 1 ? npy.values.subarray(0, rowLen) : npy.values;
+        ashState.userRoomTargetFir = Float64Array.from(vals, Number);
+        const sel = document.getElementById("ashRoomTargetSelect");
+        let opt = sel.querySelector('option[value="user"]');
+        if (!opt) { opt = document.createElement("option"); opt.value = "user"; sel.appendChild(opt); }
+        opt.textContent = `User .npy (${file.name})`;
+        sel.value = "user";
+        showToast(`Loaded user room target FIR: ${file.name} (${ashState.userRoomTargetFir.length} taps)`, "success");
+      } catch (err) {
+        showToast(`User room-target .npy error: ${err.message}`, "error");
+      }
+      e.target.value = "";
+    });
+    document.getElementById("ashUserSubInput")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const npy = parseNpyArrayBuffer(await file.arrayBuffer());
+        const perCh = npy.shape[npy.shape.length - 1];
+        let chs;
+        if (npy.shape.length >= 2 && npy.values.length >= 2 * perCh) {
+          chs = [0, 1].map((c) => Float64Array.from(npy.values.subarray(c * perCh, (c + 1) * perCh), Number));
+        } else {
+          const mono = Float64Array.from(npy.values, Number);
+          chs = [mono, Float64Array.from(mono)];
+        }
+        ashState.userSubChs = chs;
+        const sel = document.getElementById("ashLfExtSelect");
+        let opt = sel.querySelector('option[value="user"]');
+        if (!opt) { opt = document.createElement("option"); opt.value = "user"; sel.appendChild(opt); }
+        opt.textContent = `User .npy (${file.name})`;
+        sel.value = "user";
+        showToast(`Loaded user LF-extension BRIR: ${file.name} (${chs[0].length} smp/ch)`, "success");
+      } catch (err) {
+        showToast(`User LF-extension .npy error: ${err.message}`, "error");
       }
       e.target.value = "";
     });
