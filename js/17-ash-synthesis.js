@@ -976,7 +976,3 @@
       encode4chWavAndDownload(state.brirRawChannels, state.sampleRate, state.brirFileName || "ASH_True_Stereo_4ch.wav", fmt);
     });
 
-    document.getElementById("exportBrirWavBtn").addEventListener("click", () => {
-      const fmt = document.getElementById("ashExportBitDepthSelect")?.value || "32f";
-      encode4chWavAndDownload(state.brirRawChannels, state.sampleRate, state.brirFileName || "True_Stereo_4ch_BRIR.wav", fmt);
-    });

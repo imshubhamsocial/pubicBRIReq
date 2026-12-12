@@ -22,27 +22,8 @@
       });
     }
 
-    function setDwPercent(val, triggerRecalc = true) {
-      state.dwPercent = Math.max(0, Math.min(100, val));
-      document.getElementById("dwSlider").value = String(state.dwPercent);
-      document.getElementById("dwValueLabel").textContent = `${state.dwPercent}%`;
-      document.getElementById("dwBadge").textContent = `Mix = ${state.dwPercent}%`;
-
-      renderUtilityPipelineList();
-
-      const btn100 = document.getElementById("btnWet100");
-      const btn0 = document.getElementById("btnWet0");
-      btn100.className = state.dwPercent === 100
-        ? "lg-btn lg-btn-sky px-3 py-1.5 text-xs font-semibold"
-        : "lg-btn px-3 py-1.5 text-xs font-semibold text-slate-200";
-      btn0.className = state.dwPercent === 0
-        ? "lg-btn lg-btn-amber px-3 py-1.5 text-xs font-semibold"
-        : "lg-btn px-3 py-1.5 text-xs font-semibold text-slate-200";
-      if (typeof updateLiveBrirWetDry === "function") {
-        updateLiveBrirWetDry();
-      }
-      if (triggerRecalc) recalculateAll();
-    }
+    // Dry/Wet audition controls removed: state.dwPercent stays at its 100%
+    // default internally (preset IR Reverb stage remains authoritative).
 
     function setSmoothingOctaves(oct) {
       state.smoothOctaves = Math.max(0, Math.min(2.5, oct));

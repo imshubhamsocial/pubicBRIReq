@@ -1,0 +1,198 @@
+    /**
+     * ============================================================================
+     * 18. WORKSPACE TABS & PERSISTENT SOURCE CHIPS (presentation only)
+     * Analyze (default, combined page incl. Binaural studio in the graph sidebar) / MUSHRA
+     * tab panels wrap the existing sections via [data-ui-tab-panel]. This
+     * script relocates existing nodes into their tab homes (slot grid ->
+     * player section, pipeline-utilities card -> EQ workbench, header export
+     * buttons -> Export) without recreating them, so all IDs, handlers, and
+     * state behavior are preserved exactly.
+     * ============================================================================
+     */
+    (function initUiTabs() {
+      const TAB_IDS = ["analyze", "mushra"];
+      const TAB_MIGRATE = { listen: "analyze", eq: "analyze", synthesize: "binaural", binaural: "mushra", export: "analyze" };
+      const LS_KEY = "biriUiActiveTab";
+
+      // --- Relocate existing nodes into tab homes (move, don't recreate) ---
+      const slotGrid = document.getElementById("slotGrid");
+      const listenSection = document.getElementById("audioPlayerSection");
+      if (slotGrid && listenSection) listenSection.prepend(slotGrid);
+
+      const utilList = document.getElementById("utilityPipelineList");
+      const utilCard = utilList ? utilList.closest(".lg-panel") : null;
+      const effetuneHost = document.getElementById("effetuneHost");
+      if (utilCard && effetuneHost) effetuneHost.appendChild(utilCard);
+
+      // Export buttons (Preset / APO / BRIR) live in the tab bar after Clear.
+      const brirTabBtn = document.getElementById("exportBrirWavBtnTab");
+      if (brirTabBtn) {
+        brirTabBtn.addEventListener("click", () => {
+          const synthExportBtn = document.getElementById("ashExport4chBtn");
+          if (synthExportBtn) synthExportBtn.click();
+        });
+      }
+
+      // --- Display popover: Y-span presets (static) + Smoothing/Calibration cards (moved) ---
+      const displayCardsHost = document.getElementById("displayCardsHost");
+      if (displayCardsHost) {
+        for (const anchorId of ["smoothBadge", "anchorModeSeg"]) {
+          const hostEl = document.getElementById(anchorId);
+          const card = hostEl ? hostEl.closest(".lg-panel") : null;
+          if (card) displayCardsHost.appendChild(card);
+        }
+      }
+      // Shared dropdown wiring (portal to <body>: the graph section's
+      // stacking context/canvas would otherwise paint over the popover).
+      function wireDropdown(btnId, popId, onOpen) {
+        const btn = document.getElementById(btnId);
+        const pop = document.getElementById(popId);
+        if (!btn || !pop) return () => {};
+        document.body.appendChild(pop);
+        const setOpen = (open) => {
+          if (open) {
+            if (onOpen) onOpen();
+            const r = btn.getBoundingClientRect();
+            pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 388)) + "px";
+            pop.style.top = r.bottom + 8 + "px";
+          }
+          pop.classList.toggle("hidden", !open);
+          btn.setAttribute("aria-expanded", open ? "true" : "false");
+        };
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          setOpen(pop.classList.contains("hidden"));
+        });
+        pop.addEventListener("click", (e) => e.stopPropagation());
+        document.addEventListener("click", () => setOpen(false));
+        document.addEventListener("keydown", (e) => {
+          if (e.key === "Escape" && !pop.classList.contains("hidden")) {
+            setOpen(false);
+            btn.focus();
+          }
+        });
+        window.addEventListener("scroll", (e) => {
+          if (!pop.classList.contains("hidden") && !pop.contains(e.target)) setOpen(false);
+        }, true);
+        window.addEventListener("resize", () => setOpen(false));
+        return setOpen;
+      }
+      let setSumOpen = () => {};
+      let setEffetuneOpen = () => {};
+      const setDisplayOpen = wireDropdown("displayPopoverBtn", "displayPopover", () => { setSumOpen(false); setEffetuneOpen(false); });
+      setSumOpen = wireDropdown("sumPopoverBtn", "sumPopover", () => { setDisplayOpen(false); setEffetuneOpen(false); });
+      setEffetuneOpen = wireDropdown("effetunePopoverBtn", "effetunePopover", () => { setDisplayOpen(false); setSumOpen(false); });
+
+      // --- SUM Config card -> toolbar host beside Display; Binaural studio -> graph sidebar ---
+      const sumHost = document.getElementById("sumConfigHost");
+      const sumModeEl = document.getElementById("brirSumMode");
+      const sumCard = sumModeEl ? sumModeEl.closest(".lg-panel") : null;
+      if (sumHost && sumCard) sumHost.appendChild(sumCard);
+      const asideEl = document.getElementById("analyzeAside");
+      const ashSection = document.getElementById("ashBinauralSection");
+      if (asideEl && ashSection) asideEl.appendChild(ashSection);
+      // Advanced Settings: horizontal always-expanded strip under the graph toolbar.
+      const advHost = document.getElementById("ashAdvancedHost");
+      const advSettings = document.getElementById("ashAdvancedSettings");
+      if (advHost && advSettings) advHost.appendChild(advSettings);
+
+      // --- Tab activation ---
+      const tabButtons = Array.from(document.querySelectorAll("[data-ui-tab-btn]"));
+      const panels = Array.from(document.querySelectorAll("[data-ui-tab-panel]"));
+
+      function activateTab(id, focusBtn = false) {
+        if (TAB_MIGRATE[id]) id = TAB_MIGRATE[id];
+        if (!TAB_IDS.includes(id)) id = "analyze";
+        for (const btn of tabButtons) {
+          const on = btn.getAttribute("data-ui-tab-btn") === id;
+          btn.setAttribute("aria-selected", on ? "true" : "false");
+          btn.tabIndex = on ? 0 : -1;
+          if (on && focusBtn) btn.focus();
+        }
+        for (const panel of panels) {
+          panel.hidden = panel.getAttribute("data-ui-tab-panel") !== id;
+        }
+        try { localStorage.setItem(LS_KEY, id); } catch (_) {}
+        if (id === "analyze") {
+          // Canvas was sized at min-clamp while hidden; redraw at true size.
+          requestAnimationFrame(() => {
+            if (typeof renderCanvas === "function") renderCanvas();
+          });
+        }
+      }
+
+      for (const btn of tabButtons) {
+        btn.addEventListener("click", () => activateTab(btn.getAttribute("data-ui-tab-btn"), false));
+      }
+      const tabBar = document.getElementById("uiTabBar");
+      if (tabBar) {
+        tabBar.addEventListener("keydown", (e) => {
+          const cur = tabButtons.findIndex((b) => b.getAttribute("aria-selected") === "true");
+          let next = null;
+          if (e.key === "ArrowRight") next = (cur + 1) % tabButtons.length;
+          else if (e.key === "ArrowLeft") next = (cur - 1 + tabButtons.length) % tabButtons.length;
+          else if (e.key === "Home") next = 0;
+          else if (e.key === "End") next = tabButtons.length - 1;
+          if (next !== null && next >= 0) {
+            e.preventDefault();
+            activateTab(tabButtons[next].getAttribute("data-ui-tab-btn"), true);
+          }
+        });
+      }
+
+      let initialTab = "analyze";
+      try {
+        const saved = localStorage.getItem(LS_KEY);
+        const migrated = saved && TAB_MIGRATE[saved] ? TAB_MIGRATE[saved] : saved;
+        if (migrated && TAB_IDS.includes(migrated)) initialTab = migrated;
+      } catch (_) {}
+
+      // --- Persistent source chips (header) ---
+      function shortLabel(s, n = 26) {
+        const t = String(s || "");
+        return t.length > n ? t.slice(0, n - 1) + "…" : t;
+      }
+      function syncSlotChips() {
+        const apoCount = state.apoOverlay?.filters?.length || 0;
+        const chipState = {
+          iem: {
+            on: Boolean(state.iemLoaded),
+            text: state.iemLoaded ? `1 · IEM FR: ${shortLabel(state.iemLabel)}` : "1 · IEM FR: none"
+          },
+          preset: {
+            on: Boolean(state.preset),
+            text: state.preset ? `2 · Preset: ${shortLabel(state.presetFileName || state.preset?.name || "loaded")}` : "2 · Preset: none"
+          },
+          brir: {
+            on: Boolean(state.brirLoaded),
+            text: state.brirLoaded ? `3 · BRIR: ${shortLabel(state.brirFileName)}` : "3 · BRIR: none"
+          },
+          apo: {
+            on: apoCount > 0,
+            text: apoCount > 0 ? `4 · APO: ${shortLabel(state.apoOverlay.fileName || `${apoCount} filters`)}` : "4 · APO: none"
+          }
+        };
+        document.querySelectorAll("[data-chip]").forEach((chip) => {
+          const c = chipState[chip.getAttribute("data-chip")];
+          if (!c) return;
+          const dot = chip.querySelector("[data-chip-dot]");
+          const txt = chip.querySelector("[data-chip-text]");
+          if (txt && txt.textContent !== c.text) txt.textContent = c.text;
+          if (dot) dot.className = "w-2 h-2 rounded-full " + (c.on ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" : "bg-slate-500");
+        });
+      }
+      document.querySelectorAll("[data-chip]").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          const tab = chip.getAttribute("data-chip-tab") || "analyze";
+          activateTab(tab, false);
+          requestAnimationFrame(() => {
+            const target = document.getElementById("audioPlayerSection");
+            if (target) target.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        });
+      });
+
+      activateTab(initialTab, false);
+      syncSlotChips();
+      setInterval(syncSlotChips, 700);
+    })();

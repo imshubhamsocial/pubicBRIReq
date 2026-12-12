@@ -37,10 +37,6 @@
       recalculateAll();
     });
 
-    document.getElementById("btnWet100").addEventListener("click", () => setDwPercent(100, true));
-    document.getElementById("btnWet0").addEventListener("click", () => setDwPercent(0, true));
-    document.getElementById("dwSlider").addEventListener("input", (e) => setDwPercent(parseInt(e.target.value, 10), true));
-
     document.getElementById("brirSumMode").addEventListener("change", (e) => {
       state.brirSumMode = e.target.value;
       recalculateAll();

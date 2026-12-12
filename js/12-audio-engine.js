@@ -177,7 +177,7 @@
       // Upstream EffeTune kernel mix: dry = DryEnable ? 10^(dl/20) : 0
       // (dl <= -96 also mutes), wet = 10^(dw/20). When an IR Reverb stage is
       // present in the loaded preset these parameters are authoritative;
-      // the local dwPercent audition slider only applies without a stage.
+      // without a stage the internal dwPercent (100) applies.
       if (irStage) {
         const p = irStage.parameters || {};
         const dwDb = typeof p.dw === "number" ? Math.max(-96, Math.min(12, p.dw)) : -15;
@@ -284,7 +284,7 @@
         }
 
         brirWired = true;
-        summaryParts.push(`4ch BRIR (${state.dwPercent}%)`);
+        summaryParts.push(`4ch BRIR`);
         return sumOut;
       };
 
@@ -583,13 +583,17 @@
       const dbR = document.getElementById("meterDbR");
       const clipLed = document.getElementById("audioClipLed");
 
+      let meterWasPlaying = false;
       const tick = (ts) => {
         audioEngine.meterRafId = requestAnimationFrame(tick);
         if (!audioEngine.ctx || !audioEngine.analyserL) return;
 
         const isPlaying = !audioEl.paused && !audioEl.ended && audioEngine.trackLoaded;
 
-        // 1. Stereo Peak dBFS Meter
+        // 1. Stereo Peak dBFS Meter — skipped entirely while idle (one final
+        //    pass on the playing->stopped transition writes the rest state).
+        if (isPlaying || meterWasPlaying) {
+        meterWasPlaying = isPlaying;
         audioEngine.analyserL.getFloatTimeDomainData(audioEngine.meterTimeBufL);
         audioEngine.analyserR.getFloatTimeDomainData(audioEngine.meterTimeBufR);
         let peakL = 0, peakR = 0;
@@ -612,6 +616,7 @@
         if (peakL >= 0.99 || peakR >= 0.99) {
           audioEngine.clipped = true;
           clipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition";
+        }
         }
 
         // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~30 fps)

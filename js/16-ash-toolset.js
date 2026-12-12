@@ -556,7 +556,7 @@
         }
         return sp.category === cat;
       });
-      sel.innerHTML = filtered.map((sp) => `<option value="${sp.id}">${sp.name}${sp.rt60 > 0 ? ` (RT60 ~${sp.rt60.toFixed(2)}s)` : ""}</option>`).join("");
+      sel.innerHTML = filtered.map((sp) => `<option value="${sp.id}">${sp.id} — ${String(sp.name).replace(/\s*-\s*AS-\d+\s*$/, "")}${sp.rt60 > 0 ? ` (RT60 ~${sp.rt60.toFixed(2)}s)` : ""}</option>`).join("");
       if (filtered.some((sp) => sp.id === prev)) sel.value = prev;
       else if (filtered.some((sp) => sp.id === "AS-043")) sel.value = "AS-043";
     }

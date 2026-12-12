@@ -98,6 +98,22 @@
       showToast(`Added ${files.length} audio test track${files.length === 1 ? "" : "s"} (${audioEngine.tracks.length} total).`, "success");
     }
 
+    // Template test track bundled with the project: load it automatically so
+    // playback is ready with no upload step (silent if unavailable).
+    (async function loadTemplateTestTrack() {
+      try {
+        const res = await fetch(encodeURI("test_suite/20 - 看花.flac"));
+        if (!res.ok) return;
+        const blob = await res.blob();
+        if (!blob.size) return;
+        const file = new File([blob], "20 - 看花.flac", { type: blob.type || "audio/flac" });
+        if (audioEngine.tracks.some((tr) => tr.name === file.name)) return;
+        addAudioTrackFiles([file]);
+      } catch (err) {
+        console.warn("Template test track unavailable:", err);
+      }
+    })();
+
     document.getElementById("audioFileInput").addEventListener("change", (e) => {
       if (e.target.files?.length) addAudioTrackFiles(e.target.files);
       e.target.value = "";
