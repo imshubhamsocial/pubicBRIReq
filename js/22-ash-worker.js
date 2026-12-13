@@ -26,7 +26,8 @@ const ashW = {
   preparedByIdx: new Map(),
   room: null, // { sectorChs, customRoomChs, flAzDeg, frAzDeg, nFft }
   lf: null, // { subIr, hpSos, fbFiltering, invAvgB, subActive }
-  eq: null // { plan, cropSamples, legacyBiquads }
+  eq: null, // { plan, cropSamples, legacyBiquads }
+  smoothData: null // Float64Array staged for gaussianSmoothChunk tasks
 };
 
 function ashWReset() {
@@ -39,6 +40,7 @@ function ashWReset() {
   ashW.room = null;
   ashW.lf = null;
   ashW.eq = null;
+  ashW.smoothData = null;
 }
 
 function ashWPrepareIdx(idx) {
@@ -368,6 +370,43 @@ async function ashWHandle(m, progress) {
       });
       progress(1, "Stage 6/6: Computing export peak over post grid...");
       return { peak };
+    }
+    case "setSmoothData":
+      ashW.smoothData = m.data;
+      return {};
+    case "gaussianSmoothChunk": {
+      const out = new Float64Array(m.end - m.start);
+      gaussianSmooth1dReflectRange(ashW.smoothData, m.sigma, m.start, m.end, out);
+      return { segment: out, transfer: [out.buffer] };
+    }
+    case "analyzeBrir": {
+      const data = computeBrirSpectraData({
+        rawChs: m.rawChs,
+        fs: m.fs,
+        channelOrder: m.channelOrder,
+        timeWindow: m.timeWindow,
+        irParams: m.irParams,
+        freqGridArr: m.freqGrid
+      });
+      const transfer = [];
+      for (const s of data.spectraList) transfer.push(s.re.buffer, s.im.buffer, s.magSq.buffer);
+      return {
+        spectraList: data.spectraList,
+        telemetry: data.telemetry,
+        nFft: data.nFft,
+        preparedFromPreset: data.preparedFromPreset,
+        outerGreater: data.outerGreater,
+        transfer
+      };
+    }
+    case "lufs": {
+      const buf = {
+        sampleRate: m.fs,
+        length: m.channels[0].length,
+        numberOfChannels: m.channels.length,
+        getChannelData(i) { return m.channels[i]; }
+      };
+      return { lufs: computeIntegratedLufs(buf) };
     }
     case "reset":
       ashWReset();

@@ -45,7 +45,7 @@ respectfully if a request rests on a wrong premise.
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
 | ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
 | ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/23-ash-worker-pool.js` (loaded after 17; `22` is the worker script, **not** a page `<script>`) |
-| ASH worker tasks — must call the imported page kernels (`importScripts` of 02/03/14/16a/16), never copy DSP code | `js/22-ash-worker.js` |
+| ASH worker tasks — must call the imported page kernels (`importScripts` of 02/03/14/16a/16), never copy DSP code (grid/DF/post stages, Gaussian smoothing chunks, BRIR spectra compute, BS.1770 LUFS) | `js/22-ash-worker.js` |
 | Advanced-settings controls (`adv*` IDs read in 17) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/18-ui-tabs.js` |
 | Tabs (`analyze`/`mushra`), Display/SUM/Effetune popovers (portaled to `<body>`, fixed positioning in `wireDropdown`) | `js/18-ui-tabs.js` |
 | Theme logic | `js/19-theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync |

@@ -184,7 +184,14 @@
       branch.output.connect(offCtx.destination);
       src.start(0);
       const rendered = await offCtx.startRendering();
-      const lufs = computeIntegratedLufs(rendered);
+      let lufs = null;
+      if (typeof computeIntegratedLufsInWorker === "function") {
+        const chs = rendered.numberOfChannels > 1
+          ? [rendered.getChannelData(0), rendered.getChannelData(1)]
+          : [rendered.getChannelData(0)];
+        lufs = await computeIntegratedLufsInWorker(chs, rendered.sampleRate);
+      }
+      if (lufs === null || lufs === undefined) lufs = computeIntegratedLufs(rendered);
       return { lufs, buffer: rendered };
     }
 

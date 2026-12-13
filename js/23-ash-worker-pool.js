@@ -67,7 +67,7 @@ function ensureAshWorkerRecords() {
   return recs;
 }
 
-function ashWorkerCall(rec, msg, onProgress) {
+function ashWorkerCall(rec, msg, onProgress, transfer) {
   return new Promise((resolve, reject) => {
     if (rec.failed) {
       reject(new Error("ASH worker unavailable"));
@@ -86,7 +86,7 @@ function ashWorkerCall(rec, msg, onProgress) {
       reject: (e) => { clearTimeout(timer); reject(e); }
     });
     try {
-      rec.w.postMessage({ id, ...msg });
+      rec.w.postMessage({ id, ...msg }, transfer || []);
     } catch (err) {
       rec.pending.delete(id);
       clearTimeout(timer);
@@ -217,6 +217,40 @@ function createAshWorkerSession() {
       roundRows() {
         return session.broadcast("roundRows");
       },
+      // Chunked reflective Gaussian smoothing: data is staged once per
+      // worker, then output ranges are computed in parallel. Each output's
+      // arithmetic order matches gaussianSmooth1dReflect exactly.
+      async gaussianSmooth(data, sigma) {
+        const n = data.length;
+        if (!(sigma > 0) || n <= 1) return Float64Array.from(data);
+        await session.broadcast("setSmoothData", { data });
+        const W = session.recs.length;
+        const chunkSize = Math.max(1, Math.ceil(n / (W * 4)));
+        const ranges = [];
+        for (let s = 0; s < n; s += chunkSize) ranges.push([s, Math.min(n, s + chunkSize)]);
+        const out = new Float64Array(n);
+        await Promise.all(ranges.map(([start, end], ri) =>
+          ashWorkerCall(session.recs[ri % W], { type: "gaussianSmoothChunk", sigma, start, end })
+            .then((res) => { out.set(res.segment, start); })
+        ));
+        return out;
+      },
+      async smoothGaussianOctave(halfMag, fraction) {
+        const prep = smoothGaussianOctavePrepareAsh(halfMag, fraction);
+        const smoothed = await session.gaussianSmooth(prep.logSpectrum, prep.sigma);
+        return smoothGaussianOctaveFinishAsh(prep, smoothed);
+      },
+      async analyzeBrir(params) {
+        const res = await ashWorkerCall(session.recs[0], { type: "analyzeBrir", ...params });
+        return {
+          spectraByKey: { LL: res.spectraList[0], LR: res.spectraList[1], RL: res.spectraList[2], RR: res.spectraList[3] },
+          spectraList: res.spectraList,
+          telemetry: res.telemetry,
+          nFft: res.nFft,
+          preparedFromPreset: res.preparedFromPreset,
+          outerGreater: res.outerGreater
+        };
+      },
       setRoom(payload) {
         return session.broadcast("setRoom", payload);
       },
@@ -292,6 +326,40 @@ function createAshWorkerSession() {
   }
 }
 
+// Runs the analyzer's pure compute half in a worker and applies the result
+// exactly as analyzeBrirSpectraAndTelemetry would. Returns false when the
+// session is unusable so the caller can run the synchronous path.
+async function applyWorkerBrirSpectra(session) {
+  if (!session || session.failed || !state.brirLoaded || !state.brirRawChannels) return false;
+  const irParamsRaw = getEffeTuneIrStageParams();
+  const data = await session.analyzeBrir({
+    rawChs: state.brirRawChannels,
+    fs: state.sampleRate,
+    channelOrder: state.channelOrder,
+    timeWindow: state.brirTimeWindow,
+    irParams: irParamsRaw ? { dc: irParamsRaw.dc, co: irParamsRaw.co, dt: irParamsRaw.dt, tr: irParamsRaw.tr } : null,
+    freqGrid
+  });
+  applyBrirSpectraData(data, state.sampleRate);
+  return true;
+}
+
+// BS.1770 integrated LUFS in a worker (identical code path via the imported
+// js/14 kernel). Channel slices are transferred zero-copy after slicing.
+// Returns null on any failure so callers fall back to the synchronous path.
+async function computeIntegratedLufsInWorker(channels, fs) {
+  try {
+    if (typeof Worker === "undefined") return null;
+    const recs = ensureAshWorkerRecords();
+    if (!recs || !recs.length) return null;
+    const slices = channels.map((ch) => ch.slice());
+    const res = await ashWorkerCall(recs[0], { type: "lufs", fs, channels: slices }, undefined, slices.map((a) => a.buffer));
+    return typeof res.lufs === "number" ? res.lufs : null;
+  } catch (_) {
+    return null;
+  }
+}
+
 // Worker-backed equivalent of buildAshHrirGridDataset's stages. The
 // main-thread-only steps (elevation averaging, min-phase FIR design, sparse
 // CTF adjustment, CTF magnitudes) are replicated here in the same order.
@@ -350,9 +418,10 @@ async function buildAshHrirGridDatasetWorker(src, opts, session) {
     for (let b = 0; b < dfHalf; b++) avgMag[b] *= adjMagSm[b];
   }
 
-  const lvlMag = levelSpectrumEndsAsh(avgMag, 120, 18500, dfNf, 44100, 7);
-  const avgMagSm = smoothGaussianOctaveAsh(avgMag, dfNf, 6);
-  const lvlMagSm = smoothGaussianOctaveAsh(lvlMag, dfNf, 6);
+  const flattenedMag = levelSpectrumEndsAsh(avgMag, 120, 18500, dfNf, 44100, 0);
+  const lvlMag = await session.smoothGaussianOctave(flattenedMag, 12);
+  const avgMagSm = await session.smoothGaussianOctave(avgMag, 6);
+  const lvlMagSm = await session.smoothGaussianOctave(lvlMag, 6);
   const invMag = new Float64Array(dfHalf);
   for (let b = 0; b < dfHalf; b++) invMag[b] = Math.pow(10.0, (-20.0 * Math.log10(Math.max(lvlMagSm[b], 1e-12))) / 20.0);
   const dfFir = buildMinPhaseFilterAsh(invMag, dfNf, 1024, "enhanced");

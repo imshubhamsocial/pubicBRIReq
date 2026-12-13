@@ -139,31 +139,70 @@
       const numFrames = Math.floor(dataSize / frameBytes);
       const channels = Array.from({ length: numChannels }, () => new Float64Array(numFrames));
 
-      for (let f = 0; f < numFrames; f++) {
-        const framePtr = dataOffset + f * frameBytes;
-        for (let c = 0; c < numChannels; c++) {
-          const ptr = framePtr + c * bytesPerSample;
-          let sample = 0.0;
-          if (audioFormat === 3 && bitsPerSample === 32) {
-            sample = view.getFloat32(ptr, true);
-          } else if (audioFormat === 3 && bitsPerSample === 64) {
-            sample = view.getFloat64(ptr, true);
-          } else if (audioFormat === 1 && bitsPerSample === 16) {
-            sample = view.getInt16(ptr, true) / 32768.0;
-          } else if (audioFormat === 1 && bitsPerSample === 24) {
-            const b0 = view.getUint8(ptr);
-            const b1 = view.getUint8(ptr + 1);
-            const b2 = view.getInt8(ptr + 2);
-            const val = (b2 << 16) | (b1 << 8) | b0;
-            sample = val / 8388608.0;
-          } else if (audioFormat === 1 && bitsPerSample === 32) {
-            sample = view.getInt32(ptr, true) / 2147483648.0;
-          } else if (audioFormat === 1 && bitsPerSample === 8) {
-            sample = (view.getUint8(ptr) - 128) / 128.0;
-          } else {
-            throw new Error(`Unsupported WAV encoding: format=${audioFormat}, bits=${bitsPerSample}`);
+      // Decode fast paths first (typed views / specialized loop produce the
+      // exact same sample values as the generic DataView loop below).
+      let decoded = false;
+      const hostIsLE = new Uint8Array(new Uint16Array([0x0100]).buffer)[0] === 0;
+      if (hostIsLE && frameBytes === numChannels * bytesPerSample) {
+        if (audioFormat === 3 && bitsPerSample === 32 && dataOffset % 4 === 0) {
+          const v = new Float32Array(arrayBuffer, dataOffset, numFrames * numChannels);
+          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c];
+          decoded = true;
+        } else if (audioFormat === 3 && bitsPerSample === 64 && dataOffset % 8 === 0) {
+          const v = new Float64Array(arrayBuffer, dataOffset, numFrames * numChannels);
+          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c];
+          decoded = true;
+        } else if (audioFormat === 1 && bitsPerSample === 16 && dataOffset % 2 === 0) {
+          const v = new Int16Array(arrayBuffer, dataOffset, numFrames * numChannels);
+          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c] / 32768.0;
+          decoded = true;
+        } else if (audioFormat === 1 && bitsPerSample === 32 && dataOffset % 4 === 0) {
+          const v = new Int32Array(arrayBuffer, dataOffset, numFrames * numChannels);
+          for (let c = 0; c < numChannels; c++) for (let f = 0; f < numFrames; f++) channels[c][f] = v[f * numChannels + c] / 2147483648.0;
+          decoded = true;
+        }
+      }
+      if (!decoded && audioFormat === 1 && bitsPerSample === 24) {
+        const bytes = new Uint8Array(arrayBuffer);
+        for (let f = 0; f < numFrames; f++) {
+          const framePtr = dataOffset + f * frameBytes;
+          for (let c = 0; c < numChannels; c++) {
+            const ptr = framePtr + c * bytesPerSample;
+            const b2raw = bytes[ptr + 2];
+            const b2 = b2raw >= 128 ? b2raw - 256 : b2raw;
+            const val = (b2 << 16) | (bytes[ptr + 1] << 8) | bytes[ptr];
+            channels[c][f] = val / 8388608.0;
           }
-          channels[c][f] = sample;
+        }
+        decoded = true;
+      }
+      if (!decoded) {
+        for (let f = 0; f < numFrames; f++) {
+          const framePtr = dataOffset + f * frameBytes;
+          for (let c = 0; c < numChannels; c++) {
+            const ptr = framePtr + c * bytesPerSample;
+            let sample = 0.0;
+            if (audioFormat === 3 && bitsPerSample === 32) {
+              sample = view.getFloat32(ptr, true);
+            } else if (audioFormat === 3 && bitsPerSample === 64) {
+              sample = view.getFloat64(ptr, true);
+            } else if (audioFormat === 1 && bitsPerSample === 16) {
+              sample = view.getInt16(ptr, true) / 32768.0;
+            } else if (audioFormat === 1 && bitsPerSample === 24) {
+              const b0 = view.getUint8(ptr);
+              const b1 = view.getUint8(ptr + 1);
+              const b2 = view.getInt8(ptr + 2);
+              const val = (b2 << 16) | (b1 << 8) | b0;
+              sample = val / 8388608.0;
+            } else if (audioFormat === 1 && bitsPerSample === 32) {
+              sample = view.getInt32(ptr, true) / 2147483648.0;
+            } else if (audioFormat === 1 && bitsPerSample === 8) {
+              sample = (view.getUint8(ptr) - 128) / 128.0;
+            } else {
+              throw new Error(`Unsupported WAV encoding: format=${audioFormat}, bits=${bitsPerSample}`);
+            }
+            channels[c][f] = sample;
+          }
         }
       }
 
@@ -185,17 +224,18 @@
      * Maps dense linear FFT spectrum onto the 1024-point log-frequency grid using
      * energy-conserving fractional-bin pooling so high-frequency comb energy is exact.
      */
-    function mapComplexFftToLogGrid(re, im, nFft, fs) {
+    function mapComplexFftToLogGrid(re, im, nFft, fs, freqGridArr) {
+      const gridSize = freqGridArr.length;
       const halfBins = nFft >> 1;
       const binHz = fs / nFft;
-      const outRe = new Float64Array(GRID_SIZE);
-      const outIm = new Float64Array(GRID_SIZE);
-      const outMagSq = new Float64Array(GRID_SIZE);
+      const outRe = new Float64Array(gridSize);
+      const outIm = new Float64Array(gridSize);
+      const outMagSq = new Float64Array(gridSize);
 
-      for (let i = 0; i < GRID_SIZE; i++) {
-        const fCenter = freqGrid[i];
-        const fLo = i === 0 ? fCenter * 0.98 : Math.sqrt(freqGrid[i - 1] * fCenter);
-        const fHi = i === GRID_SIZE - 1 ? fCenter * 1.02 : Math.sqrt(fCenter * freqGrid[i + 1]);
+      for (let i = 0; i < gridSize; i++) {
+        const fCenter = freqGridArr[i];
+        const fLo = i === 0 ? fCenter * 0.98 : Math.sqrt(freqGridArr[i - 1] * fCenter);
+        const fHi = i === gridSize - 1 ? fCenter * 1.02 : Math.sqrt(fCenter * freqGridArr[i + 1]);
 
         const exactBin = fCenter / binHz;
         const b0 = Math.floor(exactBin);
@@ -227,20 +267,13 @@
     /**
      * Computes exact zero-padded FFT spectra and ISO 3382 acoustic telemetry for the loaded BRIR.
      */
-    function analyzeBrirSpectraAndTelemetry() {
-      if (!state.brirLoaded || !state.brirRawChannels) {
-        state.brirGridSpectra = null;
-        state.brirTelemetry = null;
-        document.getElementById("brirTelemetryCard").classList.add("hidden");
-        document.getElementById("fftStatusBadge").textContent = "FFT: Standby";
-        return;
-      }
-
-      const fs = state.sampleRate;
-      const rawChs = state.brirRawChannels;
+    // Pure compute half of analyzeBrirSpectraAndTelemetry (no state/DOM):
+    // identical arithmetic, runnable in a worker. `irParams` is the resolved
+    // getEffeTuneIrStageParams() result or null; freqGridArr is the log grid.
+    function computeBrirSpectraData(params) {
+      const { rawChs, fs, channelOrder, timeWindow, irParams, freqGridArr } = params;
       const L = rawChs[0].length;
       const nFft = nextPowerOf2(Math.max(2 * L, 65536));
-      state.brirFftSize = nFft;
 
       const energy = rawChs.map((ch) => {
         let e = 0;
@@ -249,40 +282,33 @@
       });
       const outerEner = energy[0] + energy[3];
       const innerEner = energy[1] + energy[2];
-      const mapHintEl = document.getElementById("brirAutoMapHint");
-      if (outerEner >= innerEner) {
-        mapHintEl.textContent = "Outer ch0/3 > Inner ch1/2 (LL,LR,RL,RR)";
-      } else {
-        mapHintEl.textContent = "Inner ch1/2 > Outer ch0/3 (check LL,RL,LR,RR)";
-      }
+      const outerGreater = outerEner >= innerEner;
 
       const idxLL = 0;
-      const idxLR = state.channelOrder === "LL_LR_RL_RR" ? 1 : 2;
-      const idxRL = state.channelOrder === "LL_LR_RL_RR" ? 2 : 1;
+      const idxLR = channelOrder === "LL_LR_RL_RR" ? 1 : 2;
+      const idxRL = channelOrder === "LL_LR_RL_RR" ? 2 : 1;
       const idxRR = 3;
       const mapIndices = [idxLL, idxLR, idxRL, idxRR];
 
       // When an enabled EffeTune IR Reverb stage is loaded, spectra describe
       // the EffeTune-prepared IR (leading-silence slice + energy
       // normalization + cut/decay/trim), matching the audible wet path.
-      const irStageParamsForSpectra = getEffeTuneIrStageParams();
       const mappedRawForSpectra = mapIndices.map((idx) => rawChs[idx]);
-      const spectraSourceChs = irStageParamsForSpectra
-        ? prepareBrirEffeTune(mappedRawForSpectra, fs, irStageParamsForSpectra).channels
+      const spectraSourceChs = irParams
+        ? prepareBrirEffeTune(mappedRawForSpectra, fs, irParams).channels
         : mappedRawForSpectra;
-      state.brirPreparedFromPreset = Boolean(irStageParamsForSpectra);
 
       const spectra = [];
       for (let m = 0; m < 4; m++) {
-        const winSamples = applyAuditoryWindow(spectraSourceChs[m], fs, state.brirTimeWindow);
+        const winSamples = applyAuditoryWindow(spectraSourceChs[m], fs, timeWindow);
         const re = new Float64Array(nFft);
         const im = new Float64Array(nFft);
         re.set(winSamples);
         computeRadix2FFT(re, im);
-        spectra.push(mapComplexFftToLogGrid(re, im, nFft, fs));
+        spectra.push(mapComplexFftToLogGrid(re, im, nFft, fs, freqGridArr));
       }
 
-      state.brirGridSpectra = {
+      const spectraByKey = {
         LL: spectra[0],
         LR: spectra[1],
         RL: spectra[2],
@@ -328,8 +354,8 @@
       const rt60Ms = idxM5 >= 0 && idxM25 > idxM5 ? ((idxM25 - idxM5) / fs) * 3.0 * 1000.0 : (L / fs) * 1000.0;
 
       let eL1k = 0, eR1k = 0, cnt1k = 0;
-      for (let i = 0; i < GRID_SIZE; i++) {
-        if (freqGrid[i] >= 891.0 && freqGrid[i] <= 1122.0) {
+      for (let i = 0; i < freqGridArr.length; i++) {
+        if (freqGridArr[i] >= 891.0 && freqGridArr[i] <= 1122.0) {
           eL1k += spectra[0].magSq[i] + spectra[2].magSq[i];
           eR1k += spectra[3].magSq[i] + spectra[1].magSq[i];
           cnt1k++;
@@ -338,16 +364,54 @@
       const gain1kDb = 10.0 * Math.log10(Math.max(1e-24, (eL1k + eR1k) / Math.max(1, 2 * cnt1k)));
       const ild1kDb = 10.0 * Math.log10(Math.max(1e-24, eR1k) / Math.max(1e-24, eL1k));
 
-      state.brirTelemetry = { itdMs, ild1kDb, c50L, c50R, gain1kDb, binRes: fs / nFft, rt60Ms };
+      return {
+        spectraByKey,
+        spectraList: spectra,
+        telemetry: { itdMs, ild1kDb, c50L, c50R, gain1kDb, binRes: fs / nFft, rt60Ms },
+        nFft,
+        preparedFromPreset: Boolean(irParams),
+        outerGreater
+      };
+    }
 
+    function applyBrirSpectraData(data, fs) {
+      state.brirFftSize = data.nFft;
+      state.brirPreparedFromPreset = data.preparedFromPreset;
+      state.brirGridSpectra = data.spectraByKey;
+      state.brirTelemetry = data.telemetry;
+      const t = data.telemetry;
+      const mapHintEl = document.getElementById("brirAutoMapHint");
+      mapHintEl.textContent = data.outerGreater
+        ? "Outer ch0/3 > Inner ch1/2 (LL,LR,RL,RR)"
+        : "Inner ch1/2 > Outer ch0/3 (check LL,RL,LR,RR)";
       document.getElementById("brirTelemetryCard").classList.remove("hidden");
-      document.getElementById("telItd").textContent = `${itdMs >= 0 ? "+" : ""}${itdMs.toFixed(2)} ms`;
-      document.getElementById("telIld").textContent = `${ild1kDb >= 0 ? "+" : ""}${ild1kDb.toFixed(2)} dB`;
-      document.getElementById("telC50").textContent = `${c50L.toFixed(1)} / ${c50R.toFixed(1)} dB`;
-      document.getElementById("telGain1k").textContent = `${gain1kDb >= 0 ? "+" : ""}${gain1kDb.toFixed(2)} dB`;
-      document.getElementById("telBinRes").textContent = `${(fs / nFft).toFixed(2)} Hz`;
-      document.getElementById("telRt60").textContent = `${Math.round(rt60Ms)} ms`;
-      document.getElementById("fftStatusBadge").textContent = `FFT: ${nFft.toLocaleString()} pts (${(fs / nFft).toFixed(2)} Hz/bin)`;
+      document.getElementById("telItd").textContent = `${t.itdMs >= 0 ? "+" : ""}${t.itdMs.toFixed(2)} ms`;
+      document.getElementById("telIld").textContent = `${t.ild1kDb >= 0 ? "+" : ""}${t.ild1kDb.toFixed(2)} dB`;
+      document.getElementById("telC50").textContent = `${t.c50L.toFixed(1)} / ${t.c50R.toFixed(1)} dB`;
+      document.getElementById("telGain1k").textContent = `${t.gain1kDb >= 0 ? "+" : ""}${t.gain1kDb.toFixed(2)} dB`;
+      document.getElementById("telBinRes").textContent = `${(fs / data.nFft).toFixed(2)} Hz`;
+      document.getElementById("telRt60").textContent = `${Math.round(t.rt60Ms)} ms`;
+      document.getElementById("fftStatusBadge").textContent = `FFT: ${data.nFft.toLocaleString()} pts (${(fs / data.nFft).toFixed(2)} Hz/bin)`;
+    }
+
+    function analyzeBrirSpectraAndTelemetry() {
+      if (!state.brirLoaded || !state.brirRawChannels) {
+        state.brirGridSpectra = null;
+        state.brirTelemetry = null;
+        document.getElementById("brirTelemetryCard").classList.add("hidden");
+        document.getElementById("fftStatusBadge").textContent = "FFT: Standby";
+        return;
+      }
+      const fs = state.sampleRate;
+      const data = computeBrirSpectraData({
+        rawChs: state.brirRawChannels,
+        fs,
+        channelOrder: state.channelOrder,
+        timeWindow: state.brirTimeWindow,
+        irParams: getEffeTuneIrStageParams(),
+        freqGridArr: freqGrid
+      });
+      applyBrirSpectraData(data, fs);
     }
 
     /**

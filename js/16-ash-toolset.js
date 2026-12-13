@@ -1015,10 +1015,8 @@
 
     // scipy.ndimage.gaussian_filter1d(sigma, mode='reflect', truncate=4.0).
     // 'reflect' duplicates the edge sample: (d c b a | a b c d | d c b a).
-    function gaussianSmooth1dReflect(data, sigma) {
+    function gaussianReflectKernelExtAsh(data, sigma) {
       const n = data.length;
-      const out = new Float64Array(data);
-      if (!(sigma > 0) || n <= 1) return out;
       const radius = Math.max(1, Math.floor(4.0 * sigma + 0.5));
       const kernel = new Float64Array(2 * radius + 1);
       let kSum = 0;
@@ -1037,6 +1035,32 @@
       // Extended (reflected) buffer so the inner loop is a plain dot product.
       const ext = new Float64Array(n + 2 * radius);
       for (let i = -radius; i < n + radius; i++) ext[i + radius] = data[refl(i)];
+      return { ext, kernel, radius };
+    }
+
+    // Computes outputs [start, end) of gaussianSmooth1dReflect into
+    // out[0 .. end-start). Per-output arithmetic (kernel tap order) is
+    // identical to the full-array version, so chunked results match exactly.
+    function gaussianSmooth1dReflectRange(data, sigma, start, end, out) {
+      const n = data.length;
+      if (!(sigma > 0) || n <= 1) {
+        for (let i = start; i < end; i++) out[i - start] = data[i];
+        return;
+      }
+      const { ext, kernel, radius } = gaussianReflectKernelExtAsh(data, sigma);
+      for (let i = start; i < end; i++) {
+        let acc = 0;
+        const base = i;
+        for (let k = 0; k <= 2 * radius; k++) acc += kernel[k] * ext[base + k];
+        out[i - start] = acc;
+      }
+    }
+
+    function gaussianSmooth1dReflect(data, sigma) {
+      const n = data.length;
+      const out = new Float64Array(data);
+      if (!(sigma > 0) || n <= 1) return out;
+      const { ext, kernel, radius } = gaussianReflectKernelExtAsh(data, sigma);
       for (let i = 0; i < n; i++) {
         let acc = 0;
         const base = i;
@@ -1048,7 +1072,10 @@
 
     // Upstream smooth_gaussian_octave(): log-domain fractional-octave Gaussian
     // smoothing via geometric resampling, sigma = (points_per_octave/fraction)/2.5.
-    function smoothGaussianOctaveAsh(halfMag, nFft, fraction = 6) {
+    // Prepare/finish split so callers can run the Gaussian stage in workers
+    // (chunked by output range) while the interp stages stay put. The
+    // composition is exactly smoothGaussianOctaveAsh.
+    function smoothGaussianOctavePrepareAsh(halfMag, fraction = 6) {
       const numBins = halfMag.length;
       const db = new Float64Array(numBins);
       for (let i = 0; i < numBins; i++) db[i] = 20.0 * Math.log10(Math.max(halfMag[i], 1e-12));
@@ -1061,7 +1088,11 @@
       const numOctaves = Math.log2(Math.max(1, numBins - 1));
       const pointsPerOctave = numBins / Math.max(1e-9, numOctaves);
       const sigma = pointsPerOctave / Math.max(1e-9, fraction) / 2.5;
-      const logSmoothed = gaussianSmooth1dReflect(logSpectrum, sigma);
+      return { db, logIndices, logSpectrum, sigma, numBins };
+    }
+
+    function smoothGaussianOctaveFinishAsh(prep, logSmoothed) {
+      const { db, logIndices, numBins } = prep;
       const idxArr = new Float64Array(numBins);
       for (let i = 0; i < numBins; i++) idxArr[i] = i;
       const smoothedDb = interpLinearExtrap(logIndices, logSmoothed, idxArr);
@@ -1069,6 +1100,11 @@
       const out = new Float64Array(numBins);
       for (let i = 0; i < numBins; i++) out[i] = Math.pow(10.0, smoothedDb[i] / 20.0);
       return out;
+    }
+
+    function smoothGaussianOctaveAsh(halfMag, nFft, fraction = 6) {
+      const prep = smoothGaussianOctavePrepareAsh(halfMag, fraction);
+      return smoothGaussianOctaveFinishAsh(prep, gaussianSmooth1dReflect(prep.logSpectrum, prep.sigma));
     }
 
     // Upstream level_spectrum_ends(): flatten ends to the edge bins, then (when

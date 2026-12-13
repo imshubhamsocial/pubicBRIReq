@@ -112,6 +112,19 @@
         const isAnechoicSpace = /anechoic/i.test(spaceRec?.name || room.name || "");
         const hrirPreprocessed = Boolean(sofa.ashPreprocessed);
         const lfSuppression = lfNoiseSupp && !isAnechoicSpace && !hrirPreprocessed;
+        // Prefetch EQ/LF datasets now so the network/IndexedDB latency
+        // overlaps the worker compute stages instead of stalling at the
+        // EQ stage. Failures still surface (fail-closed) when awaited.
+        const eqFirPrefetch = {
+          room: fetchAshEqFir("room", roomTarget),
+          pinna: fetchAshEqFir("pinna", document.getElementById("ashDriverEarSelect").value),
+          elf: fetchAshEqFir("elf", document.getElementById("ashLoudnessSelect").value),
+          lfComp: fetchAshHpRolloffFir(document.getElementById("ashHpRolloffCheck").checked)
+        };
+        for (const p of Object.values(eqFirPrefetch)) p.catch(() => {});
+        const lfBrirPrefetch = lfXover >= 8 && lfExt !== "none" ? fetchAshLfBrir(lfExt) : null;
+        if (lfBrirPrefetch) lfBrirPrefetch.catch(() => {});
+
         if (typeof createAshWorkerSession === "function") {
           try { workerSession = createAshWorkerSession(); } catch (_) { workerSession = null; }
         }
@@ -288,7 +301,7 @@
         let subIr = null;
         let hpSos = null;
         if (lfXover >= 8 && lfExt !== "none") {
-          const subChs = await fetchAshLfBrir(lfExt);
+          const subChs = await (lfBrirPrefetch || fetchAshLfBrir(lfExt));
           if (subChs) {
             subIr = [new Float64Array(nFft), new Float64Array(nFft)];
             const avail = Math.min(65536, subChs[0].length); // upstream CN.N_FFT fill quirk
@@ -389,8 +402,21 @@
         for (let b = 0; b < dfHalf; b++) avgDbAll[b] = Math.min(medianDb + 40.0, Math.max(medianDb - 20.0, avgDbAll[b]));
         const avgMagDf = new Float64Array(dfHalf);
         for (let b = 0; b < dfHalf; b++) avgMagDf[b] = db2mag(avgDbAll[b]);
-        const lvlDf = levelSpectrumEndsAsh(avgMagDf, calibLowHz, calibHighHz, dfNf, fs, calibSmoothN);
-        let smDf = smoothGaussianOctaveAsh(lvlDf, dfNf, calibSmoothN);
+        let smDf = null;
+        if (workerSession && !workerSession.failed) {
+          try {
+            const flattenedDf = levelSpectrumEndsAsh(avgMagDf, calibLowHz, calibHighHz, dfNf, fs, 0);
+            const lvlDfW = await workerSession.smoothGaussianOctave(flattenedDf, 12);
+            smDf = await workerSession.smoothGaussianOctave(lvlDfW, calibSmoothN);
+          } catch (err) {
+            workerSession.fail(err);
+            smDf = null;
+          }
+        }
+        if (!smDf) {
+          const lvlDf = levelSpectrumEndsAsh(avgMagDf, calibLowHz, calibHighHz, dfNf, fs, calibSmoothN);
+          smDf = smoothGaussianOctaveAsh(lvlDf, dfNf, calibSmoothN);
+        }
         const ctf = built.ctf;
         if (ctf && ctf.adjDb) {
           for (let b = 0; b < dfHalf; b++) smDf[b] = db2mag(mag2db(smDf[b]) + ctf.adjDb[b] * 0.8);
@@ -412,10 +438,10 @@
         let eqFilter = isParametricCalib
           ? buildParametricEqAsh(invDf, calibLowHz, calibHighHz)
           : buildMinPhaseFilterAsh(invDf, dfNf, firLen, calibModeUp);
-        const roomTargetFir = await fetchAshEqFir("room", roomTarget);
-        const pinnaFir = await fetchAshEqFir("pinna", document.getElementById("ashDriverEarSelect").value);
-        const elfFir = await fetchAshEqFir("elf", document.getElementById("ashLoudnessSelect").value);
-        const lfCompFir = await fetchAshHpRolloffFir(document.getElementById("ashHpRolloffCheck").checked);
+        const roomTargetFir = await eqFirPrefetch.room;
+        const pinnaFir = await eqFirPrefetch.pinna;
+        const elfFir = await eqFirPrefetch.elf;
+        const lfCompFir = await eqFirPrefetch.lfComp;
         if (!pinnaFir || !elfFir) throw new Error("ASH EQ dataset missing (driver-ear/loudness FIR) — generation aborted (fail-closed).");
         for (const firPart of [roomTargetFir, pinnaFir, lfCompFir, elfFir]) {
           if (firPart && firPart.length > 1) eqFilter = convolveFft(eqFilter, firPart);
@@ -562,7 +588,11 @@
         state.brirFileName = `ASH_${room.name.replace(/[^a-z0-9]+/gi, "_")}_${lName.replace(/[^a-z0-9]+/gi, "_")}.wav`;
         audioEngine.brirBufferCacheKey = "";
 
-        analyzeBrirSpectraAndTelemetry();
+        let analyzedByWorker = false;
+        if (workerSession && !workerSession.failed && typeof applyWorkerBrirSpectra === "function") {
+          try { analyzedByWorker = await applyWorkerBrirSpectra(workerSession); } catch (err) { workerSession.fail(err); }
+        }
+        if (!analyzedByWorker) analyzeBrirSpectraAndTelemetry();
         syncSlotCardVisuals();
         recalculateAll();
 

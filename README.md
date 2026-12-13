@@ -140,7 +140,7 @@ index.html          All markup + CSS (theme tokens, panels) + script load order
 js/                 Classic scripts sharing one global scope (see AGENTS.md)
   01-targets-and-state.js        Speaker targets, TARGET_BOUNDS_DB, app state
   02-dsp-utilities.js            Toasts, RBJ biquad/DSP helpers
-  03-brir-fft-and-parsers.js     4ch BRIR WAV parser, FFT, EffeTune prepareIr port
+  03-brir-fft-and-parsers.js     4ch BRIR WAV parser, FFT, EffeTune prepareIr port, BRIR spectra/telemetry compute
   04-calculation-engine.js       Smoothing + full analyzer chain, target RMSE
   05-pipeline-rendering.js       Slot UI sync, pipeline/utility rendering
   06-peq-workbench.js            15-band PEQ & APO workbench
