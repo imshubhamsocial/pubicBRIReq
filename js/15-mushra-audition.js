@@ -206,9 +206,6 @@
       });
     }
 
-    document.getElementById("jumpMushraBtn").addEventListener("click", () => {
-      document.getElementById("mushraStudioSection")?.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
     document.getElementById("mushraPlayPauseBtn").addEventListener("click", toggleAudioPlayPause);
     document.getElementById("mushraGenerateBtn").addEventListener("click", generateMushraVariations);
     document.getElementById("mushraListenRefBtn").addEventListener("click", () => setMushraAudition("REF"));

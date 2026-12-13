@@ -483,6 +483,7 @@
         state.brirMaxAmpEst = peakGlobal;
         state.brirAvgMagBLf = avgMagB;
         state.brirCropSamples = cropSamples;
+        if (typeof persistGeneratedBrir === "function") persistGeneratedBrir();
         state.brirProvenance = {
           upstreamCommit: ASH_UPSTREAM_COMMIT,
           spatialRes,
@@ -625,6 +626,7 @@
         sofa.loadedListenerKey = `user|${file.name}`;
         sofa.loadedKind = "sofa";
         ashState.loadedListenerSofa = sofa;
+        if (typeof persistUploadedBlob === "function") persistUploadedBlob("userSofa", file);
         document.getElementById("ashListenerStatusPill").textContent = `User SOFA (${sofa.irLen} smp)`;
         document.getElementById("ashSofaMetaBox").textContent = `User SOFA: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz`;
         showToast(`Loaded local listener SOFA: ${file.name}`, "success");
@@ -648,6 +650,7 @@
           ashState.loadedRoomIr = { name: file.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
           document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
         }
+        if (typeof persistUploadedBlob === "function") persistUploadedBlob("customRoom", file);
         showToast(`Loaded custom room IR: ${file.name}`, "success");
       } catch (err) {
         showToast(`Room IR error: ${err.message}`, "error");
@@ -714,6 +717,7 @@
         const rowLen = npy.shape[npy.shape.length - 1];
         const vals = npy.values.length > rowLen && npy.shape.length > 1 ? npy.values.subarray(0, rowLen) : npy.values;
         ashState.userRoomTargetFir = Float64Array.from(vals, Number);
+        if (typeof persistUploadedBlob === "function") persistUploadedBlob("userRoomTarget", file);
         const sel = document.getElementById("ashRoomTargetSelect");
         let opt = sel.querySelector('option[value="user"]');
         if (!opt) { opt = document.createElement("option"); opt.value = "user"; sel.appendChild(opt); }
@@ -739,6 +743,7 @@
           chs = [mono, Float64Array.from(mono)];
         }
         ashState.userSubChs = chs;
+        if (typeof persistUploadedBlob === "function") persistUploadedBlob("userSub", file);
         const sel = document.getElementById("ashLfExtSelect");
         let opt = sel.querySelector('option[value="user"]');
         if (!opt) { opt = document.createElement("option"); opt.value = "user"; sel.appendChild(opt); }

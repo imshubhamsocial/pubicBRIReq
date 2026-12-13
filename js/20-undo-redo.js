@@ -33,6 +33,7 @@
     let undoLastSnap = null;
     let undoLastPushAt = 0;
     let undoApplying = false;
+    let undoSuppressPoll = false;
 
     function undoCloneValue(v) {
       if (v === null || v === undefined) return v;
@@ -91,7 +92,8 @@
     }
 
     function pollUndoState() {
-      if (undoApplying || !undoLastSnap) return;
+      if (undoApplying || undoSuppressPoll || !undoLastSnap) return;
+      saveSettingsNow();
       let cur;
       try { cur = snapshotUndoState(); } catch (_) { return; }
       if (undoSnapshotsEqual(undoLastSnap, cur)) return;
@@ -107,6 +109,7 @@
       }
       undoLastSnap = cur;
       syncUndoButtons();
+      schedulePersistHistory();
     }
 
     function setValueIfExists(id, value) {
@@ -173,6 +176,7 @@
       redoStack.push({ snap: snapshotUndoState(), label: entry.label });
       if (redoStack.length > UNDO_STACK_MAX) redoStack.shift();
       applyUndoSnapshot(entry.snap);
+      schedulePersistHistory();
       showToast(`Undid: ${entry.label}`, "info");
     }
 
@@ -185,6 +189,7 @@
       undoStack.push({ snap: snapshotUndoState(), label: entry.label });
       if (undoStack.length > UNDO_STACK_MAX) undoStack.shift();
       applyUndoSnapshot(entry.snap);
+      schedulePersistHistory();
       showToast(`Redid: ${entry.label}`, "info");
     }
 
@@ -219,6 +224,420 @@
       }
     });
 
+    // =========================================================================
+    // PERSISTENCE — last-used settings (localStorage), uploaded files and
+    // the undo/redo history incl. BRIR buffers (IndexedDB), restored on the
+    // next session so undo/redo keeps working across reloads.
+    // =========================================================================
+    const PERSIST_DB_NAME = "pubicBriqPersistV1";
+    const PERSIST_SETTINGS_KEY = "pubic.settings.v1";
+    const PERSIST_MAX_BLOB_BYTES = 64 * 1024 * 1024;
+    const PERSIST_MAX_ENTRIES = 25;
+
+    function persistDbOpen() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+        const rq = indexedDB.open(PERSIST_DB_NAME, 1);
+        rq.onupgradeneeded = () => {
+          rq.result.createObjectStore("kv");
+          rq.result.createObjectStore("files");
+          rq.result.createObjectStore("brirBlobs");
+        };
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error);
+      });
+    }
+    async function persistIdbGet(store, key) {
+      try {
+        const db = await persistDbOpen();
+        const v = await new Promise((resolve, reject) => {
+          const tx = db.transaction(store, "readonly");
+          const rq = tx.objectStore(store).get(key);
+          rq.onsuccess = () => resolve(rq.result || null);
+          rq.onerror = () => reject(rq.error);
+        });
+        db.close();
+        return v;
+      } catch (_) { return null; }
+    }
+    async function persistIdbPut(store, key, val) {
+      try {
+        const db = await persistDbOpen();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(store, "readwrite");
+          const st = tx.objectStore(store);
+          if (val === null || val === undefined) st.delete(key);
+          else st.put(val, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      } catch (_) {}
+    }
+    async function persistIdbKeys(store) {
+      try {
+        const db = await persistDbOpen();
+        const ks = await new Promise((resolve, reject) => {
+          const tx = db.transaction(store, "readonly");
+          const rq = tx.objectStore(store).getAllKeys();
+          rq.onsuccess = () => resolve(rq.result || []);
+          rq.onerror = () => reject(rq.error);
+        });
+        db.close();
+        return ks;
+      } catch (_) { return []; }
+    }
+    async function persistIdbClear(store) {
+      try {
+        const db = await persistDbOpen();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction(store, "readwrite");
+          tx.objectStore(store).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      } catch (_) {}
+    }
+
+    function persistSlotFiles(kind, files, meta) {
+      const arr = files ? [...files] : [];
+      const rec = arr.length
+        ? { files: arr.map((f) => ({ name: f.name || kind, type: f.type || "", blob: f })), meta: meta || null, savedAt: Date.now() }
+        : null;
+      persistIdbPut("files", kind, rec);
+    }
+    function persistUploadedBlob(key, file) {
+      if (file) persistIdbPut("files", key, { files: [{ name: file.name, type: file.type || "", blob: file }], savedAt: Date.now() });
+    }
+    function persistClearSlotFiles() {
+      for (const k of ["iem", "preset", "brir", "apo"]) persistIdbPut("files", k, null);
+    }
+    function persistGeneratedBrir() {
+      try {
+        if (!state.brirLoaded || !state.brirRawChannels) return;
+        const chs = state.brirRawChannels, frames = chs[0].length, sr = state.sampleRate || 44100;
+        const blockAlign = 16, dataSize = frames * blockAlign;
+        const buf = new ArrayBuffer(44 + dataSize);
+        const dv = new DataView(buf);
+        const ws = (o, s) => { for (let i = 0; i < s.length; i++) dv.setUint8(o + i, s.charCodeAt(i)); };
+        ws(0, "RIFF"); dv.setUint32(4, 36 + dataSize, true); ws(8, "WAVE"); ws(12, "fmt ");
+        dv.setUint32(16, 16, true); dv.setUint16(20, 3, true); dv.setUint16(22, 4, true);
+        dv.setUint32(24, sr, true); dv.setUint32(28, sr * blockAlign, true);
+        dv.setUint16(32, blockAlign, true); dv.setUint16(34, 32, true);
+        ws(36, "data"); dv.setUint32(40, dataSize, true);
+        let ptr = 44;
+        for (let f = 0; f < frames; f++) for (let c = 0; c < 4; c++) { dv.setFloat32(ptr, chs[c][f] || 0, true); ptr += 4; }
+        persistSlotFiles("brir", [new File([buf], state.brirFileName || "ASH_BRIR.wav", { type: "audio/wav" })]);
+      } catch (_) {}
+    }
+
+    const SETTINGS_VALUE_IDS = [
+      "ashSpaceCategorySelect", "ashSpaceSelect", "ashListenerTypeSelect",
+      "ashDirCorrectionSelect", "ashSpeakerAngleSelect",
+      "ashFlAzimSelect", "ashFrAzimSelect", "ashFlElevSelect", "ashFrElevSelect", "ashFlGainInput", "ashFrGainInput",
+      "ashRoomTargetSelect", "ashDriverEarSelect", "ashLoudnessSelect", "ashLfExtSelect", "ashLfXoverSlider",
+      "ashDirectGainSlider", "ashSampleRateSelect", "ashExportBitDepthSelect",
+      "advGeneralFirLen", "advSpatialRes", "advCorsProxy", "advForceSymmetry", "advDirectPolarity",
+      "advDfCalib", "advSuppCutoff", "advEarlyReflDelay", "advCalibMethod", "advCalibFactor",
+      "advCalibSmoothN", "advCalibLowHz", "advCalibHighHz", "advTailCropDb", "advMaxOutLen"
+    ];
+    const SETTINGS_CHECKED_IDS = [
+      "ashLfAutoCheck", "ashHpRolloffCheck", "advLfNoiseSupp", "advZeroPhaseSupp", "advZeroPhaseLfExt"
+    ];
+    let undoLastSettingsHash = "";
+
+    function buildPersistSettings() {
+      const controls = {};
+      for (const id of SETTINGS_VALUE_IDS) { const el = document.getElementById(id); if (el) controls[id] = { v: el.value }; }
+      for (const id of SETTINGS_CHECKED_IDS) { const el = document.getElementById(id); if (el) controls[id] = { c: el.checked }; }
+      let listener = null;
+      try {
+        const lt = document.getElementById("ashListenerTypeSelect")?.value || "dummy";
+        const list = lt === "human" ? ashState.datasets.human : ashState.datasets.dummy;
+        const ds = list?.find((d) => d.id === document.getElementById("ashDatasetSelect")?.value);
+        const l = ds?.listeners?.[parseInt(document.getElementById("ashListenerSelect")?.value, 10)];
+        listener = { type: lt, datasetId: ds?.id || null, listenerId: l?.id || null };
+      } catch (_) {}
+      return {
+        v: 1, savedAt: Date.now(), controls, listener,
+        viewport: { yMin: state.yMin, yMax: state.yMax, fMin: state.fMin, fMax: state.fMax, graphToolMode: state.graphToolMode }
+      };
+    }
+    function saveSettingsNow() {
+      try {
+        const s = buildPersistSettings();
+        const h = JSON.stringify(s.controls) + "|" + JSON.stringify(s.listener) + "|" + JSON.stringify(s.viewport);
+        if (h === undoLastSettingsHash) return;
+        undoLastSettingsHash = h;
+        localStorage.setItem(PERSIST_SETTINGS_KEY, JSON.stringify(s));
+      } catch (_) {}
+    }
+    function readPersistedSettings() {
+      try {
+        const raw = localStorage.getItem(PERSIST_SETTINGS_KEY);
+        return raw ? JSON.parse(raw) : null;
+      } catch (_) { return null; }
+    }
+
+    let persistTimer = null, persistDirty = false, persistInFlight = false;
+    function schedulePersistHistory() {
+      persistDirty = true;
+      clearTimeout(persistTimer);
+      persistTimer = setTimeout(() => { persistHistory().catch(() => {}); }, 800);
+    }
+    async function persistHistory() {
+      if (persistInFlight) { schedulePersistHistory(); return; }
+      if (!persistDirty) return;
+      persistInFlight = true;
+      persistDirty = false;
+      try {
+        const blobStore = new Map();
+        let blobSeq = 0;
+        const serializeSnap = (snap) => {
+          let brirBlobId = null, chLens = null;
+          if (snap.chRef) {
+            let rec = blobStore.get(snap.chRef);
+            if (!rec) {
+              const total = snap.chRef.reduce((a, c) => a + c.length, 0);
+              const buf = new ArrayBuffer(total * 4);
+              const view = new Float32Array(buf);
+              let off = 0;
+              for (const c of snap.chRef) { view.set(c, off); off += c.length; }
+              rec = { id: `b${Date.now()}_${blobSeq++}`, buf, bytes: total * 4 };
+              blobStore.set(snap.chRef, rec);
+            }
+            brirBlobId = rec.id;
+            chLens = snap.chRef.map((c) => c.length);
+          }
+          return { j: undoCloneValue(snap.j), b: undoCloneValue(snap.b), brirBlobId, chLens };
+        };
+        let undoSer = undoStack.slice(-PERSIST_MAX_ENTRIES).map((e) => ({ label: e.label, snap: serializeSnap(e.snap) }));
+        let redoSer = redoStack.slice(-PERSIST_MAX_ENTRIES).map((e) => ({ label: e.label, snap: serializeSnap(e.snap) }));
+        const currentSer = serializeSnap(snapshotUndoState());
+        const usedIds = () => {
+          const s = new Set();
+          const add = (x) => { if (x?.snap?.brirBlobId) s.add(x.snap.brirBlobId); };
+          undoSer.forEach(add); redoSer.forEach(add);
+          if (currentSer.brirBlobId) s.add(currentSer.brirBlobId);
+          return s;
+        };
+        const totalUsedBytes = () => {
+          const u = usedIds();
+          let t = 0;
+          for (const rec of blobStore.values()) if (u.has(rec.id)) t += rec.bytes;
+          return t;
+        };
+        while (totalUsedBytes() > PERSIST_MAX_BLOB_BYTES && undoSer.length > 1) undoSer.shift();
+        while (totalUsedBytes() > PERSIST_MAX_BLOB_BYTES && redoSer.length > 1) redoSer.shift();
+        const used = usedIds();
+        await persistIdbClear("brirBlobs");
+        for (const rec of blobStore.values()) {
+          if (used.has(rec.id)) await persistIdbPut("brirBlobs", rec.id, rec.buf);
+        }
+        await persistIdbPut("kv", "historyV1", { undo: undoSer, redo: redoSer, current: currentSer, savedAt: Date.now() });
+      } catch (err) {
+        console.warn("Undo history persist failed:", err);
+      }
+      persistInFlight = false;
+      if (persistDirty) schedulePersistHistory();
+    }
+    function deserializePersistedSnap(s, blobs) {
+      if (!s) return null;
+      let chRef = null;
+      if (s.brirBlobId && blobs[s.brirBlobId] && Array.isArray(s.chLens)) {
+        const all = new Float32Array(blobs[s.brirBlobId].slice(0));
+        let off = 0;
+        chRef = s.chLens.map((len) => { const a = all.slice(off, off + len); off += len; return a; });
+        if (!chRef.length) chRef = null;
+      }
+      return { j: s.j || {}, b: s.b || {}, chRef };
+    }
+    async function loadPersistedHistory() {
+      const rec = await persistIdbGet("kv", "historyV1");
+      if (!rec) return null;
+      const blobs = {};
+      for (const k of await persistIdbKeys("brirBlobs")) {
+        const v = await persistIdbGet("brirBlobs", k);
+        if (v) blobs[k] = v;
+      }
+      const de = (e) => {
+        if (!e?.snap) return null;
+        if (e.snap.brirBlobId && !blobs[e.snap.brirBlobId]) return null;
+        return { label: e.label || "change", snap: deserializePersistedSnap(e.snap, blobs) };
+      };
+      const current = rec.current && !(rec.current.brirBlobId && !blobs[rec.current.brirBlobId])
+        ? deserializePersistedSnap(rec.current, blobs)
+        : null;
+      return {
+        undo: (rec.undo || []).map(de).filter(Boolean),
+        redo: (rec.redo || []).map(de).filter(Boolean),
+        current
+      };
+    }
+
+    async function restoreSlotFiles() {
+      const handlers = { iem: handleIemFiles, preset: handlePresetFiles, brir: handleBrirFiles, apo: handleApoFiles };
+      for (const kind of ["iem", "preset", "apo", "brir"]) {
+        const rec = await persistIdbGet("files", kind);
+        if (!rec?.files?.length) continue;
+        const files = rec.files.map((f) => new File([f.blob], f.name, { type: f.type || "" }));
+        try {
+          if (kind === "iem" && rec.meta?.pasteChannel) {
+            parseCompensatedIemText(await files[0].text(), rec.meta.pasteChannel, files[0].name);
+          } else {
+            await handlers[kind](files);
+          }
+        } catch (_) {}
+      }
+    }
+
+    async function restorePersistedUploads() {
+      try {
+        const rtRec = await persistIdbGet("files", "userRoomTarget");
+        const rtFile = rtRec?.files?.[0];
+        if (rtFile) {
+          const npy = parseNpyArrayBuffer(await rtFile.blob.arrayBuffer());
+          const rowLen = npy.shape[npy.shape.length - 1];
+          const vals = npy.values.length > rowLen && npy.shape.length > 1 ? npy.values.subarray(0, rowLen) : npy.values;
+          ashState.userRoomTargetFir = Float64Array.from(vals, Number);
+          const sel = document.getElementById("ashRoomTargetSelect");
+          let opt = sel.querySelector('option[value="user"]');
+          if (!opt) { opt = document.createElement("option"); opt.value = "user"; sel.appendChild(opt); }
+          opt.textContent = `User .npy (${rtFile.name})`;
+        }
+      } catch (_) {}
+      try {
+        const subRec = await persistIdbGet("files", "userSub");
+        const subFile = subRec?.files?.[0];
+        if (subFile) {
+          const npy = parseNpyArrayBuffer(await subFile.blob.arrayBuffer());
+          const perCh = npy.shape[npy.shape.length - 1];
+          let chs;
+          if (npy.shape.length >= 2 && npy.values.length >= 2 * perCh) {
+            chs = [0, 1].map((c) => Float64Array.from(npy.values.subarray(c * perCh, (c + 1) * perCh), Number));
+          } else {
+            const mono = Float64Array.from(npy.values, Number);
+            chs = [mono, Float64Array.from(mono)];
+          }
+          ashState.userSubChs = chs;
+          const sel = document.getElementById("ashLfExtSelect");
+          let opt = sel.querySelector('option[value="user"]');
+          if (!opt) { opt = document.createElement("option"); opt.value = "user"; sel.appendChild(opt); }
+          opt.textContent = `User .npy (${subFile.name})`;
+        }
+      } catch (_) {}
+      try {
+        const sofaRec = await persistIdbGet("files", "userSofa");
+        const sofaFile = sofaRec?.files?.[0];
+        if (sofaFile) {
+          const sofa = await parseSofaArrayBuffer(await sofaFile.blob.arrayBuffer(), sofaFile.name);
+          sofa.loadedListenerKey = `user|${sofaFile.name}`;
+          sofa.loadedKind = "sofa";
+          ashState.loadedListenerSofa = sofa;
+          document.getElementById("ashListenerStatusPill").textContent = `User SOFA (${sofa.irLen} smp)`;
+          document.getElementById("ashSofaMetaBox").textContent = `User SOFA: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz`;
+        }
+      } catch (_) {}
+      try {
+        const roomRec = await persistIdbGet("files", "customRoom");
+        const roomFile = roomRec?.files?.[0];
+        if (roomFile) {
+          const buf = await roomFile.blob.arrayBuffer();
+          if (roomFile.name.toLowerCase().endsWith(".sofa")) {
+            const sofa = await parseSofaArrayBuffer(buf, roomFile.name);
+            ashState.loadedRoomIr = { name: roomFile.name, fs: sofa.fs, rt60: 0.4, sofa };
+            document.getElementById("ashRoomStatusPill").textContent = `Custom SOFA (${sofa.nMeasurements} pts)`;
+          } else {
+            const wav = parseWavBuffer(buf);
+            ashState.loadedRoomIr = { name: roomFile.name, fs: wav.sampleRate, rt60: wav.numFrames / wav.sampleRate, channels: wav.fourCh };
+            document.getElementById("ashRoomStatusPill").textContent = `Custom WAV (${wav.numFrames} smp)`;
+          }
+        }
+      } catch (_) {}
+    }
+
+    function applyPersistedSettings(s) {
+      if (!s?.controls) return;
+      const C = s.controls;
+      const setV = (id) => { const el = document.getElementById(id); if (el && C[id] && "v" in C[id]) el.value = C[id].v; };
+      const setC = (id) => { const el = document.getElementById(id); if (el && C[id] && "c" in C[id]) el.checked = !!C[id].c; };
+      const dispatch = (id) => { const el = document.getElementById(id); if (el) el.dispatchEvent(new Event("change", { bubbles: true })); };
+      if (C.ashSpaceCategorySelect) { setV("ashSpaceCategorySelect"); dispatch("ashSpaceCategorySelect"); }
+      if (C.ashSpaceSelect) { setV("ashSpaceSelect"); dispatch("ashSpaceSelect"); }
+      if (C.ashListenerTypeSelect) { setV("ashListenerTypeSelect"); dispatch("ashListenerTypeSelect"); }
+      if (C.advSpatialRes) { setV("advSpatialRes"); dispatch("advSpatialRes"); }
+      if (C.ashSpeakerAngleSelect) { setV("ashSpeakerAngleSelect"); dispatch("ashSpeakerAngleSelect"); }
+      for (const id of SETTINGS_VALUE_IDS) setV(id);
+      for (const id of SETTINGS_CHECKED_IDS) setC(id);
+      const vp = s.viewport;
+      if (vp) {
+        if (isFinite(vp.yMin)) state.yMin = vp.yMin;
+        if (isFinite(vp.yMax)) state.yMax = vp.yMax;
+        if (isFinite(vp.fMin)) state.fMin = vp.fMin;
+        if (isFinite(vp.fMax)) state.fMax = vp.fMax;
+        if (vp.graphToolMode && vp.graphToolMode !== state.graphToolMode && typeof setGraphToolMode === "function") {
+          try { setGraphToolMode(vp.graphToolMode); } catch (_) {}
+        }
+      }
+    }
+
+    async function restorePersistedListener(sel) {
+      if (!sel || sel.type === "user_sofa") return;
+      for (let i = 0; i < 120 && !ashState.catalogLoaded; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+      }
+      try {
+        const list = sel.type === "human" ? ashState.datasets.human : ashState.datasets.dummy;
+        const ds = list?.find((d) => d.id === sel.datasetId);
+        if (!ds) return;
+        const dsEl = document.getElementById("ashDatasetSelect");
+        dsEl.value = ds.id;
+        dsEl.dispatchEvent(new Event("change", { bubbles: true }));
+        const idx = ds.listeners.findIndex((l) => l.id === sel.listenerId);
+        if (idx >= 0) {
+          const lsEl = document.getElementById("ashListenerSelect");
+          lsEl.value = String(idx);
+          lsEl.dispatchEvent(new Event("change", { bubbles: true }));
+          await fetchSelectedListenerSofa();
+        }
+      } catch (_) {}
+    }
+
+    async function restorePersistedSession() {
+      undoSuppressPoll = true;
+      const origToast = window.showToast;
+      window.showToast = () => {};
+      try {
+        const settings = readPersistedSettings();
+        await restoreSlotFiles();
+        await restorePersistedUploads();
+        applyPersistedSettings(settings);
+        const hist = await loadPersistedHistory();
+        if (hist) {
+          undoStack.length = 0;
+          redoStack.length = 0;
+          for (const e of hist.undo) undoStack.push(e);
+          for (const e of hist.redo) redoStack.push(e);
+          if (undoStack.length > UNDO_STACK_MAX) undoStack.splice(0, undoStack.length - UNDO_STACK_MAX);
+          if (redoStack.length > UNDO_STACK_MAX) redoStack.splice(0, redoStack.length - UNDO_STACK_MAX);
+          if (hist.current) applyUndoSnapshot(hist.current);
+        }
+        if (settings?.listener) await restorePersistedListener(settings.listener);
+      } catch (err) {
+        console.warn("Session restore failed:", err);
+      }
+      window.showToast = origToast;
+      undoLastSnap = snapshotUndoState();
+      undoSuppressPoll = false;
+      syncUndoButtons();
+    }
+
     undoLastSnap = snapshotUndoState();
     syncUndoButtons();
     setInterval(pollUndoState, 300);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") { saveSettingsNow(); schedulePersistHistory(); }
+    });
+    window.addEventListener("beforeunload", () => { saveSettingsNow(); persistHistory().catch(() => {}); });
+    restorePersistedSession().catch((err) => console.warn("Session restore failed:", err));

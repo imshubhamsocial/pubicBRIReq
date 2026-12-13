@@ -44,6 +44,7 @@
 
     // Slot 1 Handlers: Compensated IEM FR
     async function handleIemFiles(files) {
+      if (typeof persistSlotFiles === "function") persistSlotFiles("iem", files);
       try {
         if (files.length >= 2) {
           const t1 = await files[0].text();
@@ -69,6 +70,7 @@
     });
     bindDropZone("iemDropZone", handleIemFiles);
     document.getElementById("unloadIemBtn").addEventListener("click", () => {
+      if (typeof persistSlotFiles === "function") persistSlotFiles("iem", []);
       state.iemPointsL = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemPointsR = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemLoaded = false;
@@ -81,6 +83,7 @@
     // Slot 2 Handlers: EffeTune Preset JSON
     async function handlePresetFiles(files) {
       if (!files[0]) return;
+      if (typeof persistSlotFiles === "function") persistSlotFiles("preset", files);
       try {
         const text = await files[0].text();
         loadEffeTunePresetObject(JSON.parse(text), files[0].name);
@@ -96,6 +99,7 @@
     });
     bindDropZone("presetDropZone", handlePresetFiles);
     document.getElementById("unloadPresetBtn").addEventListener("click", () => {
+      if (typeof persistSlotFiles === "function") persistSlotFiles("preset", []);
       state.preset = null;
       state.presetFileName = "";
       if (state.brirLoaded) analyzeBrirSpectraAndTelemetry();
@@ -109,6 +113,7 @@
     // Slot 3 Handlers: 4-Channel BRIR WAV
     async function handleBrirFiles(files) {
       if (!files[0]) return;
+      if (typeof persistSlotFiles === "function") persistSlotFiles("brir", files);
       try {
         const buf = await files[0].arrayBuffer();
         const parsed = parseWavBuffer(buf);
@@ -135,6 +140,7 @@
     });
     bindDropZone("brirDropZone", handleBrirFiles);
     document.getElementById("unloadBrirBtn").addEventListener("click", () => {
+      if (typeof persistSlotFiles === "function") persistSlotFiles("brir", []);
       state.brirLoaded = false;
       state.brirFileName = "";
       state.brirRawChannels = null;
@@ -151,6 +157,7 @@
     // Slot 4 Handlers: Equalizer APO Overlay
     async function handleApoFiles(files) {
       if (!files[0]) return;
+      if (typeof persistSlotFiles === "function") persistSlotFiles("apo", files);
       try {
         const text = await files[0].text();
         parseEqualizerApoText(text, files[0].name);
@@ -166,6 +173,7 @@
     });
     bindDropZone("apoDropZone", handleApoFiles);
     document.getElementById("unloadApoBtn").addEventListener("click", () => {
+      if (typeof persistSlotFiles === "function") persistSlotFiles("apo", []);
       state.apoOverlay = { enabled: true, preampDb: 0.0, filters: [], fileName: "" };
       syncSlotCardVisuals();
       renderPeqWorkbench();
@@ -175,6 +183,7 @@
 
     // Global Clear All Button
     document.getElementById("clearAllBtn").addEventListener("click", () => {
+      if (typeof persistClearSlotFiles === "function") persistClearSlotFiles();
       state.iemPointsL = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemPointsR = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemLoaded = false;
@@ -239,12 +248,15 @@
         if (currentPasteMode === "iem") {
           const ch = document.getElementById("pasteChannelTarget").value;
           parseCompensatedIemText(text, ch, "Pasted 5128 IEM FR");
+          if (typeof persistSlotFiles === "function") persistSlotFiles("iem", [new File([text], "Pasted 5128 IEM FR.txt", { type: "text/plain" })], { pasteChannel: ch });
           showToast("Applied pasted compensated IEM FR.", "success");
         } else if (currentPasteMode === "preset") {
           loadEffeTunePresetObject(JSON.parse(text), "Pasted Preset");
+          if (typeof persistSlotFiles === "function") persistSlotFiles("preset", [new File([text], "Pasted Preset.effetune_preset", { type: "application/json" })]);
           showToast("Applied pasted EffeTune preset JSON.", "success");
         } else {
           parseEqualizerApoText(text, "Pasted APO Overlay");
+          if (typeof persistSlotFiles === "function") persistSlotFiles("apo", [new File([text], "Pasted APO Overlay.txt", { type: "text/plain" })]);
           showToast("Applied pasted Equalizer APO overlay.", "success");
         }
         document.getElementById("pasteModal").classList.add("hidden");

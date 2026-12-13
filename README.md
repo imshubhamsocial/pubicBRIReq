@@ -1,4 +1,7 @@
-# B&K 5128 / 4ch BRIR / EffeTune DSP Analyzer
+# MyBRIR
+
+**B&K 5128 / 4ch BRIR / EffeTune DSP Analyzer** — link previews use
+`media/social-card.png` (Open Graph / Twitter card meta in `index.html`).
 
 A dependency-free browser app (no build step) that combines three things on one
 page:

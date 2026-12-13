@@ -3,7 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>B&amp;K 5128 Compensated IEM, 4ch True-Stereo BRIR &amp; EffeTune DSP Analyzer</title>
+  <title>MyBRIR</title>
+  <meta name="description" content="Browser analyzer for compensated IEM frequency response, EffeTune DSP presets and 4ch true-stereo BRIRs — with an ASH-Toolset binaural synthesizer and MUSHRA studio." />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="MyBRIR" />
+  <meta property="og:title" content="MyBRIR" />
+  <meta property="og:description" content="B&amp;K 5128 IEM compensation · EffeTune DSP chain · 4ch BRIR analyzer, ASH synthesizer &amp; MUSHRA studio — all in the browser." />
+  <meta property="og:image" content="media/social-card.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="MyBRIR — 5128 IEM FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="MyBRIR" />
+  <meta name="twitter:description" content="B&amp;K 5128 IEM compensation · EffeTune DSP chain · 4ch BRIR analyzer, ASH synthesizer &amp; MUSHRA studio — all in the browser." />
+  <meta name="twitter:image" content="media/social-card.png" />
+  <meta name="twitter:image:alt" content="MyBRIR — 5128 IEM FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
   <script src="https://cdn.tailwindcss.com"></script>
   
   
@@ -847,11 +861,9 @@
         <span class="flex-1"></span>
         <button type="button" id="undoBtn" class="lg-btn px-3 py-2 text-xs font-semibold flex items-center gap-1.5 opacity-40 pointer-events-none" title="Undo (Ctrl/Cmd+Z)" disabled>
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M9 15 3 9m0 0 6-6M3 9h12a6 6 0 0 1 0 12h-3" /></svg>
-            <span class="hidden xl:inline">Undo</span>
           </button>
         <button type="button" id="redoBtn" class="lg-btn px-3 py-2 text-xs font-semibold flex items-center gap-1.5 opacity-40 pointer-events-none" title="Redo (Ctrl+Shift+Z)" disabled>
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m15 15 6-6m0 0-6-6m6 6H9a6 6 0 0 0 0 12h3" /></svg>
-            <span class="hidden xl:inline">Redo</span>
           </button>
         <button type="button" id="themeToggleBtn" class="theme-btn active" data-theme="auto" title="Theme: Auto (follow system) — click to cycle Auto / Light / Dark">
           <svg id="themeIconAuto" class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path stroke-linecap="round" d="M8 21h8M12 17v4"/></svg>
@@ -935,11 +947,20 @@
               </div>
               <p id="iemSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (0.0 dB Unity)</p>
             </div>
-            <button id="unloadIemBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload IEM FR">
-              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
+            <div class="flex items-start gap-1.5 shrink-0">
+              <span class="text-emerald-300 pt-0.5" title="B&K 5128 head-and-torso IEM" role="img" aria-label="IEM head and torso icon">
+                <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="12" cy="7.5" r="3.5" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M4.5 20.5c1.2-3.4 4-5 7.5-5s6.3 1.6 7.5 5" />
+                  <circle cx="15.5" cy="7.5" r="1.3" fill="currentColor" stroke="none" />
+                </svg>
+              </span>
+              <button id="unloadIemBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload IEM FR">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
           </div>
           <div class="flex items-center gap-2">
             <label class="lg-btn lg-btn-emerald flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload .txt/.csv/.tsv (1 stereo/mono file or 2 L/R files)">
@@ -962,11 +983,19 @@
               </div>
               <p id="presetSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (0.0 dB Unity)</p>
             </div>
-            <button id="unloadPresetBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload EffeTune Preset">
-              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
+            <div class="flex items-start gap-1.5 shrink-0">
+              <span class="text-purple-300 pt-0.5" title="EffeTune preset" role="img" aria-label="EffeTune icon">
+                <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="3.5" y="3.5" width="17" height="17" rx="4.5" />
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6.5 12h2l1.5-4 2.5 7 1.5-4.5h3.5" />
+                </svg>
+              </span>
+              <button id="unloadPresetBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload EffeTune Preset">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
           </div>
           <div class="flex items-center gap-2">
             <label class="lg-btn lg-btn-purple flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload .effetune_preset or .json file">
@@ -989,11 +1018,18 @@
               </div>
               <p id="brirSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (Dry Pass-Through)</p>
             </div>
-            <button id="unloadBrirBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload BRIR WAV">
-              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
+            <div class="flex items-start gap-1.5 shrink-0">
+              <span class="text-rose-300 pt-0.5" title="4ch true-stereo BRIR (impulse response)" role="img" aria-label="Impulse response icon">
+                <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M2.5 12h2M4.5 12V3.5M4.5 12h3L6 6.5l2.2 9.5 1.8-7 1.6 4.5h1.9M16 12v-3.5M18.8 12v-2.2M21.2 12v-1.2" />
+                </svg>
+              </span>
+              <button id="unloadBrirBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload BRIR WAV">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
           </div>
           <div class="flex items-center gap-2">
             <label class="lg-btn lg-btn-sky flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload 4-channel RIFF WAV (LL, LR, RL, RR)">
@@ -1013,11 +1049,18 @@
               </div>
               <p id="apoSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (0.0 dB Unity)</p>
             </div>
-            <button id="unloadApoBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload Equalizer APO Overlay">
-              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
-              </svg>
-            </button>
+            <div class="flex items-start gap-1.5 shrink-0">
+              <span class="text-amber-200 pt-0.5" title="Equalizer APO overlay" role="img" aria-label="Equalizer APO icon">
+                <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M7 4v16M12 4v16M17 4v16M4.5 9h5M9.5 14.5h5M14.5 6.5h5" />
+                </svg>
+              </span>
+              <button id="unloadApoBtn" class="hidden lg-btn p-1.5 text-slate-300 hover:text-rose-200 shrink-0" title="Unload Equalizer APO Overlay">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
           </div>
           <div class="flex items-center gap-2">
             <label class="lg-btn lg-btn-amber flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload Equalizer APO .txt overlay file">
@@ -1076,9 +1119,6 @@
             <span id="audioDspToggleLabel">DSP: ACTIVE (A/B)</span>
           </button>
 
-          <button id="jumpMushraBtn" class="lg-btn lg-btn-purple px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" title="Open MUSHRA Blind Listening Studio to compare bounds-adherence variations">
-            <span>MUSHRA Test</span>
-          </button>
           <button id="audioLimiterBtn" class="lg-btn px-3 py-1.5 text-xs font-mono text-slate-300" title="Toggle -0.5 dBFS brickwall safety limiter to prevent digital clipping">
             Limiter: OFF
           </button>
@@ -2214,26 +2254,26 @@
       09 main corrections | 10 graph interaction | 11 export handlers | 12-13 audio engine/controls
       14-15 MUSHRA studio | 16-17 ASH toolset
   -->
-  <script src="js/01-targets-and-state.js?v=20261213-16"></script>
-  <script src="js/02-dsp-utilities.js?v=20261213-16"></script>
-  <script src="js/03-brir-fft-and-parsers.js?v=20261213-16"></script>
-  <script src="js/04-calculation-engine.js?v=20261213-16"></script>
-  <script src="js/05-pipeline-rendering.js?v=20261213-16"></script>
-  <script src="js/06-peq-workbench.js?v=20261213-16"></script>
-  <script src="js/07-graph-rendering.js?v=20261213-16"></script>
-  <script src="js/08-ui-wiring.js?v=20261213-16"></script>
-  <script src="js/09-main-corrections.js?v=20261213-16"></script>
-  <script src="js/10-graph-interaction.js?v=20261213-16"></script>
-  <script src="js/11-export-handlers.js?v=20261213-16"></script>
-  <script src="js/12-audio-engine.js?v=20261213-16"></script>
-  <script src="js/13-audio-controls.js?v=20261213-16"></script>
-  <script src="js/14-mushra-loudness-and-generation.js?v=20261213-16"></script>
-  <script src="js/15-mushra-audition.js?v=20261213-16"></script>
-  <script src="js/16a-ash-catalog.js?v=20261213-16"></script>
-  <script src="js/16-ash-toolset.js?v=20261213-16"></script>
-  <script src="js/17-ash-synthesis.js?v=20261213-16"></script>
-  <script src="js/18-ui-tabs.js?v=20261213-16"></script>
-  <script src="js/19-theme.js?v=20261213-16"></script>
-  <script src="js/20-undo-redo.js?v=20261213-16"></script>
+  <script src="js/01-targets-and-state.js?v=20261213-23"></script>
+  <script src="js/02-dsp-utilities.js?v=20261213-23"></script>
+  <script src="js/03-brir-fft-and-parsers.js?v=20261213-23"></script>
+  <script src="js/04-calculation-engine.js?v=20261213-23"></script>
+  <script src="js/05-pipeline-rendering.js?v=20261213-23"></script>
+  <script src="js/06-peq-workbench.js?v=20261213-23"></script>
+  <script src="js/07-graph-rendering.js?v=20261213-23"></script>
+  <script src="js/08-ui-wiring.js?v=20261213-23"></script>
+  <script src="js/09-main-corrections.js?v=20261213-23"></script>
+  <script src="js/10-graph-interaction.js?v=20261213-23"></script>
+  <script src="js/11-export-handlers.js?v=20261213-23"></script>
+  <script src="js/12-audio-engine.js?v=20261213-23"></script>
+  <script src="js/13-audio-controls.js?v=20261213-23"></script>
+  <script src="js/14-mushra-loudness-and-generation.js?v=20261213-23"></script>
+  <script src="js/15-mushra-audition.js?v=20261213-23"></script>
+  <script src="js/16a-ash-catalog.js?v=20261213-23"></script>
+  <script src="js/16-ash-toolset.js?v=20261213-23"></script>
+  <script src="js/17-ash-synthesis.js?v=20261213-23"></script>
+  <script src="js/18-ui-tabs.js?v=20261213-23"></script>
+  <script src="js/19-theme.js?v=20261213-23"></script>
+  <script src="js/20-undo-redo.js?v=20261213-23"></script>
 </body>
 </html>
