@@ -620,11 +620,10 @@
       }
     }
 
-    function encode4chWavAndDownload(channels, sampleRate, fileName, bitFormat = "32f") {
-      if (!channels || channels.length < 4 || !channels[0]?.length) {
-        showToast("No 4-channel BRIR loaded or synthesized to export.", "warn");
-        return;
-      }
+    // Shared 4ch WAV encoder. clampToUnit preserves the historical download
+    // behavior; the MUSHRA synth cache passes false for an exact roundtrip.
+    function encode4chWavBuffer(channels, sampleRate, bitFormat = "32f", clampToUnit = true) {
+      if (!channels || channels.length < 4 || !channels[0]?.length) return null;
 
       const numFrames = channels[0].length;
       const numChannels = 4;
@@ -657,7 +656,8 @@
       let ptr = 44;
       for (let f = 0; f < numFrames; f++) {
         for (let c = 0; c < 4; c++) {
-          const val = Math.max(-1.0, Math.min(1.0, channels[c][f] || 0.0));
+          const rawVal = channels[c][f] || 0.0;
+          const val = clampToUnit ? Math.max(-1.0, Math.min(1.0, rawVal)) : rawVal;
           if (isFloat) {
             view.setFloat32(ptr, val, true);
             ptr += 4;
@@ -671,6 +671,15 @@
         }
       }
 
+      return buffer;
+    }
+
+    function encode4chWavAndDownload(channels, sampleRate, fileName, bitFormat = "32f") {
+      const buffer = encode4chWavBuffer(channels, sampleRate, bitFormat, true);
+      if (!buffer) {
+        showToast("No 4-channel BRIR loaded or synthesized to export.", "warn");
+        return;
+      }
       const outName = fileName && fileName.toLowerCase().endsWith(".wav")
         ? fileName
         : `${fileName || "BRIR_True_Stereo_4ch"}.wav`;

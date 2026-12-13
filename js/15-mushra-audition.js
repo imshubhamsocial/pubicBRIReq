@@ -131,19 +131,24 @@
         );
       }
       if (refItem) {
-        sanityNotes.push(`Hidden Reference (${refItem.key}) scored ${refItem.score}/100.`);
+        sanityNotes.push(mushraState.mode !== "eq"
+          ? `Reference combo (${refItem.key}) scored ${refItem.score}/100.`
+          : `Hidden Reference (${refItem.key}) scored ${refItem.score}/100.`);
       }
 
       const panel = document.getElementById("mushraResultsPanel");
       panel.classList.remove("hidden");
       panel.innerHTML = `
+        <div class="flex justify-end">
+          <button type="button" onclick="window.exportMushraResults()" class="lg-btn px-3 py-1.5 text-xs font-semibold text-sky-200" title="Download mode, constants, identities, scores and LUFS as JSON">Export Results JSON</button>
+        </div>
         <div class="lg-subcard p-4 border-emerald-300/40 bg-emerald-500/10 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <div class="text-[11px] font-mono uppercase tracking-wider text-emerald-200">Highest Rated (${winner.key})</div>
             <div class="text-sm sm:text-base font-semibold text-white mt-0.5">${winner.name} — ${winner.score} / 100</div>
           </div>
           <button type="button" onclick="window.applyMushraWinner('${winner.key}')" class="lg-btn lg-btn-emerald px-3.5 py-2 text-xs font-semibold shrink-0">
-            Apply Highest Rated
+            ${mushraState.mode === "factorial" ? "Load Highest Rated (Preset + BRIR)" : mushraState.mode === "brir" ? "Load Highest Rated BRIR" : "Apply Highest Rated"}
           </button>
         </div>
 
@@ -160,7 +165,7 @@
               <tr class="bg-white/[0.04] text-slate-200 border-b border-white/10">
                 <th class="py-2.5 px-3">Rank</th>
                 <th class="py-2.5 px-3">Slot</th>
-                <th class="py-2.5 px-3">Configuration</th>
+                <th class="py-2.5 px-3">${mushraState.mode === "factorial" ? "Preset × Room × Listener" : mushraState.mode === "brir" ? "Room × Listener" : "Configuration"}</th>
                 <th class="py-2.5 px-3">Score</th>
                 <th class="py-2.5 px-3">LUFS Match (BS.1770)</th>
                 <th class="py-2.5 px-3 text-right">Action</th>
@@ -171,11 +176,11 @@
                 <tr class="hover:bg-white/[0.05]">
                   <td class="py-2 px-3 font-bold text-white">#${idx + 1}</td>
                   <td class="py-2 px-3"><span class="lg-pill px-2 py-0.5 bg-purple-400/20 text-purple-200">${s.key}</span></td>
-                  <td class="py-2 px-3 font-sans font-medium text-white">${s.name}</td>
+                  <td class="py-2 px-3 font-sans font-medium text-white">${s.name}${mushraState.mode !== "eq" ? `<div class="text-[10px] font-normal text-slate-400">${s.description || ""}</div>` : ""}</td>
                   <td class="py-2 px-3 font-bold ${getMushraScoreBandLabel(s.score).cls}">${s.score}</td>
                   <td class="py-2 px-3 text-sky-200">${isFinite(s.lufsBeforeMatch) && s.lufsBeforeMatch !== null ? `${s.lufsBeforeMatch.toFixed(1)} → ${(s.lufsAfterMatch ?? s.lufsBeforeMatch).toFixed(1)} (${s.lufsMatchGainDb >= 0 ? "+" : ""}${s.lufsMatchGainDb.toFixed(2)} dB)` : "Pending"}</td>
                   <td class="py-2 px-3 text-right">
-                    <button type="button" onclick="window.applyMushraWinner('${s.key}')" class="lg-btn px-2.5 py-1 text-[11px] font-sans font-semibold text-emerald-200">Load</button>
+                    <button type="button" onclick="window.applyMushraWinner('${s.key}')" class="lg-btn px-2.5 py-1 text-[11px] font-sans font-semibold text-emerald-200">${mushraState.mode === "factorial" ? "Load Both" : mushraState.mode === "brir" ? "Load BRIR" : "Load"}</button>
                   </td>
                 </tr>
               `).join("")}
@@ -185,14 +190,116 @@
       `;
     }
 
+    // Install a stimulus BRIR as the main-analyzer BRIR (state, ASH selects, spectra).
+    function applyMushraBrirWinner(item) {
+      state.sampleRate = item.brirRef.fs || state.sampleRate;
+      state.brirNumChannels = 4;
+      state.brirLengthSamples = item.brirRef.channels[0].length;
+      state.brirRawChannels = item.brirRef.channels;
+      state.brirLoaded = true;
+      state.brirFileName = item.brirRef.fileName || `${item.name.replace(/[^a-z0-9]+/gi, "_")}.wav`;
+      audioEngine.brirBufferCacheKey = "";
+      audioEngine.brirBufferCache = null;
+      if (item.brirRef.spaceId) {
+        const catSel = document.getElementById("ashSpaceCategorySelect");
+        if (catSel) catSel.value = "all";
+        populateAshSpaceSelect();
+        const spaceSel = document.getElementById("ashSpaceSelect");
+        if (spaceSel) spaceSel.value = item.brirRef.spaceId;
+      }
+      if (item.brirRef.listenerType === "user_sofa") {
+        const ltSel = document.getElementById("ashListenerTypeSelect");
+        if (ltSel) ltSel.value = "user_sofa";
+        populateAshDatasetSelect();
+        if (item.brirRef.sofaData) {
+          ashState.loadedListenerSofa = item.brirRef.sofaData;
+          const pill = document.getElementById("ashListenerStatusPill");
+          if (pill) pill.textContent = `User SOFA (${item.brirRef.sofaData.irLen} smp)`;
+          const metaBox = document.getElementById("ashSofaMetaBox");
+          if (metaBox) metaBox.textContent = `User SOFA: ${item.brirRef.sofaData.name} | ${item.brirRef.sofaData.nMeasurements} dirs × ${item.brirRef.sofaData.nReceivers} ears × ${item.brirRef.sofaData.irLen} smp @ ${item.brirRef.sofaData.fs} Hz`;
+        }
+      } else if (item.brirRef.listenerId && item.brirRef.listenerType) {
+        const ltSel = document.getElementById("ashListenerTypeSelect");
+        if (ltSel) ltSel.value = item.brirRef.listenerType;
+        populateAshDatasetSelect();
+        const dsSel = document.getElementById("ashDatasetSelect");
+        if (dsSel) dsSel.value = item.brirRef.datasetId;
+        populateAshListenerSelect();
+        const list = item.brirRef.listenerType === "human" ? ashState.datasets.human : ashState.datasets.dummy;
+        const ds = (list || []).find((d) => d.id === item.brirRef.datasetId);
+        const idx = ds?.listeners?.findIndex((l) => l.id === item.brirRef.listenerId) ?? -1;
+        if (idx >= 0) document.getElementById("ashListenerSelect").value = String(idx);
+      }
+      if (typeof persistGeneratedBrir === "function") persistGeneratedBrir();
+      analyzeBrirSpectraAndTelemetry();
+      syncSlotCardVisuals();
+      recalculateAll();
+    }
+
     window.applyMushraWinner = function (key) {
       const item = mushraState.stimuli.find((s) => s.key === key);
       if (!item) return;
+      if ((mushraState.mode === "brir" || mushraState.mode === "factorial") && item.brirRef?.channels) {
+        if (mushraState.mode === "factorial") loadEffeTunePresetObject(item.preset, `${item.name}.effetune_preset`);
+        applyMushraBrirWinner(item);
+        mushraState.auditionKey = null;
+        const appliedWhat = mushraState.mode === "factorial" ? "preset + BRIR" : "BRIR";
+        document.getElementById("mushraStatusBadge").textContent = `Applied winning ${appliedWhat} "${item.name}" to Main Analyzer`;
+        scheduleAudioDspUpdate();
+        showToast(`Applied winning ${appliedWhat} "${item.name}" to Main Analyzer!`, "success");
+        return;
+      }
       loadEffeTunePresetObject(item.preset, `${item.name}.effetune_preset`);
       mushraState.auditionKey = null;
       document.getElementById("mushraStatusBadge").textContent = `Applied "${item.name}" to Main Analyzer`;
       scheduleAudioDspUpdate();
       showToast(`Applied MUSHRA winner "${item.name}" to Main Analyzer!`, "success");
+    };
+
+    window.exportMushraResults = function () {
+      if (!mushraState.stimuli?.length) { showToast("No MUSHRA results to export yet.", "warn"); return; }
+      const ranked = [...mushraState.stimuli].sort((a, b) => b.score - a.score);
+      const data = {
+        exportedAt: new Date().toISOString(),
+        mode: mushraState.mode,
+        stimulusSetId: mushraState.stimulusSetId,
+        seed: mushraState.mode === "eq" ? null : (mushraState.brirSeedUsed ?? null),
+        referenceLufs: mushraState.refLufs,
+        referencePreset: mushraState.referencePreset?.name || null,
+        referenceBrir: mushraState.referenceBrir
+          ? { id: mushraState.referenceBrir.id, label: mushraState.referenceBrir.label, spaceId: mushraState.referenceBrir.spaceId, listenerId: mushraState.referenceBrir.listenerId }
+          : null,
+        track: mushraState.lufsTrackName || null,
+        stimuli: mushraState.stimuli.map((s) => ({
+          key: s.key,
+          rank: ranked.findIndex((r) => r.key === s.key) + 1,
+          id: s.id,
+          name: s.name,
+          description: s.description || null,
+          score: s.score,
+          band: getMushraScoreBandLabel(s.score).label,
+          presetName: s.preset?.name || null,
+          room: s.brirRef?.spaceName || s.roomName || null,
+          roomId: s.brirRef?.spaceId || null,
+          listener: s.brirRef?.listenerName || s.listenerName || null,
+          listenerId: s.brirRef?.listenerId || null,
+          rt60: s.brirRef?.rt60 ?? s.rt60 ?? null,
+          lufsBeforeMatch: s.lufsBeforeMatch,
+          lufsAfterMatch: s.lufsAfterMatch,
+          lufsMatchGainDb: s.lufsMatchGainDb
+        })),
+        winnerKey: ranked[0]?.key || null
+      };
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `mushra-${mushraState.mode}-results.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      showToast("Exported MUSHRA results JSON.", "success");
     };
 
     function exitMushraAudition() {
@@ -201,6 +308,75 @@
       renderMushraDeck();
       scheduleAudioDspUpdate();
       showToast("Returned live audio to your Main Analyzer preset.", "info");
+    }
+
+    function updateMushraConstantsChips() {
+      const presetEl = document.getElementById("mushraConstPreset");
+      const fixedEl = document.getElementById("mushraConstFixed");
+      const spkEl = document.getElementById("mushraConstSpeakers");
+      if (presetEl) presetEl.textContent = `Preset: ${state.presetFileName || state.preset?.name || "None loaded"}`;
+      if (fixedEl) {
+        const space = mushraCurrentAshSpace();
+        const listener = mushraFixedListenerRef();
+        fixedEl.textContent = `Fixed combo: ${space?.id || "—"} × ${listener?.listenerName || listener?.listenerId || "—"}`;
+      }
+      if (spkEl) {
+        const fl = document.getElementById("ashFlAzimSelect")?.value ?? "—";
+        const fr = document.getElementById("ashFrAzimSelect")?.value ?? "—";
+        const dg = document.getElementById("ashDirectGainSlider")?.value ?? "—";
+        spkEl.textContent = `Speakers: FL ${fl}° / FR ${fr}° · Direct ${dg} dB`;
+      }
+    }
+
+    function syncMushraBrirSourcePanels() {
+      const source = document.getElementById("mushraBrirSource")?.value || "ash";
+      const dimension = document.getElementById("mushraBrirDimension")?.value || "rooms";
+      document.getElementById("mushraAshPoolFilters")?.classList.toggle("hidden", source !== "ash");
+      document.getElementById("mushraFilesPool")?.classList.toggle("hidden", source !== "files");
+      const incWrap = document.getElementById("mushraIncludeSofaWrap");
+      incWrap?.classList.toggle("hidden", source !== "ash" || dimension === "rooms");
+      incWrap?.classList.toggle("flex", source === "ash" && dimension !== "rooms");
+    }
+
+    function setMushraMode(mode) {
+      const next = mode === "brir" || mode === "factorial" ? mode : "eq";
+      if (mushraState.active && mushraState.mode !== next) {
+        mushraState.active = false;
+        mushraState.auditionKey = null;
+        mushraState.revealed = false;
+        mushraState.stimuli = [];
+        document.getElementById("mushraDeckGrid")?.classList.add("hidden");
+        document.getElementById("mushraResultsPanel")?.classList.add("hidden");
+        document.getElementById("mushraListenRefBtn")?.classList.add("hidden");
+        document.getElementById("mushraRevealBtn")?.classList.add("hidden");
+        document.getElementById("mushraExitAuditionBtn")?.classList.add("hidden");
+        document.getElementById("mushraEmptyState")?.classList.remove("hidden");
+        document.getElementById("mushraStatusBadge").textContent = "Standby — Generate to Begin";
+        scheduleAudioDspUpdate();
+      }
+      mushraState.mode = next;
+      const eqBtn = document.getElementById("mushraModeEqBtn");
+      const brirBtn = document.getElementById("mushraModeBrirBtn");
+      const factBtn = document.getElementById("mushraModeFactBtn");
+      eqBtn?.classList.toggle("lg-btn-sky", next === "eq");
+      eqBtn?.classList.toggle("text-sky-200", next !== "eq");
+      brirBtn?.classList.toggle("lg-btn-sky", next === "brir");
+      brirBtn?.classList.toggle("text-sky-200", next !== "brir");
+      factBtn?.classList.toggle("lg-btn-sky", next === "factorial");
+      factBtn?.classList.toggle("text-sky-200", next !== "factorial");
+      document.getElementById("mushraBrirConfig")?.classList.toggle("hidden", next === "eq");
+      document.getElementById("mushraFactConfig")?.classList.toggle("hidden", next !== "factorial");
+      document.getElementById("mushraGenerateBtn")?.classList.toggle("hidden", next !== "eq");
+      const hint = document.getElementById("mushraModeHint");
+      if (hint) hint.textContent = next === "factorial"
+        ? "Varies EQ preset × room/listener BRIR (factorial cells) · reference cells held constant."
+        : next === "brir"
+          ? "Varies room/listener BRIR · preset held constant (above)."
+          : "Varies the EffeTune preset · BRIR held constant (currently loaded).";
+      populateMushraBrirFilterOptions();
+      syncMushraBrirSourcePanels();
+      updateMushraConstantsChips();
+      if (next !== "eq") drawMushraBrirPoolDraft();
     }
 
     document.getElementById("speakerTargetSelect").addEventListener("change", (e) => {
@@ -227,6 +403,67 @@
 
     document.getElementById("mushraPlayPauseBtn").addEventListener("click", toggleAudioPlayPause);
     document.getElementById("mushraGenerateBtn").addEventListener("click", generateMushraVariations);
+    document.getElementById("mushraModeEqBtn")?.addEventListener("click", () => setMushraMode("eq"));
+    document.getElementById("mushraModeBrirBtn")?.addEventListener("click", () => setMushraMode("brir"));
+    document.getElementById("mushraModeFactBtn")?.addEventListener("click", () => setMushraMode("factorial"));
+    document.getElementById("mushraGenerateBrirBtn")?.addEventListener("click", () =>
+      generateMushraBrirVariations(mushraState.mode === "factorial" ? "factorial" : "brir"));
+    document.getElementById("mushraBrirDrawBtn")?.addEventListener("click", () => drawMushraBrirPoolDraft());
+    document.getElementById("mushraBrirCancelBtn")?.addEventListener("click", () => {
+      mushraState.brirGenerateCancel = true;
+      mushraState.lufsMatchSeq++;
+      showToast("Cancelling after the current step…", "warn");
+    });
+    document.getElementById("mushraFixedListenerSource")?.addEventListener("change", () => {
+      const isFile = document.getElementById("mushraFixedListenerSource")?.value === "file";
+      document.getElementById("mushraFixedSofaWrap")?.classList.toggle("hidden", !isFile);
+      document.getElementById("mushraFixedSofaStatus")?.classList.toggle("hidden", !isFile);
+      updateMushraConstantsChips();
+      drawMushraBrirPoolDraft();
+    });
+    document.getElementById("mushraFixedSofaInput")?.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      e.target.value = "";
+      if (!file) return;
+      const status = document.getElementById("mushraFixedSofaStatus");
+      const lbl = document.getElementById("mushraFixedSofaLabel");
+      try {
+        const sofa = await parseSofaArrayBuffer(await file.arrayBuffer(), file.name);
+        sofa.loadedListenerKey = `user|${file.name}`;
+        sofa.loadedKind = "sofa";
+        mushraState.fixedUserSofa = { fileName: file.name, sofa };
+        if (typeof persistUploadedBlob === "function") persistUploadedBlob("userSofa", file);
+        if (lbl) lbl.textContent = `SOFA: ${file.name} — click to change`;
+        if (status) status.textContent = `${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz`;
+        showToast(`Fixed listener SOFA loaded: ${file.name}`, "success");
+      } catch (err) {
+        if (status) status.textContent = "";
+        showToast(`Fixed listener SOFA error: ${err.message}`, "error");
+      }
+      updateMushraConstantsChips();
+      drawMushraBrirPoolDraft();
+    });
+    document.getElementById("mushraBrirFilesInput")?.addEventListener("change", (e) => {
+      mushraState.brirPoolFiles = Array.from(e.target.files || []);
+      const lbl = document.getElementById("mushraBrirFilesLabel");
+      if (lbl) lbl.textContent = mushraState.brirPoolFiles.length
+        ? `BRIR files: ${mushraState.brirPoolFiles.length} selected — click to change`
+        : "+ Add BRIR WAV files…";
+      drawMushraBrirPoolDraft();
+    });
+    ["mushraBrirDimension", "mushraBrirSource", "mushraBrirCount", "mushraRoomCategory",
+      "mushraRoomRt60Min", "mushraRoomRt60Max", "mushraListenerType", "mushraListenerDataset",
+      "mushraBrirSeed", "mushraIncludeUserSofa", "mushraFactSampling"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", () => {
+        if (id === "mushraListenerType") populateMushraBrirFilterOptions();
+        if (id === "mushraBrirSource" || id === "mushraBrirDimension") syncMushraBrirSourcePanels();
+        updateMushraConstantsChips();
+        drawMushraBrirPoolDraft();
+      });
+    });
+    // Note: no initial setMushraMode() here — script 15 loads before the ASH
+    // state (16/17) it reads; the HTML defaults already encode EQ mode, and
+    // the first mode-button click performs the full sync.
     document.getElementById("mushraListenRefBtn").addEventListener("click", () => setMushraAudition("REF"));
     document.getElementById("mushraRevealBtn").addEventListener("click", revealAndAnalyzeMushra);
     document.getElementById("mushraExitAuditionBtn").addEventListener("click", exitMushraAudition);

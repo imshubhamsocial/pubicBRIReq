@@ -121,18 +121,27 @@
       return ctx;
     }
 
-    async function prepareBrirConvolverBuffers(targetFs, targetCtx = null) {
-      if (!state.brirLoaded || !state.brirRawChannels) return null;
-      const irStageParams = getEffeTuneIrStageParams();
+    // opts (MUSHRA BRIR-mode overrides): { channels, srcFs, cacheKey, presetObj }.
+    // Without opts this is exactly the previous global-BRIR path.
+    async function prepareBrirConvolverBuffers(targetFs, targetCtx = null, opts = null) {
+      const rawChs = opts?.channels || state.brirRawChannels;
+      if (!rawChs) return null;
+      if (!opts?.channels && !state.brirLoaded) return null;
+      const irStageParams = getEffeTuneIrStageParams(opts?.presetObj || null);
       const prepKey = irStageParams ? `${irStageParams.dc ? 1 : 0}|${irStageParams.co}|${irStageParams.dt}|${irStageParams.tr}` : "default";
-      const cacheKey = `${state.brirFileName}|${state.sampleRate}|${targetFs}|${state.channelOrder}|${state.brirTimeWindow}|${prepKey}`;
-      if (audioEngine.brirBufferCacheKey === cacheKey && audioEngine.brirBufferCache) {
+      const srcFs = opts?.srcFs || state.sampleRate || 48000;
+      const cacheKey = opts?.cacheKey
+        || `${state.brirFileName}|${state.sampleRate}|${targetFs}|${state.channelOrder}|${state.brirTimeWindow}|${prepKey}`;
+      const fullCacheKey = `${cacheKey}|${targetFs}|${state.channelOrder}|${state.brirTimeWindow}|${prepKey}`;
+      if (opts?.channels) {
+        if (!audioEngine.brirOverrideCache) audioEngine.brirOverrideCache = new Map();
+        const hit = audioEngine.brirOverrideCache.get(fullCacheKey);
+        if (hit) return hit;
+      } else if (audioEngine.brirBufferCacheKey === fullCacheKey && audioEngine.brirBufferCache) {
         return audioEngine.brirBufferCache;
       }
 
       const bufCtx = targetCtx || audioEngine.ctx;
-      const rawChs = state.brirRawChannels;
-      const srcFs = state.sampleRate || 48000;
       const idxLL = 0;
       const idxLR = state.channelOrder === "LL_LR_RL_RR" ? 1 : 2;
       const idxRL = state.channelOrder === "LL_LR_RL_RR" ? 2 : 1;
@@ -168,8 +177,13 @@
         preparedChs.map((ch) => buildMonoBuffer(ch))
       );
       const res = { LL: bufLL, LR: bufLR, RL: bufRL, RR: bufRR };
-      audioEngine.brirBufferCacheKey = cacheKey;
-      audioEngine.brirBufferCache = res;
+      if (opts?.channels) {
+        if (!audioEngine.brirOverrideCache) audioEngine.brirOverrideCache = new Map();
+        audioEngine.brirOverrideCache.set(fullCacheKey, res);
+      } else {
+        audioEngine.brirBufferCacheKey = fullCacheKey;
+        audioEngine.brirBufferCache = res;
+      }
       return res;
     }
 
@@ -518,8 +532,29 @@
       const seq = ++audioEngine.rebuildSeq;
       const ctx = audioEngine.ctx;
 
+      const mushraOverride =
+        typeof mushraState !== "undefined" && mushraState.active && mushraState.auditionKey
+          ? getMushraAuditionPreset()
+          : null;
+      const mushraBrirDesc =
+        mushraOverride && typeof getMushraAuditionBrir === "function"
+          ? getMushraAuditionBrir()
+          : null;
+
       let brirBuffers = null;
-      if (state.brirLoaded) {
+      if (mushraBrirDesc?.channels) {
+        // MUSHRA BRIR mode: per-stimulus BRIR, constant preset.
+        try {
+          brirBuffers = await prepareBrirConvolverBuffers(ctx.sampleRate, null, {
+            channels: mushraBrirDesc.channels,
+            srcFs: mushraBrirDesc.fs,
+            cacheKey: `mushra:${mushraState.stimulusSetId || 0}:${mushraBrirDesc.id}`,
+            presetObj: mushraOverride
+          });
+        } catch (err) {
+          console.warn("MUSHRA per-stimulus BRIR buffer build failed:", err);
+        }
+      } else if (state.brirLoaded) {
         try {
           brirBuffers = await prepareBrirConvolverBuffers(ctx.sampleRate);
         } catch (err) {
@@ -527,11 +562,6 @@
         }
       }
       if (seq !== audioEngine.rebuildSeq) return;
-
-      const mushraOverride =
-        typeof mushraState !== "undefined" && mushraState.active && mushraState.auditionKey
-          ? getMushraAuditionPreset()
-          : null;
       const mushraMatchDb =
         mushraOverride && typeof getMushraAuditionGainDb === "function"
           ? getMushraAuditionGainDb()
