@@ -930,14 +930,55 @@
       return aRe.slice(0, outLen);
     }
 
+    // Cached-spectrum convolution plan: FFT of the fixed filter `b` is computed
+    // once and reused. The per-call arithmetic is identical to convolveFft
+    // (same transform, same multiply order), so results are bit-identical.
+    function convolveFftPlan(b, nFft) {
+      const bRe = new Float64Array(nFft);
+      const bIm = new Float64Array(nFft);
+      bRe.set(b.subarray(0, Math.min(b.length, nFft)));
+      computeRadix2FFT(bRe, bIm);
+      return { nFft, bRe, bIm, bLength: b.length, b: Float64Array.from(b) };
+    }
+
+    function convolveFftPlanned(a, plan) {
+      const outLen = a.length + plan.bLength - 1;
+      if (plan.nFft < nextPowerOf2(outLen)) plan = convolveFftPlan(plan.b, nextPowerOf2(outLen));
+      const nFft = plan.nFft;
+      const aRe = new Float64Array(nFft);
+      const aIm = new Float64Array(nFft);
+      aRe.set(a);
+      computeRadix2FFT(aRe, aIm);
+      const bRe = plan.bRe, bIm = plan.bIm;
+      for (let i = 0; i < nFft; i++) {
+        const re = aRe[i] * bRe[i] - aIm[i] * bIm[i];
+        const im = aRe[i] * bIm[i] + aIm[i] * bRe[i];
+        aRe[i] = re;
+        aIm[i] = im;
+      }
+      computeRadix2IFFT(aRe, aIm);
+      return aRe.slice(0, outLen);
+    }
+
     // =========================================================================
     // 1:1 PORTS OF UPSTREAM ASH-TOOLSET DSP (helper_functions.py /
     // brir_generation.py). These replace earlier invented approximations
     // (power-domain smoothing, 1 kHz-anchored clamped inverse, ad-hoc tapers).
     // =========================================================================
+    // Reused per-size FFT scratch (zeroed before each call, so results are
+    // identical to allocating fresh zeroed buffers). Safe: this function has
+    // no await/reentrancy between fill and use, and returns a fresh array.
+    const _rfftScratchBySize = new Map();
     function rfftMagnitudeAsh(arr, nFft) {
-      const re = new Float64Array(nFft);
-      const im = new Float64Array(nFft);
+      let scratch = _rfftScratchBySize.get(nFft);
+      if (!scratch) {
+        scratch = { re: new Float64Array(nFft), im: new Float64Array(nFft) };
+        _rfftScratchBySize.set(nFft, scratch);
+      }
+      const re = scratch.re;
+      const im = scratch.im;
+      re.fill(0);
+      im.fill(0);
       re.set(arr.subarray(0, Math.min(arr.length, nFft)));
       computeRadix2FFT(re, im);
       const half = (nFft >> 1) + 1;
@@ -1676,6 +1717,9 @@
       return a || 1;
     }
 
+    // Kaiser prototype FIR depends only on the reduced rate pair; cache the
+    // up-scaled taps (read-only afterwards) instead of redesigning per call.
+    const _resampleFirCache = new Map();
     function resamplePolyAsh(x, srcFs, dstFs) {
       if (!x || x.length === 0) return new Float64Array(0);
       if (srcFs === dstFs) return new Float64Array(x);
@@ -1687,8 +1731,13 @@
       const nOut = Math.floor((nIn * up) / down) + ((nIn * up) % down !== 0 ? 1 : 0);
       const maxRate = Math.max(up, down);
       const halfLen = 10 * maxRate;
-      const h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
-      for (let i = 0; i < h.length; i++) h[i] *= up;
+      const firKey = `${up}/${down}`;
+      let h = _resampleFirCache.get(firKey);
+      if (!h) {
+        h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
+        for (let i = 0; i < h.length; i++) h[i] *= up;
+        _resampleFirCache.set(firKey, h);
+      }
       const nPrePad = down - (halfLen % down);
       const nPreRemove = Math.trunc((halfLen + nPrePad) / down);
       const hpLen = nPrePad + h.length;
@@ -1735,6 +1784,13 @@
     const ASH_TOTAL_SAMPLES_HRIR = 256;
 
     async function buildAshHrirGridDataset(src, opts) {
+      if (opts.workerSession && !opts.workerSession.failed && typeof buildAshHrirGridDatasetWorker === "function") {
+        try {
+          return await buildAshHrirGridDatasetWorker(src, opts, opts.workerSession);
+        } catch (err) {
+          opts.workerSession.fail(err);
+        }
+      }
       const dirFix = ashDirFixFromUi(opts.dirFixUi);
       const yieldUi = () => new Promise((r) => setTimeout(r, 0));
       const positions = src.sourcePositions;
@@ -1744,28 +1800,39 @@
       let populateSamples = Math.min(ASH_TOTAL_SAMPLES_HRIR, src.irLen);
       if (src.fs !== 44100) populateSamples = roundHalfEven((populateSamples * 44100) / src.fs);
       let cellCount = 0;
+      const cellYield = makeUiYieldTimer(12);
+      // Many grid cells share one nearest source direction; the resampled/
+      // peak-shifted pair depends only on that source index, so prepare each
+      // unique index once and reuse it (identical values, read-only reuse).
+      const preparedByIdx = new Map();
       for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
         for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
           const idx = sofaFindNearestDirectionAsh(positions, src.nMeasurements, ASH_GRID_AZIMS[a], ASH_GRID_ELEVS[e], dirFix);
           nearestIndices.push(idx);
-          const chans = [];
-          for (let c = 0; c < 2; c++) {
-            const recIdx = Math.min(c, src.nReceivers - 1);
-            const raw = new Float64Array(src.irLen);
-            const base = (idx * src.nReceivers + recIdx) * src.irLen;
-            for (let i = 0; i < src.irLen; i++) raw[i] = Number(src.irFlat[base + i]) || 0;
-            chans.push(src.fs !== 44100 ? resamplePolyAsh(raw, src.fs, 44100) : raw);
+          let prep = preparedByIdx.get(idx);
+          if (!prep) {
+            const prepChans = [];
+            for (let c = 0; c < 2; c++) {
+              const recIdx = Math.min(c, src.nReceivers - 1);
+              const raw = new Float64Array(src.irLen);
+              const base = (idx * src.nReceivers + recIdx) * src.irLen;
+              for (let i = 0; i < src.irLen; i++) raw[i] = Number(src.irFlat[base + i]) || 0;
+              prepChans.push(src.fs !== 44100 ? resamplePolyAsh(raw, src.fs, 44100) : raw);
+            }
+            // shift_2d_impulse_response(target 58) on the resampled pair
+            const lpChans = prepChans.map((ch) => sosFilterAsh(ch, lpSosShift));
+            let earliest = Infinity;
+            for (const arr of lpChans) {
+              let bi = 0;
+              for (let i = 1; i < arr.length; i++) if (arr[i] > arr[bi]) bi = i;
+              if (bi < earliest) earliest = bi;
+            }
+            const prepTargetIdx = Math.min(58, Math.min(prepChans[0].length, prepChans[1].length) - 1);
+            prep = { chans: prepChans, shift: prepTargetIdx - earliest };
+            preparedByIdx.set(idx, prep);
           }
-          // shift_2d_impulse_response(target 58) on the resampled pair
-          const lpChans = chans.map((ch) => sosFilterAsh(ch, lpSosShift));
-          let earliest = Infinity;
-          for (const arr of lpChans) {
-            let bi = 0;
-            for (let i = 1; i < arr.length; i++) if (arr[i] > arr[bi]) bi = i;
-            if (bi < earliest) earliest = bi;
-          }
-          const targetIdx = Math.min(58, Math.min(chans[0].length, chans[1].length) - 1);
-          const shift = targetIdx - earliest;
+          const chans = prep.chans;
+          const shift = prep.shift;
           const copyN = Math.min(populateSamples, chans[0].length, ASH_TOTAL_SAMPLES_HRIR);
           const cell = grid[e][a];
           const dsts = [cell.L, cell.R];
@@ -1776,7 +1843,7 @@
             }
           }
           cellCount++;
-          if (cellCount % 180 === 0) {
+          if (cellCount % 180 === 0 || cellYield()) {
             if (opts.onProgress) await opts.onProgress(cellCount / (ASH_GRID_ELEVS.length * ASH_GRID_AZIMS.length), "Stage 1/6: Building HRIR grid (nearest-direction mapping)...");
             await yieldUi();
           }
@@ -1791,6 +1858,7 @@
       if (opts.onProgress) await opts.onProgress(0.55, "Stage 2/6: HRIR diffuse-field EQ (raw SOFA workflow)...");
       const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
       const elevResults = [];
+      const dfYield = makeUiYieldTimer(12);
       for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
         const sumDb = new Float64Array(dfHalf);
         let count = 0;
@@ -1799,6 +1867,10 @@
             const mag = rfftMagnitudeAsh(grid[e][a][key], dfNf);
             for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
             count++;
+          }
+          if (dfYield()) {
+            if (opts.onProgress) await opts.onProgress(0.55 + 0.2 * ((e + (a + 1) / ASH_GRID_AZIMS.length) / ASH_GRID_ELEVS.length), "Stage 2/6: HRIR diffuse-field EQ (averaging elevations)...");
+            await yieldUi();
           }
         }
         const elevAvg = new Float64Array(dfHalf);
@@ -1838,29 +1910,32 @@
       for (let b = 0; b < dfHalf; b++) invMag[b] = Math.pow(10.0, (-20.0 * Math.log10(Math.max(lvlMagSm[b], 1e-12))) / 20.0);
       const dfFir = buildMinPhaseFilterAsh(invMag, dfNf, 1024, "enhanced");
       const fir256 = dfFir.slice(0, ASH_TOTAL_SAMPLES_HRIR);
+      const fir256Plan = convolveFftPlan(fir256, nextPowerOf2(ASH_TOTAL_SAMPLES_HRIR + fir256.length - 1));
+      const firYield = makeUiYieldTimer(12);
       // apply_eq_to_hrirs: convolve with first 256 taps, keep first 256 samples
       for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
         for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
           for (const key of ["L", "R"]) {
-            const conv = convolveFft(grid[e][a][key], fir256);
+            const conv = convolveFftPlanned(grid[e][a][key], fir256Plan);
             const out = new Float64Array(ASH_TOTAL_SAMPLES_HRIR);
             out.set(conv.subarray(0, Math.min(ASH_TOTAL_SAMPLES_HRIR, conv.length)));
             grid[e][a][key] = out;
           }
         }
-        if (e % 6 === 5) await yieldUi();
+        if (e % 6 === 5 || firYield()) await yieldUi();
       }
 
       // LF suppression (upstream apply_hp_to_hrirs, order CN.ORDER = 9)
       if (opts.lfSuppression) {
         if (opts.onProgress) await opts.onProgress(0.88, "Stage 2/6: HRIR LF suppression (Butterworth HP)...");
+        const lfYield = makeUiYieldTimer(12);
         for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
           for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
             for (const key of ["L", "R"]) {
               grid[e][a][key] = applyButterworthAsh(grid[e][a][key], opts.suppCutoffHz, 44100, 9, "hp", opts.suppZeroPhase);
             }
           }
-          if (e % 6 === 5) await yieldUi();
+          if (e % 6 === 5 || lfYield()) await yieldUi();
         }
       }
 
@@ -1916,9 +1991,10 @@
           const allDb = new Float64Array(dfHalf);
           let cnt = 0;
           const total = nElev * nAzim;
+          const ctfYield = makeUiYieldTimer(12);
           for (let d = 0; d < total; d++) {
             for (let ch = 0; ch < nCh; ch++) { await dirDb(d, ch, allDb); cnt++; }
-            if (d % 180 === 179) {
+            if (d % 180 === 179 || ctfYield()) {
               if (onProgress) onProgress(0.8 + 0.08 * (d / total), "Stage 2/6: CTF reference average (sparse adjustment)...");
               await new Promise((r) => setTimeout(r, 0));
             }
@@ -1938,8 +2014,10 @@
       }
       const selDb = new Float64Array(dfHalf);
       let selCnt = 0;
+      const selYield = makeUiYieldTimer(12);
       for (const flatIdx of selected) {
         for (let ch = 0; ch < nCh; ch++) { await dirDb(flatIdx, ch, selDb); selCnt++; }
+        if (selYield()) await new Promise((r) => setTimeout(r, 0));
       }
       if (selCnt > 0) for (let b = 0; b < dfHalf; b++) selDb[b] /= selCnt;
       const adjMag = new Float64Array(dfHalf);

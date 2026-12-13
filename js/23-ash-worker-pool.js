@@ -1,0 +1,383 @@
+/**
+ * Main-thread side of the ASH worker pool (js/22-ash-worker.js).
+ *
+ * Workers import the same DSP kernels the page uses, keep their grid rows
+ * resident between stages, and are partitioned by elevation so that the
+ * order-sensitive reductions (per-elevation dB means) accumulate in exactly
+ * the main thread's order. Any failure (no Worker support, script error,
+ * task exception) fails the session and the caller falls back to the
+ * original main-thread implementation unchanged.
+ */
+const ASH_WORKER_SCRIPT_VERSION = (() => {
+  try {
+    const src = (document.currentScript && document.currentScript.src) || "";
+    const m = src.match(/[?&]v=([^&]+)/);
+    return m ? m[1] : "";
+  } catch (_) {
+    return "";
+  }
+})();
+
+const ashWorkerPool = { recs: null, nextId: 1 };
+
+function ensureAshWorkerRecords() {
+  if (ashWorkerPool.recs) {
+    const alive = ashWorkerPool.recs.filter((r) => !r.failed);
+    if (alive.length) {
+      ashWorkerPool.recs = alive;
+      return alive;
+    }
+    ashWorkerPool.recs = null;
+  }
+  // Leave one core for the main thread (UI, audio, progress); cap at 8
+  // because each worker holds its own clone of the SOFA/room payloads.
+  const count = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
+  const url = `js/22-ash-worker.js${ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : ""}`;
+  const recs = [];
+  for (let i = 0; i < count; i++) {
+    const w = new Worker(url);
+    const rec = { w, failed: false, pending: new Map() };
+    const rejectAll = (err) => {
+      rec.failed = true;
+      for (const p of rec.pending.values()) p.reject(err);
+      rec.pending.clear();
+      try { w.terminate(); } catch (_) {}
+    };
+    w.onmessage = (e) => {
+      const d = e.data || {};
+      const p = rec.pending.get(d.id);
+      if (d.progress) {
+        // Coalesce progress DOM writes on the main thread (max ~20/s/worker).
+        const now = performance.now();
+        if (d.frac < 1 && now - (rec.lastProgressAt || 0) < 50) return;
+        rec.lastProgressAt = now;
+        if (p && p.onProgress) { try { p.onProgress(d.frac, d.label); } catch (_) {} }
+        return;
+      }
+      if (!p) return;
+      rec.pending.delete(d.id);
+      if (d.ok) p.resolve(d);
+      else p.reject(new Error(d.error || "ASH worker task failed"));
+    };
+    w.onerror = (e) => rejectAll(new Error((e && e.message) || "ASH worker error"));
+    w.onmessageerror = () => rejectAll(new Error("ASH worker message error"));
+    recs.push(rec);
+  }
+  ashWorkerPool.recs = recs;
+  return recs;
+}
+
+function ashWorkerCall(rec, msg, onProgress) {
+  return new Promise((resolve, reject) => {
+    if (rec.failed) {
+      reject(new Error("ASH worker unavailable"));
+      return;
+    }
+    const id = ashWorkerPool.nextId++;
+    // Safety net only (legit tasks are far shorter): a silently-dead worker
+    // must reject so the caller falls back to the main thread instead of
+    // hanging generation forever.
+    const timer = setTimeout(() => {
+      if (rec.pending.delete(id)) reject(new Error("ASH worker task timed out"));
+    }, 600000);
+    rec.pending.set(id, {
+      onProgress,
+      resolve: (v) => { clearTimeout(timer); resolve(v); },
+      reject: (e) => { clearTimeout(timer); reject(e); }
+    });
+    try {
+      rec.w.postMessage({ id, ...msg });
+    } catch (err) {
+      rec.pending.delete(id);
+      clearTimeout(timer);
+      reject(err);
+    }
+  });
+}
+
+function createAshWorkerSession() {
+  try {
+    if (typeof Worker === "undefined") return null;
+    const recs = ensureAshWorkerRecords();
+    if (!recs || !recs.length) return null;
+    const session = {
+      recs,
+      failed: false,
+      released: false,
+      fail(err) {
+        session.failed = true;
+        session.release();
+        if (err) console.warn("ASH worker session failed, using main thread:", err);
+      },
+      release() {
+        if (session.released) return;
+        session.released = true;
+        for (const rec of session.recs) {
+          try { rec.w.postMessage({ id: 0, type: "reset" }); } catch (_) {}
+        }
+      },
+      ownerOfElev(ei) {
+        return ei % session.recs.length;
+      },
+      elevsForWorker(wi) {
+        const out = [];
+        for (let ei = 0; ei < ASH_GRID_ELEVS.length; ei++) if (session.ownerOfElev(ei) === wi) out.push(ei);
+        return out;
+      },
+      broadcast(type, payload = {}, onProgress) {
+        return Promise.all(session.recs.map((rec, wi) =>
+          ashWorkerCall(rec, { type, ...payload }, onProgress ? (frac, label) => onProgress(wi, frac, label) : undefined)
+        ));
+      },
+      runOwned(type, payload = {}, onProgress) {
+        return Promise.all(session.recs.map((rec, wi) => {
+          const elevIndices = session.elevsForWorker(wi);
+          if (!elevIndices.length) return Promise.resolve(null);
+          return ashWorkerCall(rec, { type, elevIndices, ...payload }, onProgress ? (frac, label) => onProgress(wi, frac, label) : undefined);
+        }));
+      },
+      async initSofa(sofa, opts) {
+        await session.broadcast("initSofa", {
+          dirFixUi: opts.dirFixUi,
+          sofa: {
+            fs: sofa.fs,
+            nMeasurements: sofa.nMeasurements,
+            nReceivers: sofa.nReceivers,
+            irLen: sofa.irLen,
+            irFlat: sofa.irFlat,
+            sourcePositions: sofa.sourcePositions
+          }
+        });
+      },
+      async buildRows(onProgress) {
+        const fracs = new Array(session.recs.length).fill(0);
+        const weights = session.recs.map((_, wi) => session.elevsForWorker(wi).length);
+        const total = ASH_GRID_ELEVS.length;
+        const results = await session.runOwned("buildRows", {}, (wi, frac, label) => {
+          fracs[wi] = frac || 0;
+          if (onProgress) {
+            const done = fracs.reduce((acc, f, i) => acc + f * weights[i], 0);
+            onProgress(done / total, label);
+          }
+        });
+        const segments = [];
+        const nearestByEi = new Map();
+        results.forEach((res, wi) => {
+          if (!res) return;
+          const eis = session.elevsForWorker(wi);
+          eis.forEach((ei, k) => {
+            const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+            segments.push({ ei, flat: res.flat.subarray(k * per, (k + 1) * per) });
+            nearestByEi.set(ei, res.nearestAll.subarray(k * ASH_GRID_AZIMS.length, (k + 1) * ASH_GRID_AZIMS.length));
+          });
+        });
+        return { segments, nearestByEi };
+      },
+      async collectRows() {
+        const results = await session.runOwned("collectRows");
+        const segments = [];
+        results.forEach((res) => {
+          if (!res) return;
+          res.eis.forEach((ei, k) => {
+            const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+            segments.push({ ei, flat: res.flat.subarray(k * per, (k + 1) * per) });
+          });
+        });
+        return segments;
+      },
+      scaleRows(factor) {
+        return session.broadcast("scaleRows", { factor });
+      },
+      forceSymmetry(mode) {
+        return session.broadcast("forceSymmetry", { mode });
+      },
+      async dfEqRows(onProgress) {
+        const fracs = new Array(session.recs.length).fill(0);
+        const weights = session.recs.map((_, wi) => session.elevsForWorker(wi).length);
+        const results = await session.runOwned("dfEqRows", {}, (wi, frac, label) => {
+          fracs[wi] = frac || 0;
+          if (onProgress) {
+            const done = fracs.reduce((acc, f, i) => acc + f * weights[i], 0);
+            onProgress(done / ASH_GRID_ELEVS.length, label);
+          }
+        });
+        const elevResults = new Array(ASH_GRID_ELEVS.length);
+        for (const res of results) {
+          if (!res) continue;
+          for (const item of res.avgs) elevResults[item.ei] = item.avg;
+        }
+        return elevResults;
+      },
+      applyFir256(fir256) {
+        return session.broadcast("applyFir256", { fir256 });
+      },
+      applyLfSuppression(params) {
+        return session.broadcast("applyLfSuppression", params);
+      },
+      roundRows() {
+        return session.broadcast("roundRows");
+      },
+      setRoom(payload) {
+        return session.broadcast("setRoom", payload);
+      },
+      setLf(payload) {
+        return session.broadcast("setLf", payload);
+      },
+      async dfCalib(elevDegs, onProgress) {
+        const byWorker = session.recs.map(() => ({ elevDegs: [], gridEis: [] }));
+        for (const elevDeg of elevDegs) {
+          const ei = Math.trunc((elevDeg + 60) / 5);
+          const bucket = byWorker[session.ownerOfElev(ei)];
+          bucket.elevDegs.push(elevDeg);
+          bucket.gridEis.push(ei);
+        }
+        const fracs = new Array(session.recs.length).fill(0);
+        const results = await Promise.all(session.recs.map((rec, wi) => {
+          const bucket = byWorker[wi];
+          if (!bucket.elevDegs.length) return Promise.resolve(null);
+          return ashWorkerCall(rec, { type: "dfCalib", elevDegs: bucket.elevDegs, gridEis: bucket.gridEis }, (frac, label) => {
+            fracs[wi] = frac || 0;
+            if (onProgress) {
+              const done = fracs.reduce((acc, f, i) => acc + f * byWorker[i].elevDegs.length, 0);
+              onProgress(done / Math.max(1, elevDegs.length), label);
+            }
+          });
+        }));
+        const byDeg = new Map();
+        for (const res of results) {
+          if (!res) continue;
+          for (const item of res.avgs) byDeg.set(item.elevDeg, item.avg);
+        }
+        return elevDegs.map((d) => byDeg.get(d));
+      },
+      setEq(payload) {
+        return session.broadcast("setEq", payload);
+      },
+      // Post-peak work is partitioned into many small direction batches
+      // (not per-elevation): the combined result is a max, which is exact
+      // under any partitioning, so finer batches stay bit-identical while
+      // keeping all workers busy even when elevations are few (res0: 5).
+      async postPeak(postGrid, grid, onProgress) {
+        const dirs = [];
+        for (const elevDeg of postGrid.elevs) {
+          const ei = Math.trunc((elevDeg + 60) / 5);
+          for (const azDeg of postGrid.azims) dirs.push({ ei, azDeg, aIdx: Math.trunc(azDeg / 5) });
+        }
+        const W = session.recs.length;
+        const targetBatches = Math.max(W, W * 6);
+        const chunkSize = Math.max(1, Math.ceil(dirs.length / targetBatches));
+        const batches = [];
+        for (let i = 0; i < dirs.length; i += chunkSize) batches.push(dirs.slice(i, i + chunkSize));
+        const batchWorkers = batches.map((_, bi) => bi % W);
+        const batchFracs = new Array(batches.length).fill(0);
+        const results = await Promise.all(batches.map((batch, bi) => {
+          const wi = batchWorkers[bi];
+          const items = batch.map((d) => ({ azDeg: d.azDeg, L: grid[d.ei][d.aIdx].L, R: grid[d.ei][d.aIdx].R }));
+          return ashWorkerCall(session.recs[wi], { type: "postPeakBatch", items }, (frac, label) => {
+            batchFracs[bi] = frac || 0;
+            if (onProgress) {
+              const done = batches.reduce((acc, b, bj) => acc + b.length * batchFracs[bj], 0);
+              onProgress(done / Math.max(1, dirs.length), label);
+            }
+          });
+        }));
+        let peak = 0;
+        for (const res of results) if (res && isFinite(res.peak)) peak = Math.max(peak, res.peak);
+        return peak;
+      }
+    };
+    return session;
+  } catch (_) {
+    return null;
+  }
+}
+
+// Worker-backed equivalent of buildAshHrirGridDataset's stages. The
+// main-thread-only steps (elevation averaging, min-phase FIR design, sparse
+// CTF adjustment, CTF magnitudes) are replicated here in the same order.
+async function buildAshHrirGridDatasetWorker(src, opts, session) {
+  const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
+  const assembleGrid = (segments) => {
+    const grid = ASH_GRID_ELEVS.map(() => ASH_GRID_AZIMS.map(() => ({ L: new Float64Array(ASH_TOTAL_SAMPLES_HRIR), R: new Float64Array(ASH_TOTAL_SAMPLES_HRIR) })));
+    for (const seg of segments) {
+      for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
+        const base = a * 2 * ASH_TOTAL_SAMPLES_HRIR;
+        grid[seg.ei][a].L.set(seg.flat.subarray(base, base + ASH_TOTAL_SAMPLES_HRIR));
+        grid[seg.ei][a].R.set(seg.flat.subarray(base + ASH_TOTAL_SAMPLES_HRIR, base + 2 * ASH_TOTAL_SAMPLES_HRIR));
+      }
+    }
+    return grid;
+  };
+
+  await session.initSofa(src, opts);
+  const built = await session.buildRows((frac, label) => {
+    if (opts.onProgress) return opts.onProgress(frac, label);
+  });
+  const nearestIndices = [];
+  for (let ei = 0; ei < ASH_GRID_ELEVS.length; ei++) {
+    const rowNearest = built.nearestByEi.get(ei);
+    for (let a = 0; a < ASH_GRID_AZIMS.length; a++) nearestIndices.push(rowNearest[a]);
+  }
+
+  if (opts.preprocessed) {
+    return { grid: assembleGrid(built.segments), positions: src.sourcePositions, nearestIndices, ctf: null };
+  }
+
+  if (opts.onProgress) await opts.onProgress(0.55, "Stage 2/6: HRIR diffuse-field EQ (raw SOFA workflow)...");
+  const elevResults = await session.dfEqRows((frac, label) => {
+    if (opts.onProgress) return opts.onProgress(0.55 + 0.2 * frac, label);
+  });
+  let numResults = 0;
+  const avgDb = new Float64Array(dfHalf);
+  for (const res of elevResults) {
+    let s = 0;
+    for (let b = 0; b < dfHalf; b++) s += Math.abs(res[b]);
+    if (s > 0) { numResults++; for (let b = 0; b < dfHalf; b++) avgDb[b] += res[b]; }
+  }
+  if (numResults > 0) for (let b = 0; b < dfHalf; b++) avgDb[b] /= numResults;
+  const avgMag = new Float64Array(dfHalf);
+  for (let b = 0; b < dfHalf; b++) avgMag[b] = Math.pow(10.0, avgDb[b] / 20.0);
+
+  const positions = src.sourcePositions;
+  const roundedDirs = roundedDirectionsFromIndicesAsh(nearestIndices, positions);
+  const uniqueRounded = new Set(roundedDirs.map(([az, el]) => `${az},${el}`));
+  const uniqueElevations = new Set();
+  for (let m = 0; m < src.nMeasurements; m++) uniqueElevations.add(Math.round((Number(positions[m * 3 + 1]) || 0) * 1000) / 1000);
+  let adjMagSm = null;
+  if (uniqueRounded.size < 16 || uniqueElevations.size === 1) {
+    if (opts.onProgress) await opts.onProgress(0.78, "Stage 2/6: Sparse-direction CTF adjustment filter...");
+    adjMagSm = await adjustCtfBasedOnDirectionsAsh(roundedDirs, opts.onProgress);
+    for (let b = 0; b < dfHalf; b++) avgMag[b] *= adjMagSm[b];
+  }
+
+  const lvlMag = levelSpectrumEndsAsh(avgMag, 120, 18500, dfNf, 44100, 7);
+  const avgMagSm = smoothGaussianOctaveAsh(avgMag, dfNf, 6);
+  const lvlMagSm = smoothGaussianOctaveAsh(lvlMag, dfNf, 6);
+  const invMag = new Float64Array(dfHalf);
+  for (let b = 0; b < dfHalf; b++) invMag[b] = Math.pow(10.0, (-20.0 * Math.log10(Math.max(lvlMagSm[b], 1e-12))) / 20.0);
+  const dfFir = buildMinPhaseFilterAsh(invMag, dfNf, 1024, "enhanced");
+  const fir256 = dfFir.slice(0, ASH_TOTAL_SAMPLES_HRIR);
+
+  await session.applyFir256(fir256);
+  if (opts.lfSuppression) {
+    if (opts.onProgress) await opts.onProgress(0.88, "Stage 2/6: HRIR LF suppression (Butterworth HP)...");
+    await session.applyLfSuppression({ cutoffHz: opts.suppCutoffHz, zeroPhase: opts.suppZeroPhase });
+  }
+  await session.roundRows();
+
+  const grid = assembleGrid(await session.collectRows());
+
+  const ctfMagDbOf = (magHalf, truncLen) => {
+    const fir = buildMinPhaseFilterAsh(magHalf, dfNf, truncLen, "enhanced");
+    const mag = rfftMagnitudeAsh(fir, dfNf);
+    const db = new Float64Array(dfHalf);
+    for (let b = 0; b < dfHalf; b++) db[b] = 20.0 * Math.log10(Math.max(mag[b], 1e-12));
+    return db;
+  };
+  const ctf = {
+    plainDb: ctfMagDbOf(avgMagSm, 4096),
+    leDb: ctfMagDbOf(lvlMagSm, 4096),
+    adjDb: adjMagSm ? ctfMagDbOf(adjMagSm, 1024) : null
+  };
+  return { grid, positions, nearestIndices, ctf };
+}

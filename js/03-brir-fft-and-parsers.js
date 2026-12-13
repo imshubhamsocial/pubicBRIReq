@@ -466,14 +466,33 @@
       };
     }
 
+    // Single-entry memo: analyzer spectra and the live convolver both prepare
+    // the same BRIR with the same IR params back-to-back. Source channel arrays
+    // are never mutated in place after load (this function copies before
+    // scaling), and callers only read the prepared channels, so reuse is exact.
+    let _prepareBrirEffeTuneCache = null;
     function prepareBrirEffeTune(mappedChs, fs, irParams) {
+      const dcNorm = Boolean(irParams?.dc);
+      const coNorm = irParams?.co ?? 0;
+      const dtNorm = irParams?.dt ?? 100;
+      const trNorm = irParams?.tr ?? 100;
+      const cacheHit = _prepareBrirEffeTuneCache;
+      if (
+        cacheHit &&
+        cacheHit.fs === fs &&
+        cacheHit.dc === dcNorm && cacheHit.co === coNorm && cacheHit.dt === dtNorm && cacheHit.tr === trNorm &&
+        cacheHit.srcs.length === mappedChs.length &&
+        cacheHit.srcs.every((s, i) => s === mappedChs[i])
+      ) {
+        return cacheHit.result;
+      }
       const fullFrames = mappedChs[0].length;
       const maxFrames = fullFrames;
       const trueStereo = mappedChs.length === 4;
-      const dc = Boolean(irParams?.dc);
-      const co = irParams?.co ?? 0;
-      const dt = irParams?.dt ?? 100;
-      const tr = irParams?.tr ?? 100;
+      const dc = dcNorm;
+      const co = coNorm;
+      const dt = dtNorm;
+      const tr = trNorm;
       const detected = detectEffeTuneLeadingSilence(effeTuneFrameEnergies(mappedChs), fs);
       const leading = detected.leadingSilenceFrames;
       let startFrame = leading;
@@ -555,7 +574,9 @@
         const g = finalGains[i];
         if (g !== 1) for (let f = 0; f < ch.length; f++) ch[f] *= g;
       });
-      return { channels, leadingSilenceFrames: leading, startFrame, initialGains, finalGains };
+      const result = { channels, leadingSilenceFrames: leading, startFrame, initialGains, finalGains };
+      _prepareBrirEffeTuneCache = { srcs: Array.from(mappedChs), fs, dc: dcNorm, co: coNorm, dt: dtNorm, tr: trNorm, result };
+      return result;
     }
 
     function parseCompensatedIemText(rawText, targetChannel = "BOTH", label = "Compensated IEM FR") {

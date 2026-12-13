@@ -29,6 +29,19 @@
       }, 3600);
     }
 
+    // Returns true once per `ms` window — callers await a UI yield when it
+    // fires, keeping meters/progress responsive during long synchronous loops.
+    // Scheduling only: does not affect any computed values.
+    function makeUiYieldTimer(ms = 12) {
+      let nextAt = performance.now() + ms;
+      return () => {
+        const now = performance.now();
+        if (now < nextAt) return false;
+        nextAt = now + ms;
+        return true;
+      };
+    }
+
     /**
      * Monotone Fritsch-Carlson Cubic Hermite (PCHIP) Interpolator in log-frequency space.
      */

@@ -156,6 +156,8 @@ js/                 Classic scripts sharing one global scope (see AGENTS.md)
   16-ash-toolset.js              ASH catalog fetch, SOFA parser, EQ/LF dataset fetchers
   16a-ash-catalog.js             Built-in ASH catalog snapshot (generated; see header)
   17-ash-synthesis.js            ASH 4ch BRIR synthesis (upstream order) + WAV export
+  22-ash-worker.js               ASH synthesis worker (imports the page kernels; not a page script)
+  23-ash-worker-pool.js          ASH worker pool/session; main-thread fallback is the original path
   18-ui-tabs.js                  Tab panels, popovers, node relocations (presentation only)
   19-theme.js                    Dark/light/auto theme (cookie, system listener)
 fonts/vt323.woff2                Tab font

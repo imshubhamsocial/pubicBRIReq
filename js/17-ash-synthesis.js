@@ -18,6 +18,7 @@
       const stageTxt = document.getElementById("ashSynthStageText");
       const timerTxt = document.getElementById("ashSynthTimerText");
       const synBtn = document.getElementById("ashSynthesizeBtn");
+      let workerSession = null;
       const yieldUi = () => new Promise((r) => setTimeout(r, 0));
       const updateProg = async (pct, label) => {
         if (progWrap) progWrap.classList.remove("hidden");
@@ -111,12 +112,16 @@
         const isAnechoicSpace = /anechoic/i.test(spaceRec?.name || room.name || "");
         const hrirPreprocessed = Boolean(sofa.ashPreprocessed);
         const lfSuppression = lfNoiseSupp && !isAnechoicSpace && !hrirPreprocessed;
+        if (typeof createAshWorkerSession === "function") {
+          try { workerSession = createAshWorkerSession(); } catch (_) { workerSession = null; }
+        }
         const built = await buildAshHrirGridDataset(sofa, {
           dirFixUi: document.getElementById("ashDirCorrectionSelect").value,
           lfSuppression,
           suppCutoffHz,
           suppZeroPhase: zeroPhaseSupp,
           preprocessed: hrirPreprocessed,
+          workerSession: workerSession && !workerSession.failed ? workerSession : null,
           onProgress: async (frac, label) => { await updateProg(8 + frac * 16, label); }
         });
         const grid = built.grid; // [25 elev][72 azim] {L,R} 256 smp @44100
@@ -151,6 +156,15 @@
                 grid[e][azim][dstKey] = new Float64Array(grid[e][azMirror][srcKey]);
               }
             }
+          }
+        }
+        // Mirror the same grid transforms into the workers' resident rows.
+        if (workerSession && !workerSession.failed) {
+          try {
+            if (gridScale !== 1) await workerSession.scaleRows(gridScale);
+            if (forceSym === "Mirror Left" || forceSym === "Mirror Right") await workerSession.forceSymmetry(forceSym);
+          } catch (err) {
+            workerSession.fail(err);
           }
         }
 
@@ -222,6 +236,14 @@
             ? [customRoomChs[0], customRoomChs[1]]
             : [customRoomChs[2], customRoomChs[3]];
         };
+
+        if (workerSession && !workerSession.failed) {
+          try {
+            await workerSession.setRoom({ sectorChs, customRoomChs, flAzDeg: spkFl.azDeg, frAzDeg: spkFr.azDeg, nFft });
+          } catch (err) {
+            workerSession.fail(err);
+          }
+        }
 
         // Raw (pre-LF-division) BRIR pair for one grid direction
         const rawDirBrir = (elevDeg, azDeg) => {
@@ -317,7 +339,22 @@
         await updateProg(58, "Stage 5/6: Integrated DF calibration (648-dir grid)...");
         const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
         const processElevs = ashProcessElevs(spatialRes);
-        const elevResults = [];
+        let elevResults = null;
+        if (workerSession && !workerSession.failed) {
+          try {
+            await workerSession.setLf({ subIr, hpSos, fbFiltering, invAvgB, subActive });
+            elevResults = await workerSession.dfCalib(processElevs, (frac, label) => {
+              updateProg(58 + Math.round(14 * frac), label || "Stage 5/6: Integrated DF calibration (648-dir grid)...").catch(() => {});
+            });
+            if (!elevResults || elevResults.some((r) => !r)) elevResults = null;
+          } catch (err) {
+            workerSession.fail(err);
+            elevResults = null;
+          }
+        }
+        if (!elevResults) {
+        elevResults = [];
+        const dfYieldTimer = makeUiYieldTimer(12);
         for (let ei = 0; ei < processElevs.length; ei++) {
           const sumDb = new Float64Array(dfHalf);
           let count = 0;
@@ -331,12 +368,13 @@
               for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
               count++;
             }
-            if (az % 90 === 85) await yieldUi();
+            if (az % 90 === 85 || dfYieldTimer()) await yieldUi();
           }
           const elevAvg = new Float64Array(dfHalf);
           if (count > 0) for (let b = 0; b < dfHalf; b++) elevAvg[b] = sumDb[b] / count;
           elevResults.push(elevAvg);
           await updateProg(58 + Math.round(14 * (ei / processElevs.length)), `Stage 5/6: DF calibration elevation ${processElevs[ei]}°...`);
+        }
         }
         const avgDbAll = new Float64Array(dfHalf);
         let numResultsAvg = 0;
@@ -386,8 +424,9 @@
         // ---- Apply EQ to true-stereo channels (upstream: convolve the
         // crop-length slice, crop to crop_samples)
         await updateProg(78, "Stage 6/6: Applying EQ chain & export scaling...");
+        const eqPlan = convolveFftPlan(eqFilter, nextPowerOf2(cropSamples + eqFilter.length - 1));
         let tsEq = ts.map((ch) => {
-          const conv = convolveFft(ch.subarray(0, cropSamples), eqFilter);
+          const conv = convolveFftPlanned(ch.subarray(0, cropSamples), eqPlan);
           const out = new Float64Array(cropSamples);
           out.set(conv.subarray(0, Math.min(cropSamples, conv.length)));
           return out;
@@ -430,8 +469,23 @@
           const a = Math.abs(tsEq[c][i]);
           if (a > peakGlobal) peakGlobal = a;
         }
-        {
+        let postPeakWorker = null;
+        if (workerSession && !workerSession.failed) {
+          try {
+            await workerSession.setEq({ eqFilter, cropSamples, legacyBiquads: legacyEqBiquads });
+            postPeakWorker = await workerSession.postPeak(postGrid, grid, (frac, label) => {
+              updateProg(84 + Math.round(12 * frac), label || "Stage 6/6: Computing export peak over post grid...").catch(() => {});
+            });
+          } catch (err) {
+            workerSession.fail(err);
+            postPeakWorker = null;
+          }
+        }
+        if (postPeakWorker !== null) {
+          if (postPeakWorker > peakGlobal) peakGlobal = postPeakWorker;
+        } else {
           let dirCount = 0;
+          const postYieldTimer = makeUiYieldTimer(12);
           for (const elevDeg of postGrid.elevs) {
             for (const azDeg of postGrid.azims) {
               const pair = rawDirBrir(elevDeg, azDeg);
@@ -439,7 +493,7 @@
                 let sig = pair[ear];
                 if (invAvgB !== 1) for (let i = 0; i < nFft; i++) sig[i] *= invAvgB;
                 if (subActive) sig = applyLfStage(sig, ear);
-                const conv = convolveFft(sig.subarray(0, cropSamples), eqFilter);
+                const conv = convolveFftPlanned(sig.subarray(0, cropSamples), eqPlan);
                 const lim = Math.min(cropSamples, conv.length);
                 const seg = applyLegacyEq(Float64Array.from(conv.subarray(0, lim)));
                 for (let i = 0; i < seg.length; i++) {
@@ -448,7 +502,7 @@
                 }
               }
               dirCount++;
-              if (dirCount % 24 === 0) await yieldUi();
+              if (dirCount % 24 === 0 || postYieldTimer()) await yieldUi();
             }
           }
         }
@@ -521,6 +575,7 @@
         showToast(`ASH synthesis failed: ${err.message || err}`, "error");
       } finally {
         if (synBtn) synBtn.disabled = false;
+        if (workerSession) workerSession.release();
       }
     }
 

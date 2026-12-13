@@ -44,6 +44,8 @@ respectfully if a request rests on a wrong premise.
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/12-audio-engine.js`, IR prep in `js/03-brir-fft-and-parsers.js` |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
 | ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
+| ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/23-ash-worker-pool.js` (loaded after 17; `22` is the worker script, **not** a page `<script>`) |
+| ASH worker tasks — must call the imported page kernels (`importScripts` of 02/03/14/16a/16), never copy DSP code | `js/22-ash-worker.js` |
 | Advanced-settings controls (`adv*` IDs read in 17) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/18-ui-tabs.js` |
 | Tabs (`analyze`/`mushra`), Display/SUM/Effetune popovers (portaled to `<body>`, fixed positioning in `wireDropdown`) | `js/18-ui-tabs.js` |
 | Theme logic | `js/19-theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync |
@@ -58,6 +60,9 @@ respectfully if a request rests on a wrong premise.
    `reduction_gain/max_amp`. Do not reintroduce invented LF warmth, band
    flattening, or arbitrary peak normalizations. Helpers in `16` were
    validated against upstream/SciPy — change them only with a numeric check.
+   The worker pool (`23`/`22`) partitions work by elevation to preserve
+   reduction order and must stay bit-identical to the main-thread path
+   (golden-verified); any worker failure falls back to that path unchanged.
 2. **EffeTune playback semantics:** IR preparation (`prepareBrirEffeTune`,
    `js/03`) and kernel application (`js/12`, `js/04`) mirror upstream
    `prepareIr` (leading-silence slice, energy normalization, preset
