@@ -258,13 +258,18 @@
           }
         }
 
-        // Raw (pre-LF-division) BRIR pair for one grid direction
-        const rawDirBrir = (elevDeg, azDeg) => {
+        // Raw (pre-LF-division) BRIR pair for one grid direction. Callers
+        // that consume the pair immediately may pass reusePair=[bufL,bufR]
+        // (zero-filled then rewritten here) to avoid per-direction allocation.
+        const rawDirBrir = (elevDeg, azDeg, reusePair) => {
           const eIdx = Math.trunc((elevDeg + 60) / 5);
           const aIdx = Math.trunc(azDeg / 5);
           const cell = grid[eIdx][aIdx];
-          const sigL = new Float64Array(nFft); sigL.set(cell.L);
-          const sigR = new Float64Array(nFft); sigR.set(cell.R);
+          const sigL = reusePair ? reusePair[0] : new Float64Array(nFft);
+          const sigR = reusePair ? reusePair[1] : new Float64Array(nFft);
+          if (reusePair) { sigL.fill(0); sigR.fill(0); }
+          sigL.set(cell.L);
+          sigR.set(cell.R);
           if (sectorChs) {
             const sec = sectorChs[ashRoomSectorIdx(azDeg, sectorChs.length)];
             const sL = sec[0], sR = sec[1];
@@ -368,16 +373,18 @@
         if (!elevResults) {
         elevResults = [];
         const dfYieldTimer = makeUiYieldTimer(12);
+        const dfReusePair = [new Float64Array(nFft), new Float64Array(nFft)];
+        const dfMagBuf = new Float64Array(dfHalf);
         for (let ei = 0; ei < processElevs.length; ei++) {
           const sumDb = new Float64Array(dfHalf);
           let count = 0;
           for (let az = 0; az < 360; az += 5) {
-            const pair = rawDirBrir(processElevs[ei], az);
+            const pair = rawDirBrir(processElevs[ei], az, dfReusePair);
             for (let ear = 0; ear < 2; ear++) {
               let sig = pair[ear];
               if (invAvgB !== 1) for (let i = 0; i < nFft; i++) sig[i] *= invAvgB;
               if (subActive) sig = applyLfStage(sig, ear);
-              const mag = rfftMagnitudeAsh(sig.subarray(0, Math.min(dfNf, sig.length)), dfNf);
+              const mag = rfftMagnitudeIntoAsh(sig.subarray(0, Math.min(dfNf, sig.length)), dfNf, dfMagBuf);
               for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
               count++;
             }
@@ -444,7 +451,10 @@
         const lfCompFir = await eqFirPrefetch.lfComp;
         if (!pinnaFir || !elfFir) throw new Error("ASH EQ dataset missing (driver-ear/loudness FIR) — generation aborted (fail-closed).");
         for (const firPart of [roomTargetFir, pinnaFir, lfCompFir, elfFir]) {
-          if (firPart && firPart.length > 1) eqFilter = convolveFft(eqFilter, firPart);
+          if (firPart && firPart.length > 1) {
+            const firPlan = convolveFftPlan(firPart, nextPowerOf2(eqFilter.length + firPart.length - 1));
+            eqFilter = convolveFftPlanned(eqFilter, firPlan);
+          }
         }
 
         // ---- Apply EQ to true-stereo channels (upstream: convolve the
@@ -512,9 +522,10 @@
         } else {
           let dirCount = 0;
           const postYieldTimer = makeUiYieldTimer(12);
+          const postReusePair = [new Float64Array(nFft), new Float64Array(nFft)];
           for (const elevDeg of postGrid.elevs) {
             for (const azDeg of postGrid.azims) {
-              const pair = rawDirBrir(elevDeg, azDeg);
+              const pair = rawDirBrir(elevDeg, azDeg, postReusePair);
               for (let ear = 0; ear < 2; ear++) {
                 let sig = pair[ear];
                 if (invAvgB !== 1) for (let i = 0; i < nFft; i++) sig[i] *= invAvgB;

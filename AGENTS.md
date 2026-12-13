@@ -1,7 +1,7 @@
 # AGENTS.md — working on this project
 
-Browser app: B&K 5128 / 4ch BRIR / EffeTune DSP analyzer with an integrated
-ASH-Toolset binaural synthesizer and a MUSHRA studio. See `README.md` for the
+Browser app: EQ and BRIR analyzer with an integrated Effetune manager,
+ASH-Toolset binaural synthesizer, and a MUSHRA studio. See `README.md` for the
 user-facing description. This file is for coding agents/humans editing code.
 
 ## Standing rule from the owner
@@ -63,6 +63,8 @@ respectfully if a request rests on a wrong premise.
    The worker pool (`23`/`22`) partitions work by elevation to preserve
    reduction order and must stay bit-identical to the main-thread path
    (golden-verified); any worker failure falls back to that path unchanged.
+   Performance changes must remain bit-identical (hash-gated) unless the
+   owner explicitly relaxes to the ≤1 PCM24 LSB golden tolerance.
 2. **EffeTune playback semantics:** IR preparation (`prepareBrirEffeTune`,
    `js/03`) and kernel application (`js/12`, `js/04`) mirror upstream
    `prepareIr` (leading-silence slice, energy normalization, preset

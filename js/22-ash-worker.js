@@ -115,10 +115,13 @@ function ashWSortedEis() {
   return [...ashW.rows.keys()].sort((x, y) => x - y);
 }
 
-function ashWBuildSigPair(cellL, cellR, azDeg) {
+// Writes the raw (pre-LF) pair into caller-owned buffers (zero-filled
+// first): identical values to allocating fresh arrays per direction.
+function ashWBuildSigPairInto(cellL, cellR, azDeg, sigL, sigR) {
   const nFft = ashW.room.nFft;
-  const sigL = new Float64Array(nFft); sigL.set(cellL);
-  const sigR = new Float64Array(nFft); sigR.set(cellR);
+  sigL.fill(0); sigR.fill(0);
+  sigL.set(cellL);
+  sigR.set(cellR);
   if (ashW.room.sectorChs) {
     const sec = ashW.room.sectorChs[ashRoomSectorIdx(azDeg, ashW.room.sectorChs.length)];
     const sL = sec[0], sR = sec[1];
@@ -126,13 +129,12 @@ function ashWBuildSigPair(cellL, cellR, azDeg) {
   }
   const cp = ashWCustomPairForAz(azDeg);
   if (cp) for (let i = 0; i < nFft; i++) { sigL[i] += cp[0][i]; sigR[i] += cp[1][i]; }
-  return [sigL, sigR];
 }
 
-function ashWRawDirBrir(row, azDeg) {
+function ashWRawDirBrirInto(row, azDeg, sigL, sigR) {
   const aIdx = Math.trunc(azDeg / 5);
   const cell = row.cells[aIdx];
-  return ashWBuildSigPair(cell.L, cell.R, azDeg);
+  ashWBuildSigPairInto(cell.L, cell.R, azDeg, sigL, sigR);
 }
 
 function ashWPostPeakPair(pair) {
@@ -236,13 +238,14 @@ async function ashWHandle(m, progress) {
       const eis = ashWSortedEis();
       const avgs = [];
       const transfer = [];
+      const magBuf = new Float64Array(dfHalf);
       eis.forEach((ei, k) => {
         const row = ashW.rows.get(ei);
         const sumDb = new Float64Array(dfHalf);
         let count = 0;
         for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
           for (const key of ["L", "R"]) {
-            const mag = rfftMagnitudeAsh(row.cells[a][key], dfNf);
+            const mag = rfftMagnitudeIntoAsh(row.cells[a][key], dfNf, magBuf);
             for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
             count++;
           }
@@ -305,17 +308,20 @@ async function ashWHandle(m, progress) {
       const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
       const avgs = [];
       const transfer = [];
+      const sigL = new Float64Array(ashW.room.nFft);
+      const sigR = new Float64Array(ashW.room.nFft);
+      const magBuf = new Float64Array(dfHalf);
       m.elevDegs.forEach((elevDeg, k) => {
         const row = ashW.rows.get(m.gridEis[k]);
         const sumDb = new Float64Array(dfHalf);
         let count = 0;
         for (let az = 0; az < 360; az += 5) {
-          const pair = ashWRawDirBrir(row, az);
+          ashWRawDirBrirInto(row, az, sigL, sigR);
           for (let ear = 0; ear < 2; ear++) {
-            let sig = pair[ear];
+            let sig = ear === 0 ? sigL : sigR;
             if (ashW.lf.invAvgB !== 1) for (let i = 0; i < sig.length; i++) sig[i] *= ashW.lf.invAvgB;
             if (ashW.lf.subActive) sig = ashWApplyLfStage(sig, ear);
-            const mag = rfftMagnitudeAsh(sig.subarray(0, Math.min(dfNf, sig.length)), dfNf);
+            const mag = rfftMagnitudeIntoAsh(sig.subarray(0, Math.min(dfNf, sig.length)), dfNf, magBuf);
             for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
             count++;
           }
@@ -337,8 +343,11 @@ async function ashWHandle(m, progress) {
       return {};
     case "postPeakBatch": {
       let peak = 0;
+      const sigL = new Float64Array(ashW.room.nFft);
+      const sigR = new Float64Array(ashW.room.nFft);
       m.items.forEach((item, k) => {
-        const p = ashWPostPeakPair(ashWBuildSigPair(item.L, item.R, item.azDeg));
+        ashWBuildSigPairInto(item.L, item.R, item.azDeg, sigL, sigR);
+        const p = ashWPostPeakPair([sigL, sigR]);
         if (p > peak) peak = p;
         progress((k + 1) / Math.max(1, m.items.length), "Stage 6/6: Computing export peak over post grid...");
       });
@@ -348,12 +357,14 @@ async function ashWHandle(m, progress) {
       let peak = 0;
       let done = 0;
       const totalDirs = Math.max(1, m.gridEis.length * m.postAzims.length);
+      const sigL = new Float64Array(ashW.room.nFft);
+      const sigR = new Float64Array(ashW.room.nFft);
       m.gridEis.forEach((ei) => {
         const row = ashW.rows.get(ei);
         for (const azDeg of m.postAzims) {
-          const pair = ashWRawDirBrir(row, azDeg);
+          ashWRawDirBrirInto(row, azDeg, sigL, sigR);
           for (let ear = 0; ear < 2; ear++) {
-            let sig = pair[ear];
+            let sig = ear === 0 ? sigL : sigR;
             if (ashW.lf.invAvgB !== 1) for (let i = 0; i < sig.length; i++) sig[i] *= ashW.lf.invAvgB;
             if (ashW.lf.subActive) sig = ashWApplyLfStage(sig, ear);
             const conv = convolveFftPlanned(sig.subarray(0, ashW.eq.cropSamples), ashW.eq.plan);

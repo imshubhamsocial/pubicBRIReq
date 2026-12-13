@@ -266,23 +266,31 @@
         mushraState.refCachedBuffer = refRes.buffer;
         if (onProgress) onProgress(1, totalSteps, "REF");
 
-        for (let i = 0; i < mushraState.stimuli.length; i++) {
-          const s = mushraState.stimuli[i];
-          if (badgeEl) badgeEl.textContent = `LUFS Matching (ITU-R BS.1770): ${i + 2}/${totalSteps} (${s.key})...`;
-          const stimRes = await renderPresetAndMeasureLufs(decoded, s.preset);
+        // Renders are independent per stimulus and offline rendering is
+        // deterministic, so batches render concurrently (verified
+        // sample-identical); gains are still applied in stimulus order.
+        const bytesPerRender = Math.max(1, decoded.length * decoded.numberOfChannels * 4);
+        const batchSize = Math.max(1, Math.min(4, Math.floor((256 * 1024 * 1024) / bytesPerRender)));
+        for (let start = 0; start < mushraState.stimuli.length; start += batchSize) {
+          const batch = mushraState.stimuli.slice(start, start + batchSize);
+          if (badgeEl) badgeEl.textContent = `LUFS Matching (ITU-R BS.1770): ${start + 2}/${totalSteps} (${batch[0].key})...`;
+          const results = await Promise.all(batch.map((s) => renderPresetAndMeasureLufs(decoded, s.preset)));
           if (seq !== mushraState.lufsMatchSeq) return false;
 
-          const stimLufs = stimRes.lufs;
-          s.lufsBeforeMatch = stimLufs;
-          if (isFinite(refLufs) && isFinite(stimLufs) && refLufs > -65 && stimLufs > -65) {
-            s.lufsMatchGainDb = Math.max(-24, Math.min(24, refLufs - stimLufs));
-            s.lufsAfterMatch = stimLufs + s.lufsMatchGainDb;
-          } else {
-            s.lufsMatchGainDb = 0.0;
-            s.lufsAfterMatch = stimLufs;
+          for (let k = 0; k < batch.length; k++) {
+            const s = batch[k];
+            const stimLufs = results[k].lufs;
+            s.lufsBeforeMatch = stimLufs;
+            if (isFinite(refLufs) && isFinite(stimLufs) && refLufs > -65 && stimLufs > -65) {
+              s.lufsMatchGainDb = Math.max(-24, Math.min(24, refLufs - stimLufs));
+              s.lufsAfterMatch = stimLufs + s.lufsMatchGainDb;
+            } else {
+              s.lufsMatchGainDb = 0.0;
+              s.lufsAfterMatch = stimLufs;
+            }
+            s.cachedBuffer = applyGainToAudioBuffer(results[k].buffer, s.lufsMatchGainDb);
+            if (onProgress) onProgress(start + k + 2, totalSteps, s.key);
           }
-          s.cachedBuffer = applyGainToAudioBuffer(stimRes.buffer, s.lufsMatchGainDb);
-          if (onProgress) onProgress(i + 2, totalSteps, s.key);
         }
 
         mushraState.trackCache[trackIdx] = {

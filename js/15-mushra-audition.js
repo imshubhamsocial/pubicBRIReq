@@ -68,9 +68,10 @@
             <div>
               <div class="flex items-center justify-between text-[11px] mb-0.5">
                 <span class="text-slate-300/80">Rating</span>
-                <span class="font-mono tabular-nums font-semibold ${band.cls}">${s.score} / 100 (${band.label})</span>
+                <span data-mushra-score-label="${s.key}" class="text-xs font-mono tabular-nums font-semibold ${band.cls}">${s.score} / 100 (${band.label})</span>
               </div>
-              <input type="range" min="0" max="100" step="1" value="${s.score}" oninput="window.updateMushraRating('${s.key}', 'score', parseInt(this.value, 10))" class="lg-range w-full" />
+              <input type="range" min="0" max="100" step="1" value="${s.score}" aria-label="Rating for stimulus ${s.key}" style="--mushra-fill:${s.score}%" oninput="window.updateMushraRating('${s.key}', parseInt(this.value, 10), this)" onchange="window.commitMushraRating('${s.key}')" class="lg-range mushra-range w-full" />
+              <div class="flex items-center justify-between text-[10px] leading-none text-slate-400/70 -mt-1 px-0.5" aria-hidden="true"><span>0</span><span>100</span></div>
             </div>
           </div>
         `;
@@ -79,16 +80,29 @@
 
     window.setMushraAudition = setMushraAudition;
 
-    window.updateMushraRating = function (key, field, value) {
+    // Live drag updates state + label in place only: re-rendering the deck here
+    // would destroy the dragged <input> and kill the gesture/focus.
+    window.updateMushraRating = function (key, fieldOrValue, valueOrEl, maybeEl) {
+      const value = typeof fieldOrValue === "string" ? valueOrEl : fieldOrValue;
+      const el = typeof fieldOrValue === "string" ? maybeEl : valueOrEl;
       const item = mushraState.stimuli.find((s) => s.key === key);
       if (!item) return;
-      item[field] = value;
-      if (field === "score") {
-        renderMushraDeck();
+      item.score = value;
+      if (el && el.style) el.style.setProperty("--mushra-fill", `${value}%`);
+      const label = document.querySelector(`[data-mushra-score-label="${key}"]`);
+      if (label) {
+        const band = getMushraScoreBandLabel(value);
+        label.textContent = `${value} / 100 (${band.label})`;
+        label.classList.remove("text-emerald-300", "text-sky-300", "text-amber-300", "text-orange-300", "text-rose-300");
+        label.classList.add(...band.cls.split(" "));
       }
-      if (mushraState.revealed) {
-        revealAndAnalyzeMushra();
-      }
+    };
+
+    // Fires when the drag/keyboard value is committed: refresh results only.
+    window.commitMushraRating = function (key) {
+      if (!mushraState.revealed) return;
+      if (!mushraState.stimuli.some((s) => s.key === key)) return;
+      renderMushraResults();
     };
 
     function revealAndAnalyzeMushra() {
@@ -96,6 +110,11 @@
       mushraState.revealed = true;
       document.getElementById("mushraStatusBadge").textContent = "Results Revealed — Ranking by Score";
       renderMushraDeck();
+      renderMushraResults();
+    }
+
+    function renderMushraResults() {
+      if (!mushraState.active) return;
 
       const ranked = [...mushraState.stimuli].sort((a, b) => b.score - a.score);
       const winner = ranked[0];

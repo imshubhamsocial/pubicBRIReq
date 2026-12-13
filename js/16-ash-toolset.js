@@ -941,12 +941,23 @@
       return { nFft, bRe, bIm, bLength: b.length, b: Float64Array.from(b) };
     }
 
+    // Reused per-size FFT scratch for planned convolutions (zeroed before
+    // each call; the returned slice is a copy). Safe: no reentrancy between
+    // fill and use inside this function.
+    const _convolveScratchBySize = new Map();
     function convolveFftPlanned(a, plan) {
       const outLen = a.length + plan.bLength - 1;
       if (plan.nFft < nextPowerOf2(outLen)) plan = convolveFftPlan(plan.b, nextPowerOf2(outLen));
       const nFft = plan.nFft;
-      const aRe = new Float64Array(nFft);
-      const aIm = new Float64Array(nFft);
+      let scratch = _convolveScratchBySize.get(nFft);
+      if (!scratch) {
+        scratch = { re: new Float64Array(nFft), im: new Float64Array(nFft) };
+        _convolveScratchBySize.set(nFft, scratch);
+      }
+      const aRe = scratch.re;
+      const aIm = scratch.im;
+      aRe.fill(0);
+      aIm.fill(0);
       aRe.set(a);
       computeRadix2FFT(aRe, aIm);
       const bRe = plan.bRe, bIm = plan.bIm;
@@ -969,7 +980,10 @@
     // identical to allocating fresh zeroed buffers). Safe: this function has
     // no await/reentrancy between fill and use, and returns a fresh array.
     const _rfftScratchBySize = new Map();
-    function rfftMagnitudeAsh(arr, nFft) {
+    // Writes the half-spectrum magnitude into caller-owned `out` (length
+    // (nFft>>1)+1) so hot loops can reuse one buffer across signals. Values
+    // are identical to rfftMagnitudeAsh, which allocates the output.
+    function rfftMagnitudeIntoAsh(arr, nFft, out) {
       let scratch = _rfftScratchBySize.get(nFft);
       if (!scratch) {
         scratch = { re: new Float64Array(nFft), im: new Float64Array(nFft) };
@@ -982,9 +996,12 @@
       re.set(arr.subarray(0, Math.min(arr.length, nFft)));
       computeRadix2FFT(re, im);
       const half = (nFft >> 1) + 1;
-      const mag = new Float64Array(half);
-      for (let b = 0; b < half; b++) mag[b] = Math.hypot(re[b], im[b]);
-      return mag;
+      for (let b = 0; b < half; b++) out[b] = Math.hypot(re[b], im[b]);
+      return out;
+    }
+
+    function rfftMagnitudeAsh(arr, nFft) {
+      return rfftMagnitudeIntoAsh(arr, nFft, new Float64Array((nFft >> 1) + 1));
     }
 
     function interpLinearExtrap(xs, ys, xOut) {
@@ -1427,10 +1444,16 @@
 
     // scipy.signal.sosfilt equivalent (DF2T per section, optional zi state).
     function sosFilterAsh(arr, sosSections, zis = null) {
-      let x = new Float64Array(arr);
+      // Two ping-pong buffers for the whole cascade (per-call allocations,
+      // returned array is caller-owned): identical per-sample arithmetic to
+      // allocating a fresh output per section.
+      let bufA = new Float64Array(arr);
+      if (!sosSections.length) return bufA;
+      let bufB = new Float64Array(arr.length);
       for (let si = 0; si < sosSections.length; si++) {
         const s = sosSections[si];
-        const y = new Float64Array(x.length);
+        const x = bufA;
+        const y = bufB;
         let z1 = zis ? zis[si].z1 : 0, z2 = zis ? zis[si].z2 : 0;
         for (let i = 0; i < x.length; i++) {
           const inS = x[i];
@@ -1439,9 +1462,10 @@
           z2 = s.b2 * inS - s.a2 * outS;
           y[i] = outS;
         }
-        x = y;
+        bufA = y;
+        bufB = x;
       }
-      return x;
+      return bufA;
     }
 
     // scipy.signal.sosfilt_zi equivalent: per-section steady-state DF2T
@@ -1459,11 +1483,19 @@
     }
 
     // scipy.signal.sosfiltfilt equivalent (padtype='even', Gustafsson zi).
+    // The padded-extension buffer is reused per size (every index is written
+    // below before use; sosFilterAsh copies it, so reuse is safe).
+    const _filtfiltScratchBySize = new Map();
     function sosFiltfiltAsh(arr, sosSections) {
       const n = arr.length;
       if (n <= 1 || !sosSections.length) return new Float64Array(arr);
       const padlen = Math.min(20000, n - 1);
-      const xp = new Float64Array(n + 2 * padlen);
+      const scratchKey = `${n}:${padlen}`;
+      let xp = _filtfiltScratchBySize.get(scratchKey);
+      if (!xp) {
+        xp = new Float64Array(n + 2 * padlen);
+        _filtfiltScratchBySize.set(scratchKey, xp);
+      }
       xp.set(arr, padlen);
       // scipy even_ext: plain mirror about the edge samples (no 2*x0 offset):
       // left = x[padlen], x[padlen-1], ..., x[1]; right = x[n-2], ..., x[n-1-padlen].
@@ -1494,9 +1526,10 @@
       const fbStart = Math.floor((f0 * nFft) / fs);
       const fbEnd = Math.floor((f1 * nFft) / fs);
       let sumDb = 0, count = 0;
+      const mag = new Float64Array((nFft >> 1) + 1);
       for (const ch of channels) {
         const seg = ch.subarray(0, Math.min(analysisSamples, ch.length, nFft));
-        const mag = rfftMagnitudeAsh(seg, nFft);
+        rfftMagnitudeIntoAsh(seg, nFft, mag);
         for (let b = fbStart; b < fbEnd && b < mag.length; b++) {
           sumDb += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
           count++;
@@ -1895,12 +1928,13 @@
       const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
       const elevResults = [];
       const dfYield = makeUiYieldTimer(12);
+      const magBuf = new Float64Array(dfHalf);
       for (let e = 0; e < ASH_GRID_ELEVS.length; e++) {
         const sumDb = new Float64Array(dfHalf);
         let count = 0;
         for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
           for (const key of ["L", "R"]) {
-            const mag = rfftMagnitudeAsh(grid[e][a][key], dfNf);
+            const mag = rfftMagnitudeIntoAsh(grid[e][a][key], dfNf, magBuf);
             for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
             count++;
           }
@@ -2014,11 +2048,12 @@
       const nAzim = hasLead ? s[2] : s[1];
       const nCh = hasLead ? s[3] : s[2];
       const nSamp = s[s.length - 1];
+      const ctfMagBuf = new Float64Array(dfHalf);
       const dirDb = async (flatIdx, ch, acc) => {
         const base = (flatIdx * nCh + ch) * nSamp;
         const seg = new Float64Array(nSamp);
         for (let i = 0; i < nSamp; i++) seg[i] = Number(ref.values[base + i]) || 0;
-        const mag = rfftMagnitudeAsh(seg, dfNf);
+        const mag = rfftMagnitudeIntoAsh(seg, dfNf, ctfMagBuf);
         for (let b = 0; b < dfHalf; b++) acc[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
       };
       // All-direction mean (cached on ashState; 1800 dirs x 2 ch FFTs, once)
