@@ -54,12 +54,27 @@
         // scroll the page behind and trip the auto-close below).
         let scrollLocked = false;
         let prevOverflow = "";
+        let prevPaddingRight = "";
         const setOpen = (open) => {
           if (open) {
             if (onOpen) onOpen();
             if (!scrollLocked) {
+              // Compensate for the scrollbar gutter collapsing under
+              // overflow:hidden (not preserved on the root in every
+              // browser): pad <html> by exactly the measured shift, so
+              // the layout width stays put. Shift is 0 when the gutter
+              // is preserved or overlay scrollbars are used. The forced
+              // reflows matter: root clientWidth can read stale right
+              // after an overflow change in Chromium — including the
+              // restore above when onOpen just closed another popover.
+              void document.documentElement.offsetWidth;
+              const widthBefore = document.documentElement.clientWidth;
               prevOverflow = document.documentElement.style.overflow;
+              prevPaddingRight = document.documentElement.style.paddingRight;
               document.documentElement.style.overflow = "hidden";
+              void document.documentElement.offsetWidth;
+              const shift = document.documentElement.clientWidth - widthBefore;
+              if (shift > 0) document.documentElement.style.paddingRight = shift + "px";
               scrollLocked = true;
             }
             pop.classList.remove("hidden");
@@ -74,6 +89,7 @@
             }
           } else if (scrollLocked) {
             document.documentElement.style.overflow = prevOverflow;
+            document.documentElement.style.paddingRight = prevPaddingRight;
             scrollLocked = false;
           }
           pop.classList.toggle("hidden", !open);
