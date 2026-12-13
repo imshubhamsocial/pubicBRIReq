@@ -49,12 +49,32 @@
         const pop = document.getElementById(popId);
         if (!btn || !pop) return () => {};
         document.body.appendChild(pop);
+        // Scroll-lock the page while open: wheel/trackpad scrolling inside
+        // the popover can then never chain to the window (which would
+        // scroll the page behind and trip the auto-close below).
+        let scrollLocked = false;
+        let prevOverflow = "";
         const setOpen = (open) => {
           if (open) {
             if (onOpen) onOpen();
+            if (!scrollLocked) {
+              prevOverflow = document.documentElement.style.overflow;
+              document.documentElement.style.overflow = "hidden";
+              scrollLocked = true;
+            }
+            pop.classList.remove("hidden");
             const r = btn.getBoundingClientRect();
             pop.style.left = Math.max(8, Math.min(r.left, window.innerWidth - 388)) + "px";
             pop.style.top = r.bottom + 8 + "px";
+            // Keep the whole popover inside the viewport (short windows):
+            // otherwise its lower part is unreachable and hover scrolls miss it.
+            const pr = pop.getBoundingClientRect();
+            if (pr.bottom > window.innerHeight - 8) {
+              pop.style.top = Math.max(8, window.innerHeight - pr.height - 8) + "px";
+            }
+          } else if (scrollLocked) {
+            document.documentElement.style.overflow = prevOverflow;
+            scrollLocked = false;
           }
           pop.classList.toggle("hidden", !open);
           btn.setAttribute("aria-expanded", open ? "true" : "false");
@@ -85,6 +105,33 @@
           pop.addEventListener("mouseleave", scheduleHoverClose);
         }
         pop.addEventListener("click", (e) => e.stopPropagation());
+        // Keep scroll inside the popover: block chaining only when NO element
+        // from the event target up to the popover can scroll in that
+        // direction (inner scrollers like the utility list must stay usable).
+        const findScrollInDir = (startEl, dy) => {
+          let el = startEl;
+          while (el && el !== document.body) {
+            const max = el.scrollHeight - el.clientHeight;
+            if (max > 0) {
+              if (dy > 0 && el.scrollTop < max) return el;
+              if (dy < 0 && el.scrollTop > 0) return el;
+            }
+            if (el === pop) break;
+            el = el.parentElement;
+          }
+          return null;
+        };
+        pop.addEventListener("wheel", (e) => {
+          if (!findScrollInDir(e.target, e.deltaY)) e.preventDefault();
+        }, { passive: false });
+        let lastTouchY = null;
+        pop.addEventListener("touchstart", (e) => { lastTouchY = e.touches[0]?.clientY ?? null; }, { passive: true });
+        pop.addEventListener("touchmove", (e) => {
+          if (lastTouchY === null || !e.touches[0]) return;
+          const dy = e.touches[0].clientY - lastTouchY;
+          lastTouchY = e.touches[0].clientY;
+          if (!findScrollInDir(e.target, dy > 0 ? -1 : 1)) e.preventDefault();
+        }, { passive: false });
         document.addEventListener("click", () => setOpen(false));
         document.addEventListener("keydown", (e) => {
           if (e.key === "Escape" && !pop.classList.contains("hidden")) {
