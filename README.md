@@ -172,3 +172,11 @@ test_suite/                      Reference fixtures (above)
 - Number fields display decimal separators according to OS/browser locale
   (e.g. `0,5` in some locales) while stored values always use `.` — this is
   normal browser behaviour.
+
+## License
+
+MyBRIR is free software: you can redistribute it and/or modify it under the
+terms of the GNU Affero General Public License as published by the Free
+Software Foundation, version 3 of the License (AGPL-3.0). See
+[`LICENSE`](LICENSE) for the full text. Third-party components and datasets
+credited in the page footer retain their own licenses.
