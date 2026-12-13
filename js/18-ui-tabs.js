@@ -63,6 +63,27 @@
           e.stopPropagation();
           setOpen(pop.classList.contains("hidden"));
         });
+        // Hover intent: open shortly after entering the button, close after a
+        // grace period once the pointer leaves button+popovers (the popover
+        // is portaled below the button with an 8px gap to bridge).
+        if (window.matchMedia("(hover: hover)").matches) {
+          let hoverOpenTimer = null, hoverCloseTimer = null;
+          const scheduleHoverClose = () => {
+            clearTimeout(hoverCloseTimer);
+            hoverCloseTimer = setTimeout(() => setOpen(false), 300);
+          };
+          btn.addEventListener("mouseenter", () => {
+            clearTimeout(hoverCloseTimer);
+            clearTimeout(hoverOpenTimer);
+            hoverOpenTimer = setTimeout(() => setOpen(true), 120);
+          });
+          btn.addEventListener("mouseleave", () => {
+            clearTimeout(hoverOpenTimer);
+            scheduleHoverClose();
+          });
+          pop.addEventListener("mouseenter", () => clearTimeout(hoverCloseTimer));
+          pop.addEventListener("mouseleave", scheduleHoverClose);
+        }
         pop.addEventListener("click", (e) => e.stopPropagation());
         document.addEventListener("click", () => setOpen(false));
         document.addEventListener("keydown", (e) => {
