@@ -394,6 +394,30 @@
       ctx.lineWidth = 1;
       ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
+      // Watermark: italic site wordmark, half-transparent, top-right inside the
+      // plot (below the TREBLE zone label), drawn over the curves.
+      const wmFontSize = Math.max(10, Math.min(16, width * 0.016));
+      ctx.save();
+      ctx.font = `italic 700 ${wmFontSize}px 'JetBrains Mono', monospace`;
+      ctx.letterSpacing = "0.5px";
+      const wmText = "dsp.kamikami.eu";
+      if (plotW >= 220 && ctx.measureText(wmText).width <= plotW * 0.45) {
+        // Sit below the empty-chain hint pill while it is visible;
+        // otherwise just below the zone strip.
+        let wmY = pad.top + 14;
+        const wmHint = document.getElementById("emptyCanvasHint");
+        if (wmHint && !wmHint.classList.contains("hidden")) {
+          wmY = Math.max(wmY, wmHint.offsetTop + wmHint.offsetHeight + 10);
+        }
+        ctx.globalAlpha = 0.5;
+        ctx.fillStyle = P.zoneFg[3];
+        ctx.textAlign = "right";
+        ctx.textBaseline = "middle";
+        ctx.fillText(wmText, pad.left + plotW - 14, wmY);
+      }
+      ctx.letterSpacing = "0px";
+      ctx.restore();
+
       // Left Axis dB Tick Labels
       ctx.fillStyle = P.axisText;
       ctx.font = "11px 'JetBrains Mono', monospace";
