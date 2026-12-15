@@ -984,17 +984,28 @@
       box-shadow: none;
       transition: transform 0.2s ease, background-color 0.2s ease, color 0.2s ease;
     }
-    #uiTabBar .ui-tab-btn:hover:not(:disabled) {
+    /* Hover must not override the selected tab, nor turn white in light theme */
+    #uiTabBar .ui-tab-btn:hover:not(:disabled):not([aria-selected="true"]) {
       background: rgba(255, 255, 255, 0.08);
       color: #ffffff;
       border-color: transparent;
       transform: translateY(-1px);
+    }
+    [data-theme="light"] #uiTabBar .ui-tab-btn:hover:not(:disabled):not([aria-selected="true"]) {
+      background: rgba(0, 0, 0, 0.06);
+      color: var(--text-primary);
     }
     #uiTabBar .ui-tab-btn[aria-selected="true"] {
       background: rgba(255, 69, 252, 0.22);
       border-color: rgba(255, 69, 252, 0.35);
       color: var(--accent-pink);
       box-shadow: none;
+    }
+    #uiTabBar .ui-tab-btn[aria-selected="true"]:hover:not(:disabled) {
+      background: rgba(255, 69, 252, 0.22);
+      border-color: rgba(255, 69, 252, 0.35);
+      color: var(--accent-pink);
+      transform: translateY(-1px);
     }
     #complianceBadge {
       display: inline-block;
@@ -1056,6 +1067,7 @@
 
     /* Light theme: remap neutral/colored Tailwind utilities to blog light tokens */
     [data-theme="light"] .text-white { color: #2e3436; }
+    [data-theme="light"] .hover\:text-white:hover { color: #2e3436; }
     [data-theme="light"] .text-slate-100 { color: #2e3436; }
     [data-theme="light"] .text-slate-200 { color: #2e3436; }
     [data-theme="light"] .text-slate-200\/80 { color: rgba(46,52,54,.8); }
@@ -1064,17 +1076,25 @@
     [data-theme="light"] .text-slate-300\/75 { color: #4b5563; }
     [data-theme="light"] .text-slate-300\/80 { color: #4b5563; }
     [data-theme="light"] .text-slate-300\/85 { color: #4b5563; }
+    [data-theme="light"] .text-slate-300\/90 { color: #4b5563; }
     [data-theme="light"] .text-slate-400 { color: #5b6675; }
+    [data-theme="light"] .text-slate-400\/70 { color: #5b6675; }
     [data-theme="light"] .text-slate-400\/80 { color: #5b6675; }
+    [data-theme="light"] .text-slate-400\/90 { color: #5b6675; }
     [data-theme="light"] .text-slate-200\/90 { color: rgba(46,52,54,.9); }
+    [data-theme="light"] .text-amber-100 { color: #92400e; }
     [data-theme="light"] .text-amber-200 { color: #b45309; }
+    [data-theme="light"] .text-amber-300 { color: #b45309; }
+    [data-theme="light"] .text-rose-100 { color: #9f1239; }
     [data-theme="light"] .text-rose-200 { color: #be123c; }
     [data-theme="light"] .lg-canvas-frame { background: #f8fafc; }
     [data-theme="light"] .legend-toggle.opacity-45 { opacity: .72; }
+    [data-theme="light"] .text-slate-500 { color: #5e5e5e; }
     [data-theme="light"] .text-slate-600 { color: #5e5e5e; }
     [data-theme="light"] .text-cyan-100 { color: #155e75; }
     [data-theme="light"] .text-cyan-200 { color: #0e7490; }
     [data-theme="light"] .text-cyan-300 { color: #0891b2; }
+    [data-theme="light"] .text-cyan-400 { color: #0e7490; }
     [data-theme="light"] .text-emerald-100 { color: #065f46; }
     [data-theme="light"] .text-emerald-200 { color: #065f46; }
     [data-theme="light"] .text-emerald-200\/70 { color: #065f46; }
@@ -1086,12 +1106,14 @@
     [data-theme="light"] .text-orange-100 { color: #9a3412; }
     [data-theme="light"] .text-orange-200 { color: #9a3412; }
     [data-theme="light"] .text-orange-300 { color: #c2410c; }
+    [data-theme="light"] .text-orange-400 { color: #c2410c; }
     [data-theme="light"] .text-purple-200 { color: #6b21a8; }
     [data-theme="light"] .text-purple-200\/80 { color: #6b21a8; }
     [data-theme="light"] .text-purple-300 { color: #7e22ce; }
     [data-theme="light"] .text-purple-300\/80 { color: #7e22ce; }
     [data-theme="light"] .text-rose-300 { color: #be123c; }
     [data-theme="light"] .text-sky-100 { color: #075985; }
+    [data-theme="light"] .text-sky-100\/90 { color: #075985; }
     [data-theme="light"] .text-sky-200 { color: #0369a1; }
     [data-theme="light"] .text-sky-300 { color: #0284c7; }
     [data-theme="light"] .text-sky-300\/80 { color: #0369a1; }
