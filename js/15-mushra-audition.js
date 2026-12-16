@@ -9,13 +9,13 @@
       }
       mushraState.auditionKey = key;
       const lufsSuffix = mushraState.lufsMatched && isFinite(mushraState.refLufs)
-        ? ` | ITU-R BS.1770 Matched (${mushraState.refLufs.toFixed(1)} LUFS)`
+        ? ` · ITU-R BS.1770 (${mushraState.refLufs.toFixed(1)} LUFS)`
         : mushraState.lufsMatching
-          ? " | Measuring LUFS..."
+          ? " · measuring LUFS..."
           : "";
       document.getElementById("mushraStatusBadge").textContent = (key === "REF"
-        ? "Blind Test Active — Auditioning REF"
-        : `Blind Test Active — Auditioning Stimulus ${key}`) + lufsSuffix;
+        ? "Blind test — REF"
+        : `Blind test — ${key}`) + lufsSuffix;
       renderMushraDeck();
 
       const ctx = ensureAudioContextInitialized();
@@ -369,10 +369,10 @@
       document.getElementById("mushraGenerateBtn")?.classList.toggle("hidden", next !== "eq");
       const hint = document.getElementById("mushraModeHint");
       if (hint) hint.textContent = next === "factorial"
-        ? "Varies EQ preset × room/listener BRIR (factorial cells) · reference cells held constant."
+        ? "Varies EQ × room/listener · reference fixed."
         : next === "brir"
-          ? "Varies room/listener BRIR · preset held constant (above)."
-          : "Varies the EffeTune preset · BRIR held constant (currently loaded).";
+          ? "Varies room/listener · preset fixed."
+          : "Varies preset · BRIR fixed.";
       populateMushraBrirFilterOptions();
       syncMushraBrirSourcePanels();
       updateMushraConstantsChips();
@@ -385,7 +385,7 @@
       const hdrLbl = document.getElementById("headerTargetBadge");
       if (hdrLbl) hdrLbl.textContent = lbl;
       const legLbl = document.getElementById("speakerTargetLegendLabel");
-      if (legLbl) legLbl.textContent = lbl;
+      if (legLbl) legLbl.textContent = lbl.replace(/\s*\(\d+\)$/, ""); // legend omits the count shown in the select
       recalculateAll();
       showToast(`Switched target curve to: ${lbl}`, "info");
     });

@@ -124,6 +124,9 @@
     html {
       height: 100%;
       overflow-x: hidden;
+      /* Always-present scrollbar: layout width never changes when tab
+         height toggles scrollbar visibility (analyze <-> MUSHRA). */
+      overflow-y: scroll;
       scrollbar-gutter: stable;
       background: var(--bg-dark);
       color-scheme: light dark;
@@ -693,16 +696,29 @@
     .intro-auto-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent-pink), #8b5cf6); }
     .intro-auto-fill.run { animation: introBarFill 5.2s linear forwards; }
     .intro-dot {
-      width: 9px;
-      height: 9px;
+      width: 24px;
+      height: 24px;
       border-radius: 999px;
       padding: 0;
+      background: transparent;
+      border: none;
+      position: relative;
+      cursor: pointer;
+    }
+    .intro-dot::after {
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      width: 9px;
+      height: 9px;
+      transform: translate(-50%, -50%);
+      border-radius: 999px;
       background: var(--pill-bg);
       border: 1px solid var(--pill-border);
-      cursor: pointer;
       transition: width 0.35s var(--lg-spring), background 0.25s ease;
     }
-    .intro-dot.active { width: 26px; background: linear-gradient(90deg, var(--accent-pink), #8b5cf6); }
+    .intro-dot.active::after { width: 26px; background: linear-gradient(90deg, var(--accent-pink), #8b5cf6); }
     .intro-check {
       display: inline-flex;
       align-items: center;
@@ -1229,11 +1245,11 @@
       </div>
 
       <div id="pasteChannelRow" class="flex flex-wrap items-center gap-3 text-xs">
-        <span class="text-slate-300 font-medium">Target Channel Assignment:</span>
+        <span class="text-slate-300 font-medium">Channel:</span>
         <select id="pasteChannelTarget" class="lg-input px-3 py-1.5 text-slate-100 text-xs">
-          <option value="BOTH">Stereo / Mono (Apply to Both L &amp; R, or auto-detect 3-col L/R)</option>
-          <option value="L">Left Channel Only (L)</option>
-          <option value="R">Right Channel Only (R)</option>
+          <option value="BOTH">Stereo / mono (both, or auto-detect)</option>
+          <option value="L">Left only</option>
+          <option value="R">Right only</option>
         </select>
       </div>
 
@@ -1270,31 +1286,31 @@
         <button type="button" id="redoBtn" class="lg-btn px-3 py-2 text-xs font-semibold flex items-center gap-1.5 opacity-40 pointer-events-none" title="Redo (Ctrl+Shift+Z)" disabled>
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m15 15 6-6m0 0-6-6m6 6H9a6 6 0 0 0 0 12h3" /></svg>
           </button>
-        <button type="button" id="themeToggleBtn" class="theme-btn active" data-theme="auto" title="Theme: Auto (follow system) — click to cycle Auto / Light / Dark">
+        <button type="button" id="themeToggleBtn" class="theme-btn active" data-theme="auto" title="Auto theme — click to cycle Auto / Light / Dark">
           <svg id="themeIconAuto" class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path stroke-linecap="round" d="M8 21h8M12 17v4"/></svg>
           <svg id="themeIconLight" class="hidden w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path stroke-linecap="round" d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
           <svg id="themeIconDark" class="hidden w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linejoin="round" d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
           <span id="themeToggleLabel" class="hidden xl:inline">Auto</span>
         </button>
-        <button id="clearAllBtn" class="lg-btn lg-btn-rose px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5" title="Unload all 4 slots and reset to empty 0.0 dB pass-through">
+        <button id="clearAllBtn" class="lg-btn lg-btn-rose px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5" title="Unload all sources">
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
             </svg>
             <span>Clear All</span>
           </button>
-        <button id="exportPresetJsonBtn" class="lg-btn lg-btn-purple px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5" title="Export active DSP chain as .effetune_preset JSON">
+        <button id="exportPresetJsonBtn" class="lg-btn lg-btn-purple px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5" title="Export EffeTune preset">
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
             </svg>
             <span>Preset</span>
           </button>
-        <button id="exportApoTxtBtn" class="lg-btn lg-btn-amber px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5" title="Export active PEQ + APO filters as Equalizer APO .txt">
+        <button id="exportApoTxtBtn" class="lg-btn lg-btn-amber px-3.5 py-2 text-xs font-semibold flex items-center gap-1.5" title="Export APO .txt">
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
             </svg>
             <span>APO .txt</span>
           </button>
-        <button id="exportBrirWavBtnTab" type="button" class="lg-btn lg-btn-sky px-3 py-2 text-xs font-semibold flex items-center gap-1.5" title="Export active 4-channel True-Stereo BRIR (LL, LR, RL, RR) as RIFF WAV">
+        <button id="exportBrirWavBtnTab" type="button" class="lg-btn lg-btn-sky px-3 py-2 text-xs font-semibold flex items-center gap-1.5" title="Export 4ch BRIR WAV">
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
           </svg>
@@ -1306,8 +1322,8 @@
         
         <span class="flex-1"></span>
         <span class="lg-pill inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold bg-emerald-400/15 text-emerald-200 border-emerald-300/35"><span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]"></span><span id="headerTargetBadge">Olive et al. — All Listeners (11)</span></span>
-        <span id="complianceBadge" class="lg-pill px-3 py-1 text-xs font-mono tabular-nums text-slate-200 max-w-[300px] truncate" title="Target adherence (RMSE vs selected speaker target)">
-              Target RMSE: 0.00 dB (Unity Pass-Through)
+        <span id="complianceBadge" class="lg-pill px-3 py-1 text-xs font-mono tabular-nums text-slate-200 max-w-[300px] truncate" title="Target RMSE">
+              Target RMSE: 0.00 dB (flat)
             </span>
         <span id="sampleRateBadge" class="hidden md:inline-block lg-pill px-3 py-1 text-xs font-mono tabular-nums bg-indigo-400/15 text-indigo-200 border-indigo-300/35">
               fs = 48,000 Hz
@@ -1318,10 +1334,10 @@
         <span class="text-slate-600" aria-hidden="true">|</span>
         <div id="uiSlotChips" class="flex flex-wrap items-center gap-1.5" aria-label="Loaded sources">
         <span class="text-[10px] font-semibold uppercase tracking-wider text-slate-300/70 mr-0.5">Sources</span>
-        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="iem" title="Slot 1: Compensated IEM FR — jump to sources at the top of this page"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>1 · IEM FR: none</span></button>
-        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="preset" title="Slot 2: EffeTune preset — jump to sources at the top of this page"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>2 · Preset: none</span></button>
-        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="brir" title="Slot 3: 4ch BRIR — jump to sources at the top of this page"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>3 · BRIR: none</span></button>
-        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="apo" title="Slot 4: Equalizer APO overlay — jump to sources at the top of this page"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>4 · APO: none</span></button>
+        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="iem" title="Go to slot 1: IEM FR"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>1 · IEM FR: none</span></button>
+        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="preset" title="Go to slot 2: Preset"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>2 · Preset: none</span></button>
+        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="brir" title="Go to slot 3: BRIR"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>3 · BRIR: none</span></button>
+        <button type="button" class="lg-pill inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-mono text-slate-200" data-chip-tab="analyze" data-chip="apo" title="Go to slot 4: APO"><span data-chip-dot class="w-2 h-2 rounded-full bg-slate-500"></span><span data-chip-text>4 · APO: none</span></button>
       </div>
         <span class="text-slate-600" aria-hidden="true">|</span>
         <span id="leftEqSummaryPill" class="inline-flex items-center gap-1.5">
@@ -1350,7 +1366,7 @@
                 <span id="iemSlotDot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
                 <span class="text-xs font-semibold text-white truncate">1. Compensated 5128 IEM FR</span>
               </div>
-              <p id="iemSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (0.0 dB Unity)</p>
+              <p id="iemSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None loaded</p>
             </div>
             <div class="flex items-start gap-1.5 shrink-0">
               <span class="text-emerald-300 pt-0.5" title="B&K 5128 head-and-torso IEM" role="img" aria-label="IEM head and torso icon">
@@ -1368,7 +1384,7 @@
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <label class="lg-btn lg-btn-emerald flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload .txt/.csv/.tsv (1 stereo/mono file or 2 L/R files)">
+            <label class="lg-btn lg-btn-emerald flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload .txt / .csv / .tsv">
               <input id="iemFileInput" type="file" accept=".txt,.csv,.tsv" multiple class="hidden" />
               <span>Upload FR</span>
             </label>
@@ -1386,7 +1402,7 @@
                 <span id="presetSlotDot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
                 <span class="text-xs font-semibold text-white truncate">2. EffeTune Preset</span>
               </div>
-              <p id="presetSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (0.0 dB Unity)</p>
+              <p id="presetSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None loaded</p>
             </div>
             <div class="flex items-start gap-1.5 shrink-0">
               <span class="text-purple-300 pt-0.5" title="EffeTune preset" role="img" aria-label="EffeTune icon">
@@ -1403,7 +1419,7 @@
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <label class="lg-btn lg-btn-purple flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload .effetune_preset or .json file">
+            <label class="lg-btn lg-btn-purple flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload .effetune_preset / .json">
               <input id="presetFileInput" type="file" accept=".effetune_preset,.json" class="hidden" />
               <span>Upload JSON</span>
             </label>
@@ -1421,10 +1437,10 @@
                 <span id="brirSlotDot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
                 <span class="text-xs font-semibold text-white truncate">3. 4ch True-Stereo BRIR</span>
               </div>
-              <p id="brirSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (Dry Pass-Through)</p>
+              <p id="brirSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None loaded</p>
             </div>
             <div class="flex items-start gap-1.5 shrink-0">
-              <span class="text-rose-300 pt-0.5" title="4ch true-stereo BRIR (impulse response)" role="img" aria-label="Impulse response icon">
+              <span class="text-rose-300 pt-0.5" title="4ch BRIR" role="img" aria-label="Impulse response icon">
                 <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24" aria-hidden="true">
                   <path stroke-linecap="round" stroke-linejoin="round" d="M2.5 12h2M4.5 12V3.5M4.5 12h3L6 6.5l2.2 9.5 1.8-7 1.6 4.5h1.9M16 12v-3.5M18.8 12v-2.2M21.2 12v-1.2" />
                 </svg>
@@ -1437,7 +1453,7 @@
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <label class="lg-btn lg-btn-sky flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload 4-channel RIFF WAV (LL, LR, RL, RR)">
+            <label class="lg-btn lg-btn-sky flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload 4ch WAV (LL, LR, RL, RR)">
               <input id="brirFileInput" type="file" accept=".wav,audio/wav" class="hidden" />
               <span>Upload 4ch WAV</span>
             </label>
@@ -1452,7 +1468,7 @@
                 <span id="apoSlotDot" class="w-2 h-2 rounded-full bg-slate-500 shrink-0"></span>
                 <span class="text-xs font-semibold text-white truncate">4. Equalizer APO Overlay</span>
               </div>
-              <p id="apoSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None Loaded (0.0 dB Unity)</p>
+              <p id="apoSlotLabel" class="text-[11px] font-mono text-slate-300/75 truncate mt-1">None loaded</p>
             </div>
             <div class="flex items-start gap-1.5 shrink-0">
               <span class="text-amber-200 pt-0.5" title="Equalizer APO overlay" role="img" aria-label="Equalizer APO icon">
@@ -1468,7 +1484,7 @@
             </div>
           </div>
           <div class="flex items-center gap-2">
-            <label class="lg-btn lg-btn-amber flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload Equalizer APO .txt overlay file">
+            <label class="lg-btn lg-btn-amber flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold cursor-pointer" title="Upload APO .txt">
               <input id="apoFileInput" type="file" accept=".txt" class="hidden" />
               <span>Upload .txt</span>
             </label>
@@ -1490,7 +1506,7 @@
       <!-- Top Row: Upload, Track Info, Live DSP Chain Status, A/B Bypass & Limiter -->
       <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-3 min-w-0">
-          <label class="lg-btn lg-btn-sky inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold cursor-pointer shrink-0" title="Upload FLAC, MP3, WAV, OGG, M4A, AAC, OPUS, or WebM audio">
+          <label class="lg-btn lg-btn-sky inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold cursor-pointer shrink-0" title="Upload audio tracks">
             <input id="audioFileInput" type="file" accept="audio/*,.flac,.mp3,.wav,.ogg,.m4a,.aac,.opus,.webm" multiple class="hidden" />
             <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3" />
@@ -1502,10 +1518,10 @@
             <span id="audioTrackDot" class="w-2.5 h-2.5 rounded-full bg-slate-500 shrink-0"></span>
             <div class="min-w-0">
               <div id="audioTrackName" class="text-xs sm:text-sm font-semibold text-white truncate max-w-[240px] sm:max-w-[400px]">
-                No Audio Track Loaded — Upload or Drop Audio Here
+                No track loaded
               </div>
               <div id="audioDspChainSummary" class="text-[11px] font-mono text-slate-300/75 truncate">
-                Live DSP: Unity Pass-Through (0.0 dB)
+                Live DSP: flat (0.0 dB)
               </div>
             </div>
             <select id="audioTrackSelect" class="hidden lg-input px-2.5 py-1 text-xs font-mono max-w-[200px]" title="Switch between loaded audio test tracks"></select>
@@ -1519,12 +1535,12 @@
 
         <!-- Right-side DSP Engine Controls: A/B Toggle, Limiter, AudioCtx Rate -->
         <div class="flex flex-wrap items-center gap-2">
-          <button id="audioDspToggleBtn" class="lg-btn lg-btn-emerald px-3.5 py-1.5 text-xs font-semibold flex items-center gap-1.5" title="Clickless instant A/B compare between EffeTune+BRIR DSP and Dry Audio">
+          <button id="audioDspToggleBtn" class="lg-btn lg-btn-emerald px-3.5 py-1.5 text-xs font-semibold flex items-center gap-1.5" title="A/B: DSP vs dry">
             <span id="audioDspToggleDot" class="w-2 h-2 rounded-full bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]"></span>
             <span id="audioDspToggleLabel">DSP: ACTIVE (A/B)</span>
           </button>
 
-          <button id="audioLimiterBtn" class="lg-btn px-3 py-1.5 text-xs font-mono text-slate-300" title="Toggle -0.5 dBFS brickwall safety limiter to prevent digital clipping">
+          <button id="audioLimiterBtn" class="lg-btn px-3 py-1.5 text-xs font-mono text-slate-300" title="-0.5 dBFS limiter">
             Limiter: OFF
           </button>
 
@@ -1643,7 +1659,7 @@
             </div>
 
             <div class="relative">
-              <button id="sumPopoverBtn" type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" aria-haspopup="true" aria-expanded="false" title="SUM config: ear summation, channel map, audit window, normalization">
+              <button id="sumPopoverBtn" type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" aria-haspopup="true" aria-expanded="false" title="BRIR summing &amp; channel map">
                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.5"/><circle cx="10" cy="17" r="2.5"/></svg>
                 <span>SUM Config</span>
                 <svg class="w-3 h-3 opacity-70" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/></svg>
@@ -1653,7 +1669,7 @@
               </div>
             </div>
             <div class="relative">
-              <button id="effetunePopoverBtn" type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" aria-haspopup="true" aria-expanded="false" title="Effetune pipeline utilities: Volume, Tilt, Crossfeed, Stereo Blend, Balance">
+              <button id="effetunePopoverBtn" type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" aria-haspopup="true" aria-expanded="false" title="Volume, Tilt, Crossfeed, Blend, Balance">
                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.5"/><circle cx="10" cy="17" r="2.5"/></svg>
                 <span>Effetune</span>
                 <svg class="w-3 h-3 opacity-70" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/></svg>
@@ -1663,23 +1679,23 @@
               </div>
             </div>
             <div class="flex items-center gap-1 ml-1 pl-2 border-l border-white/10">
-              <button id="zoomInBtn" class="lg-btn px-2.5 py-1 text-xs font-mono text-slate-100" title="Zoom In dB & Frequency">+</button>
-              <button id="zoomOutBtn" class="lg-btn px-2.5 py-1 text-xs font-mono text-slate-100" title="Zoom Out dB & Frequency">−</button>
-              <button id="resetViewBtn" class="lg-btn px-3 py-1 text-xs font-medium text-sky-200" title="Reset X/Y zoom & pan (or double-click canvas)">Reset</button>
+              <button id="zoomInBtn" class="lg-btn px-2.5 py-1 text-xs font-mono text-slate-100" title="Zoom in">+</button>
+              <button id="zoomOutBtn" class="lg-btn px-2.5 py-1 text-xs font-mono text-slate-100" title="Zoom out">−</button>
+              <button id="resetViewBtn" class="lg-btn px-3 py-1 text-xs font-medium text-sky-200" title="Reset view (or double-click graph)">Reset</button>
             </div>
             <div id="toolModeSeg" class="lg-trough lg-segmented inline-flex items-center gap-1 ml-1 p-1 rounded-full">
               <div class="lg-seg-thumb" data-tint="purple"></div>
-              <button id="toolModeEqBtn" class="lg-seg-btn px-3 py-1 text-xs font-semibold text-white" title="Click & drag on graph to create/edit Main Corrections PEQ; scroll wheel while dragging or hovering node to adjust Q">
+              <button id="toolModeEqBtn" class="lg-seg-btn px-3 py-1 text-xs font-semibold text-white" title="Drag to draw EQ · wheel on a node adjusts Q">
                 EQ Draw
               </button>
-              <button id="toolModePanBtn" class="lg-seg-btn px-3 py-1 text-xs font-medium text-slate-300 hover:text-white" title="Left-drag to pan the graph">
+              <button id="toolModePanBtn" class="lg-seg-btn px-3 py-1 text-xs font-medium text-slate-300 hover:text-white" title="Drag to pan">
                 Pan
               </button>
             </div>
           </div>
 
           <div class="flex items-center gap-2">
-            <button id="graphAutoEqBtn" class="lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" title="Smart Auto EQ: steers broad tonal balance toward the selected single-line speaker target while preserving narrow (Q > 3.0) and high-frequency (≥ 4 kHz) HpTF adjustments">
+            <button id="graphAutoEqBtn" class="lg-btn lg-btn-emerald px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5" title="Match the target broadly; keep narrow (Q&gt;3) &amp; ≥4 kHz detail">
               <span>Auto EQ</span>
             </button>
             <button id="exportPngBtn" class="lg-btn px-3 py-1.5 text-xs font-medium text-slate-100 flex items-center gap-1.5">
@@ -1704,7 +1720,7 @@
           <!-- Empty-Chain Floating Glass Pill -->
           <div id="emptyCanvasHint" class="pointer-events-none absolute top-9 right-7 z-10 lg-pill flex items-center gap-2 px-3.5 py-1.5 bg-slate-900/65 text-[11px] font-mono text-slate-200 shadow-2xl">
             <span class="w-2 h-2 rounded-full bg-sky-300 shadow-[0_0_8px_rgba(125,211,252,0.9)]"></span>
-            <span>Empty Chain — load files at the top of this page or add a PEQ further down</span>
+            <span>Empty — load a file above or add a PEQ below</span>
           </div>
 
           <!-- Floating Precision Crosshair HUD -->
@@ -1724,13 +1740,13 @@
 
           <!-- Direct Graph Interaction Help Pill -->
           <div id="canvasHelpPill" class="pointer-events-none absolute bottom-11 right-7 z-10 hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-950/80 border border-white/15 text-[10px] font-mono text-slate-300">
-            <span>Click+Drag: Create/Edit EQ</span>
+            <span>Drag: draw EQ</span>
             <span>•</span>
-            <span>R-Click Dot: Type</span>
+            <span>Right-click dot: type</span>
             <span>•</span>
-            <span>Drag/Hover+Wheel: Q</span>
+            <span>Wheel: Q</span>
             <span>•</span>
-            <span>Right/Alt-Drag: Pan</span>
+            <span>Right-drag: pan</span>
           </div>
         </div>
 
@@ -1759,19 +1775,19 @@
           <div class="inline-flex items-center gap-1.5">
             <button data-curve="speakerTarget" class="legend-toggle active lg-btn flex items-center gap-2 px-3 py-1.5 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Toggle selected target curve">
               <span class="w-3.5 h-0.5 border-t-2 border-dashed border-emerald-300 inline-block"></span>
-              <span id="speakerTargetLegendLabel">Olive et al. — All Listeners (11)</span>
+              <span id="speakerTargetLegendLabel">Olive et al. — All Listeners</span>
             </button>
-            <select id="speakerTargetSelect" class="lg-input px-2.5 py-1.5 text-xs font-medium text-emerald-100 cursor-pointer" title="Select Speaker / Spatial Target Curve (shaded band = target ±2.5 dB; toggle with the ±2.5 dB Bounds button)">
+            <select id="speakerTargetSelect" aria-label="Speaker target" class="lg-input px-2.5 py-1.5 text-xs font-medium text-emerald-100 cursor-pointer" title="Speaker target (shaded band = ±2.5 dB)">
               <option value="olive_all" selected>Olive et al. — All Listeners (11)</option>
               <option value="olive_trained">Olive et al. — Trained Listeners (7)</option>
               <option value="olive_untrained">Olive et al. — Untrained Listeners (4)</option>
-              <option value="raw_notilt">Raw — No Tilt (Flat, 0 dB/oct)</option>
+              <option value="raw_notilt">Raw — flat (0 dB/oct)</option>
               <option value="tilt1db">Simple -1 dB/oct Tilt</option>
               <option value="toole">Floyd Toole Speaker Target</option>
               <option value="harman">Harman Speaker Target</option>
               <option value="toole_fig13a">Toole Fig. 13(a) — Predicted Room Curve</option>
             </select>
-            <button id="targetBoundsBtn" type="button" aria-pressed="true" class="lg-btn relative z-10 flex items-center gap-2 px-3 py-1.5 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Toggle shaded ±2.5 dB bounds around the selected target curve">
+            <button id="targetBoundsBtn" type="button" aria-pressed="true" class="lg-btn relative z-10 flex items-center gap-2 px-3 py-1.5 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Show ±2.5 dB band">
               <span class="w-3.5 h-2.5 bg-emerald-300/30 border border-emerald-300/50 inline-block"></span>
               <span>±2.5 dB Bounds</span>
             </button>
@@ -1796,10 +1812,10 @@
           <div class="flex items-center justify-between">
             <h2 class="text-sm font-semibold text-white flex items-center gap-2">
               <span class="w-2 h-2 rounded-full bg-purple-400 shadow-[0_0_10px_rgba(192,132,252,0.9)]"></span>
-              Log-Frequency Acoustic Smoothing
+              Smoothing
             </h2>
             <span id="smoothBadge" class="lg-pill px-2.5 py-0.5 text-xs font-mono tabular-nums bg-purple-400/15 text-purple-200 border-purple-300/35">
-              1/12 oct (0.08 oct)
+              1/12 oct
             </span>
           </div>
 
@@ -1818,10 +1834,10 @@
 
           <div>
             <div class="flex justify-between text-[11px] text-slate-300/80 mb-1">
-              <span>Continuous Bandwidth (Raw → Macro Tonal Envelope)</span>
+              <span>Bandwidth</span>
               <span id="smoothSliderVal" class="font-mono tabular-nums text-purple-200">0.08 oct</span>
             </div>
-            <input id="smoothSlider" type="range" min="0" max="2.5" step="0.01" value="0.083333" class="lg-range w-full" />
+            <input id="smoothSlider" aria-label="Smoothing bandwidth" type="range" min="0" max="2.5" step="0.01" value="0.083333" class="lg-range w-full" />
           </div>
         </div>
 
@@ -1830,7 +1846,7 @@
           <div class="flex items-center justify-between">
             <h2 class="text-sm font-semibold text-white flex items-center gap-2">
               <span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.9)]"></span>
-              Compensated IEM Calibration
+              IEM Calibration
             </h2>
             <button id="resetTrimBtn" class="text-[11px] font-medium text-emerald-300 hover:text-emerald-200 transition">
               Reset Trim
@@ -1838,10 +1854,10 @@
           </div>
           <div id="anchorModeSeg" class="lg-trough lg-segmented grid grid-cols-3 gap-1 p-1 rounded-full">
             <div class="lg-seg-thumb" data-tint="emerald"></div>
-            <button id="btnNormLinked" class="lg-seg-btn px-2 py-1.5 text-[11px] font-semibold text-slate-300 hover:text-white" title="Align L+R stereo mean over 1/3-oct @ 1 kHz (preserves real ILD & Stereo Balance)">
+            <button id="btnNormLinked" class="lg-seg-btn px-2 py-1.5 text-[11px] font-semibold text-slate-300 hover:text-white" title="Align L+R mean @ 1 kHz (keeps ILD &amp; balance)">
               Linked 1kHz
             </button>
-            <button id="btnNormIndep" class="lg-seg-btn px-2 py-1.5 text-[11px] font-semibold text-white" title="Align Left and Right independently over 1/3-oct @ 1 kHz to compare curve shapes">
+            <button id="btnNormIndep" class="lg-seg-btn px-2 py-1.5 text-[11px] font-semibold text-white" title="Align L and R separately @ 1 kHz">
               Match L/R
             </button>
             <button id="btnRawSpl" class="lg-seg-btn px-2 py-1.5 text-[11px] font-semibold text-slate-300 hover:text-white" title="No 1 kHz anchor (raw absolute dB)">
@@ -1849,15 +1865,15 @@
             </button>
           </div>
           <p class="text-[10px] font-mono text-slate-300/70 leading-relaxed">
-            1/3-oct (891–1122 Hz) band anchor prevents Wet BRIR comb-filter notches from shifting L/R alignment.
+            1/3-oct average (891–1122 Hz) — BRIR notches won’t skew L/R level.
           </p>
 
           <div>
             <div class="flex justify-between text-[11px] text-slate-300/80 mb-1">
-              <span>Target Offset Trim (dB)</span>
+              <span>Offset Trim (dB)</span>
               <span id="offsetTrimVal" class="font-mono tabular-nums text-emerald-200 font-semibold">0.0 dB</span>
             </div>
-            <input id="offsetTrimSlider" type="range" min="-15" max="15" step="0.1" value="0" class="lg-range w-full" />
+            <input id="offsetTrimSlider" aria-label="Offset trim (dB)" type="range" min="-15" max="15" step="0.1" value="0" class="lg-range w-full" />
           </div>
         </div>
 
@@ -1872,7 +1888,7 @@
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-0.5">
             <div>
-              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Ear Summation</label>
+              <label for="brirSumMode" class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Ear Summation</label>
               <select id="brirSumMode" class="lg-input w-full px-2.5 py-1.5 text-xs">
                 <option value="power">Uncorrelated Power Sum (ISO)</option>
                 <option value="coherent">Coherent Dual-Mono Complex</option>
@@ -1880,7 +1896,7 @@
               </select>
             </div>
             <div>
-              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">4ch Map</label>
+              <label for="channelMapSelect" class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">4ch Map</label>
               <select id="channelMapSelect" class="lg-input w-full px-2.5 py-1.5 text-xs font-mono">
                 <option value="LL_LR_RL_RR">LL, LR, RL, RR</option>
                 <option value="LL_RL_LR_RR">LL, RL, LR, RR</option>
@@ -1891,7 +1907,7 @@
           <!-- Auditory Time-Windowing & BRIR Calibration Controls -->
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <div>
-              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Auditory Window</label>
+              <label for="brirTimeWindow" class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Auditory Window</label>
               <select id="brirTimeWindow" class="lg-input w-full px-2.5 py-1.5 text-xs">
                 <option value="full">Full Steady-State (0 – End)</option>
                 <option value="50ms">Early Reflections (0 – 50 ms)</option>
@@ -1899,7 +1915,7 @@
               </select>
             </div>
             <div>
-              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Smoothing Integration</label>
+              <label for="smoothDomainMode" class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Smoothing Integration</label>
               <select id="smoothDomainMode" class="lg-input w-full px-2.5 py-1.5 text-xs">
                 <option value="power">IEC 61260 Energy (|H|²)</option>
                 <option value="logdb">Classic Log-dB Mean</option>
@@ -1910,7 +1926,7 @@
           <div class="flex items-center justify-between gap-2 pt-0.5">
             <label class="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none">
               <input id="brirNorm1kToggle" type="checkbox" checked class="w-3.5 h-3.5 rounded accent-sky-400 cursor-pointer" />
-              <span>Normalize BRIR @ 1 kHz (1/3-oct) <span class="text-slate-400">(analyzer display only)</span></span>
+              <span>Normalize BRIR @ 1 kHz (1/3-oct) <span class="text-slate-400">(display only)</span></span>
             </label>
             <span id="brirAutoMapHint" class="text-[10px] font-mono text-sky-300"></span>
           </div>
@@ -1919,7 +1935,7 @@
           <!-- BRIR Acoustic Telemetry & Validation Card -->
           <div id="brirTelemetryCard" class="hidden lg-subcard p-3 border-sky-300/30 space-y-1.5 text-[11px] font-mono tabular-nums">
             <div class="flex items-center justify-between border-b border-white/10 pb-1.5">
-              <span class="font-semibold text-sky-200">BRIR Acoustic Validation</span>
+              <span class="font-semibold text-sky-200">BRIR Check</span>
               <span id="brirMapVerifyBadge" class="lg-pill px-2 py-0.5 text-[10px] bg-emerald-400/20 text-emerald-200 border-emerald-300/35">Verified</span>
             </div>
             <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-slate-200">
@@ -1938,7 +1954,7 @@
           <div class="flex items-center justify-between mb-2.5">
             <h2 class="text-sm font-semibold text-white flex items-center gap-2">
               <span class="w-2 h-2 rounded-full bg-indigo-400 shadow-[0_0_10px_rgba(129,140,248,0.9)]"></span>
-              Pipeline Routing &amp; Utilities
+              Pipeline Utilities
             </h2>
             <div class="flex items-center gap-2.5 text-[11px]">
               <button id="bypassAllDspBtn" class="hidden text-slate-300 hover:text-white transition">Bypass All</button>
@@ -1958,12 +1974,12 @@
          ========================================================================= -->
     <section id="ashBinauralSection" class="lg-panel lg-reveal lg-reveal-d4 p-5 sm:p-6 space-y-5">
       <div class="space-y-2 pb-3 border-b border-white/10">
-        <span id="ashSyncBadge" class="hidden">Click any dropdown to fetch from ShanonPearce/ASH-Toolset</span>
+        <span id="ashSyncBadge" class="hidden">Pick a dropdown to load the ASH catalog</span>
         <button id="ashSynthesizeBtn" type="button" class="lg-btn lg-btn-emerald w-full px-4 py-2.5 text-xs font-semibold flex items-center justify-center">
             Generate IR
           </button>
         <div class="flex items-stretch gap-2">
-          <button id="ashSyncCatalogBtn" type="button" class="lg-btn flex-1 px-3 py-2 text-xs font-semibold text-sky-200 flex items-center justify-center gap-1.5" title="Fetch latest metadata, rooms, and SOFA listener catalog from ASH-Toolset GitHub">
+          <button id="ashSyncCatalogBtn" type="button" class="lg-btn flex-1 px-3 py-2 text-xs font-semibold text-sky-200 flex items-center justify-center gap-1.5" title="Refresh catalog from GitHub">
             <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
             </svg>
@@ -2003,7 +2019,7 @@
           </div>
 
           <div>
-            <label class="block text-[11px] text-slate-300/80 mb-1">Space Collection Filter</label>
+            <label for="ashSpaceCategorySelect" class="block text-[11px] text-slate-300/80 mb-1">Space Collection</label>
             <select id="ashSpaceCategorySelect" class="lg-input w-full px-2.5 py-1.5 text-xs">
               <option value="all">All Acoustic Spaces (199)</option>
               <optgroup label="By Room Type">
@@ -2030,7 +2046,7 @@
           </div>
 
           <div>
-            <label class="block text-[11px] text-slate-300/80 mb-1">Acoustic Space (Fetches Room File)</label>
+            <label for="ashSpaceSelect" class="block text-[11px] text-slate-300/80 mb-1">Acoustic Space</label>
             <select id="ashSpaceSelect" class="lg-input w-full px-2.5 py-1.5 text-xs font-medium">
               <option value="AS-001">AS-001 — Audio Lab, University of Rostock (RT60 ~0.31s)</option>
             </select>
@@ -2041,12 +2057,12 @@
               <span>Direct Sound Gain (dB)</span>
               <span id="ashDirectGainVal" class="font-mono tabular-nums text-sky-200 font-semibold">+3.0 dB</span>
             </div>
-            <input id="ashDirectGainSlider" type="range" min="-10" max="10" step="0.1" value="3" class="lg-range w-full" />
+            <input id="ashDirectGainSlider" aria-label="Direct sound gain (dB)" type="range" min="-10" max="10" step="0.1" value="3" class="lg-range w-full" />
           </div>
 
           <div class="grid grid-cols-2 gap-2 pt-1">
             <div>
-              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Export Sample Rate</label>
+              <label for="ashSampleRateSelect" class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Export Sample Rate</label>
               <select id="ashSampleRateSelect" class="lg-input w-full px-2.5 py-1.5 text-xs font-mono">
                 <option value="44100">44.1 kHz</option>
                 <option value="48000" selected>48.0 kHz</option>
@@ -2054,7 +2070,7 @@
               </select>
             </div>
             <div>
-              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Export Format</label>
+              <label for="ashExportBitDepthSelect" class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Export Format</label>
               <select id="ashExportBitDepthSelect" class="lg-input w-full px-2.5 py-1.5 text-xs font-mono">
                 <option value="24" selected>24-bit PCM WAV</option>
                 <option value="32f">32-bit Float WAV</option>
@@ -2063,7 +2079,7 @@
           </div>
 
           <div class="pt-1">
-            <label class="lg-btn w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-slate-200 cursor-pointer" title="Optional: Load a custom local room SOFA or WAV IR file">
+            <label class="lg-btn w-full flex items-center justify-center gap-1.5 px-3 py-1.5 text-[11px] font-medium text-slate-200 cursor-pointer" title="Load a custom room (.sofa or .wav)">
               <input id="ashCustomRoomInput" type="file" accept=".sofa,.wav" class="hidden" />
               <span>Load Custom Room (.sofa / .wav)</span>
             </label>
@@ -2081,23 +2097,23 @@
           </div>
 
           <div>
-            <label class="block text-[11px] text-slate-300/80 mb-1">Listener Type</label>
+            <label for="ashListenerTypeSelect" class="block text-[11px] text-slate-300/80 mb-1">Listener Type</label>
             <select id="ashListenerTypeSelect" class="lg-input w-full px-2.5 py-1.5 text-xs">
               <option value="dummy">Dummy Head / HATS</option>
               <option value="human">Human Listener</option>
-              <option value="user_sofa">User SOFA Input (Local .sofa)</option>
+              <option value="user_sofa">Own .sofa file</option>
             </select>
           </div>
 
           <div id="ashDatasetWrap">
-            <label class="block text-[11px] text-slate-300/80 mb-1">HRTF Dataset (ASH-Toolset)</label>
+            <label for="ashDatasetSelect" class="block text-[11px] text-slate-300/80 mb-1">HRTF Dataset</label>
             <select id="ashDatasetSelect" class="lg-input w-full px-2.5 py-1.5 text-xs">
               <option value="">Click to load datasets...</option>
             </select>
           </div>
 
           <div id="ashListenerSelectWrap">
-            <label class="block text-[11px] text-slate-300/80 mb-1">Listener / Subject (Fetches SOFA)</label>
+            <label for="ashListenerSelect" class="block text-[11px] text-slate-300/80 mb-1">Listener</label>
             <select id="ashListenerSelect" class="lg-input w-full px-2.5 py-1.5 text-xs">
               <option value="">Click to load listeners...</option>
             </select>
@@ -2112,14 +2128,14 @@
 
           <div class="grid grid-cols-2 gap-2">
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">Direction Correction</label>
+              <label for="ashDirCorrectionSelect" class="block text-[11px] text-slate-300/80 mb-1">Direction Correction</label>
               <select id="ashDirCorrectionSelect" class="lg-input w-full px-2 py-1.5 text-xs">
-                <option value="none">None (Default)</option>
+                <option value="none">None</option>
                 <option value="flip_azimuth">Reverse azimuths (CW &harr; CCW)</option>
-                <option value="front_back">Reference (0°) starts at back (180° shift)</option>
-                <option value="back_cw_start">Reference (0°) starts at back and reversed</option>
-                <option value="left_start">Reference (0°) starts at left (90° shift CW)</option>
-                <option value="right_start">Reference (0°) starts at right (90° shift CCW)</option>
+                <option value="front_back">Back (180° shift)</option>
+                <option value="back_cw_start">Back + reversed</option>
+                <option value="left_start">Left (90° CW)</option>
+                <option value="right_start">Right (90° CCW)</option>
                 <option value="invert_elevation">Flip elevation sign</option>
                 <option value="offset_5">Azimuth offset +5° CW</option>
                 <option value="offset_m5">Azimuth offset −5° CCW</option>
@@ -2132,9 +2148,9 @@
               </select>
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">Speaker Azimuth Preset</label>
+              <label for="ashSpeakerAngleSelect" class="block text-[11px] text-slate-300/80 mb-1">Speaker Azimuth Preset</label>
               <select id="ashSpeakerAngleSelect" class="lg-input w-full px-2 py-1.5 text-xs font-mono">
-                <option value="custom">Custom (independent below)</option>
+                <option value="custom">Custom</option>
                 <option value="0">±0° Mono</option>
                 <option value="15">±15° Stereo</option>
                 <option value="30" selected>±30° Stereo (ITU)</option>
@@ -2147,7 +2163,7 @@
 
           <div class="grid grid-cols-2 gap-2">
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">FL Azimuth</label>
+              <label for="ashFlAzimSelect" class="block text-[11px] text-slate-300/80 mb-1">FL Azimuth</label>
               <select id="ashFlAzimSelect" class="lg-input w-full px-2 py-1.5 text-xs font-mono">
                 <option value="0">0°</option>
                 <option value="15">-15°</option>
@@ -2163,7 +2179,7 @@
               </select>
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">FR Azimuth</label>
+              <label for="ashFrAzimSelect" class="block text-[11px] text-slate-300/80 mb-1">FR Azimuth</label>
               <select id="ashFrAzimSelect" class="lg-input w-full px-2 py-1.5 text-xs font-mono">
                 <option value="0">0°</option>
                 <option value="270">+90°</option>
@@ -2179,29 +2195,29 @@
               </select>
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">FL Elevation</label>
+              <label for="ashFlElevSelect" class="block text-[11px] text-slate-300/80 mb-1">FL Elevation</label>
               <select id="ashFlElevSelect" class="lg-input w-full px-2 py-1.5 text-xs font-mono">
                 <option value="0" selected>0°</option>
               </select>
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">FR Elevation</label>
+              <label for="ashFrElevSelect" class="block text-[11px] text-slate-300/80 mb-1">FR Elevation</label>
               <select id="ashFrElevSelect" class="lg-input w-full px-2 py-1.5 text-xs font-mono">
                 <option value="0" selected>0°</option>
               </select>
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">FL Gain (dB)</label>
+              <label for="ashFlGainInput" class="block text-[11px] text-slate-300/80 mb-1">FL Gain (dB)</label>
               <input id="ashFlGainInput" type="number" value="0" min="-100" max="20" step="0.1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">FR Gain (dB)</label>
+              <label for="ashFrGainInput" class="block text-[11px] text-slate-300/80 mb-1">FR Gain (dB)</label>
               <input id="ashFrGainInput" type="number" value="0" min="-100" max="20" step="0.1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
             </div>
           </div>
 
           <div id="ashSofaMetaBox" class="text-[10px] font-mono text-slate-300/80 bg-black/25 rounded-xl px-2.5 py-1.5 border border-white/10">
-            SOFA Status: Ready — select a listener or upload .sofa
+            Ready — pick a listener or upload a .sofa
           </div>
         </div>
 
@@ -2212,12 +2228,12 @@
               <span class="w-2 h-2 rounded-full bg-emerald-400"></span>
               3. EQ Parameters
             </h3>
-            <span class="text-[10px] font-mono text-emerald-200/80">ASH Binaural EQ</span>
+            
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">Room Target</label>
+              <label for="ashRoomTargetSelect" class="block text-[11px] text-slate-300/80 mb-1">Room Target</label>
               <select id="ashRoomTargetSelect" class="lg-input w-full px-2 py-1.5 text-xs">
                 <option value="flat" selected>Flat</option>
                 <option value="ash">ASH Target</option>
@@ -2250,26 +2266,26 @@
                 <option value="nadfh">NAD Target - Flat Highs</option>
                 <option value="stormlcrfh">StormAudio LCR - Flat Highs</option>
                 <option value="stormsurroundfh">StormAudio Surround - Flat Highs</option>
-                <option value="bk1974">B&amp;K 1974 Target (local)</option>
-                <option value="tilt1db">-1 dB/oct Tilt (local)</option>
+                <option value="bk1974">B&amp;K 1974 Target</option>
+                <option value="tilt1db">-1 dB/oct Tilt</option>
               </select>
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">Driver-to-Ear Interaction</label>
+              <label for="ashDriverEarSelect" class="block text-[11px] text-slate-300/80 mb-1">Driver-to-Ear Interaction</label>
               <select id="ashDriverEarSelect" class="lg-input w-full px-2 py-1.5 text-xs">
                 <option value="none">None</option>
-                <option value="ie">In-Ear (Direct Canal Coupling)</option>
-                <option value="oe" selected>Over/On-Ear (Near-Field Coupling)</option>
-                <option value="ffku">Free-Field Reference (KU100, Side)</option>
-                <option value="ffavg">Free-Field Reference (Average, Side)</option>
-                <option value="rf">Reverberant Field Reference (Side)</option>
+                <option value="ie">In-Ear</option>
+                <option value="oe" selected>Over/On-Ear</option>
+                <option value="ffku">Free-Field (KU100)</option>
+                <option value="ffavg">Free-Field (average)</option>
+                <option value="rf">Reverberant Field</option>
               </select>
             </div>
           </div>
 
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">Loudness Compensation</label>
+              <label for="ashLoudnessSelect" class="block text-[11px] text-slate-300/80 mb-1">Loudness Compensation</label>
               <select id="ashLoudnessSelect" class="lg-input w-full px-2 py-1.5 text-xs">
                 <option value="none" selected>None</option>
                 <option value="ash_ie">ASH In-Ear</option>
@@ -2285,9 +2301,9 @@
               </select>
             </div>
             <div>
-              <label class="block text-[11px] text-slate-300/80 mb-1">LF Extension Response</label>
+              <label for="ashLfExtSelect" class="block text-[11px] text-slate-300/80 mb-1">LF Extension Response</label>
               <select id="ashLfExtSelect" class="lg-input w-full px-2 py-1.5 text-xs">
-                <option value="none">None (Original Room LF)</option>
+                <option value="none">None</option>
                 <option value="resp_a">LF Response A (LFR-A)</option>
                 <option value="resp_b">LF Response B (LFR-B)</option>
                 <option value="resp_c">LF Response C (LFR-C)</option>
@@ -2319,12 +2335,12 @@
                 <span id="ashLfXoverVal" class="font-mono tabular-nums text-emerald-200 font-semibold">80 Hz</span>
               </div>
             </div>
-            <input id="ashLfXoverSlider" type="range" min="0" max="150" step="1" value="80" class="lg-range w-full" />
+            <input id="ashLfXoverSlider" aria-label="LF crossover (Hz)" type="range" min="0" max="150" step="1" value="80" class="lg-range w-full" />
           </div>
 
           <label class="inline-flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-0.5">
             <input id="ashHpRolloffCheck" type="checkbox" class="w-3.5 h-3.5 rounded accent-emerald-400 cursor-pointer" />
-            <span>Compensate Headphone Roll-off (+4 dB @ 20 Hz)</span>
+            <span>Compensate roll-off (+4 dB @ 20 Hz)</span>
           </label>
         </div>
       </div>
@@ -2334,9 +2350,8 @@
         <div class="flex items-center justify-between select-none pb-3 border-b border-white/10">
           <span class="flex items-center gap-2 text-xs font-semibold text-slate-100">
             <span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
-            Advanced Settings (Exact ASH-Toolset Configuration)
+            Advanced Settings
           </span>
-          <span class="text-[10px] font-mono text-slate-300/75">ASH-Toolset configuration</span>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3 mt-3 text-[11px]">
@@ -2344,7 +2359,7 @@
           <div class="lg-subcard p-3.5 h-full">
             <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-3">
               <span class="w-1.5 h-1.5 rounded-full bg-slate-400 shrink-0"></span>
-              <span class="font-mono text-[10px] uppercase tracking-wider text-slate-300">General / SOFA / HP Corr.</span>
+              <span class="font-mono text-[10px] uppercase tracking-wider text-slate-300">General</span>
             </div>
             <div class="space-y-3">
               <div>
@@ -2361,8 +2376,8 @@
               </div>
               <div>
                 <label for="advCorsProxy" class="block text-slate-300/85 mb-1 leading-snug">SOFA CORS Proxy (optional)</label>
-                <input id="advCorsProxy" type="text" placeholder="Proxy URL template ({url})" title="CORS proxy URL template; {url} is replaced with the encoded dataset URL" class="lg-input w-full px-2.5 py-1.5 font-mono text-[11px]" />
-                <p class="text-[10px] text-slate-400/80 leading-snug mt-1">sofacoustics.org sends no CORS headers; most hosted SOFAs need a proxy (template with {url}) or a local upload.</p>
+                <input id="advCorsProxy" type="text" placeholder="Proxy URL template ({url})" title="Proxy template — {url} = dataset URL" class="lg-input w-full px-2.5 py-1.5 font-mono text-[11px]" />
+                <p class="text-[10px] text-slate-400/80 leading-snug mt-1">Hosted SOFAs need a proxy — use {url} in the template — or upload a .sofa file.</p>
               </div>
               <div>
                 <label class="block text-slate-300/85 mb-1 leading-snug">User Room Target (.npy FIR)</label>
@@ -2409,14 +2424,14 @@
                 <input id="advLfNoiseSupp" type="checkbox" checked class="w-4 h-4 shrink-0 rounded accent-purple-400" />
                 <span class="text-slate-200 leading-snug">LF Noise Suppression</span>
               </label>
-              <p class="text-[10px] text-slate-400/80 leading-snug">Note: upstream disables this for anechoic spaces; precompiled ASH NPY listeners carry baked-in suppression (documented deviation — SOFA-built listeners follow upstream).</p>
+              <p class="text-[10px] text-slate-400/80 leading-snug">Off for anechoic spaces (upstream). Precompiled listeners already include it.</p>
               <div>
                 <label for="advSuppCutoff" class="block text-slate-300/85 mb-1 leading-snug">Suppression Cutoff (Hz)</label>
                 <input id="advSuppCutoff" type="number" value="120" min="20" max="200" step="5" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
               <label class="flex items-center gap-2.5 cursor-pointer pt-0.5">
                 <input id="advZeroPhaseSupp" type="checkbox" checked class="w-4 h-4 shrink-0 rounded accent-purple-400" />
-                <span class="text-slate-200 leading-snug">Zero-Phase Supp. Filters</span>
+                <span class="text-slate-200 leading-snug">Zero-Phase Suppression</span>
               </label>
             </div>
           </div>
@@ -2425,11 +2440,11 @@
           <div class="lg-subcard p-3.5 h-full">
             <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-3">
               <span class="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0"></span>
-              <span class="font-mono text-[10px] uppercase tracking-wider text-sky-300/80">Binaural Sim. (Calib.)</span>
+              <span class="font-mono text-[10px] uppercase tracking-wider text-sky-300/80">Calibration</span>
             </div>
             <div class="space-y-3">
               <div>
-                <label for="advEarlyReflDelay" class="block text-slate-300/85 mb-1 leading-snug">Early Refl. Delay (ms)</label>
+                <label for="advEarlyReflDelay" class="block text-slate-300/85 mb-1 leading-snug">Early Reflection Delay (ms)</label>
                 <input id="advEarlyReflDelay" type="number" value="0.5" min="0" max="10" step="0.1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
               <div>
@@ -2445,11 +2460,11 @@
                 <input id="advCalibFactor" type="number" value="1.00" min="0" max="1" step="0.05" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
               <div>
-                <label for="advTailCropDb" class="block text-slate-300/85 mb-1 leading-snug">Tail Crop Thresh. (dB)</label>
+                <label for="advTailCropDb" class="block text-slate-300/85 mb-1 leading-snug">Tail Crop (dB)</label>
                 <input id="advTailCropDb" type="number" value="-90.0" min="-120" max="-60" step="0.1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
               <div>
-                <label for="advMaxOutLen" class="block text-slate-300/85 mb-1 leading-snug">Max. Output Len (Smp)</label>
+                <label for="advMaxOutLen" class="block text-slate-300/85 mb-1 leading-snug">Max Output Length</label>
                 <input id="advMaxOutLen" type="number" value="131072" min="128" max="131072" step="1024" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
             </div>
@@ -2459,24 +2474,24 @@
           <div class="lg-subcard p-3.5 h-full">
             <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-3">
               <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
-              <span class="font-mono text-[10px] uppercase tracking-wider text-emerald-300/80">Binaural Sim. &amp; LF Ext.</span>
+              <span class="font-mono text-[10px] uppercase tracking-wider text-emerald-300/80">Cutoffs &amp; LF Extension</span>
             </div>
             <div class="space-y-3">
               <div>
-                <label for="advCalibLowHz" class="block text-slate-300/85 mb-1 leading-snug">Calib. Low Cutoff (Hz)</label>
+                <label for="advCalibLowHz" class="block text-slate-300/85 mb-1 leading-snug">Low Cutoff (Hz)</label>
                 <input id="advCalibLowHz" type="number" value="10" min="1" max="500" step="1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
               <div>
-                <label for="advCalibHighHz" class="block text-slate-300/85 mb-1 leading-snug">Calib. High Cutoff (Hz)</label>
+                <label for="advCalibHighHz" class="block text-slate-300/85 mb-1 leading-snug">High Cutoff (Hz)</label>
                 <input id="advCalibHighHz" type="number" value="19500" min="5000" max="22050" step="100" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
               <div>
-                <label for="advCalibSmoothN" class="block text-slate-300/85 mb-1 leading-snug">Calib. Oct Smoothing (1/N)</label>
+                <label for="advCalibSmoothN" class="block text-slate-300/85 mb-1 leading-snug">Octave Smoothing (1/N)</label>
                 <input id="advCalibSmoothN" type="number" value="6" min="1" max="48" step="1" class="lg-input w-full px-2.5 py-1.5 text-right font-mono text-xs" />
               </div>
               <label class="flex items-center gap-2.5 cursor-pointer pt-0.5">
                 <input id="advZeroPhaseLfExt" type="checkbox" checked class="w-4 h-4 shrink-0 rounded accent-emerald-400" />
-                <span class="text-slate-200 leading-snug">Zero-Phase LF Ext.</span>
+                <span class="text-slate-200 leading-snug">Zero-Phase LF Extension</span>
               </label>
               <div>
                 <label class="block text-slate-300/85 mb-1 leading-snug">User LF Extension (.npy)</label>
@@ -2499,14 +2514,11 @@
         <div>
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-base sm:text-lg font-semibold text-white tracking-tight">
-              Interactive PEQ Filter Workbench (EffeTune 15-Filter-Per-Effect Architecture)
+              PEQ Workbench
             </h2>
-            <span class="lg-pill px-2.5 py-0.5 text-[11px] font-mono bg-purple-400/15 text-purple-200 border-purple-300/35">
-              Max 15 Bands / Effect Block
-            </span>
           </div>
           <p class="text-xs text-slate-300/80 mt-1">
-            Automatically groups <code class="text-purple-200">15Band PEQ</code> blocks under their parent <code class="text-purple-200">Section</code> headers with real-time per-band Frequency, Gain, Q, Filter Type, and Channel routing controls.
+            15-band blocks grouped by section — frequency, gain, Q, type and channel per band.
           </p>
         </div>
 
@@ -2522,10 +2534,10 @@
             </button>
           </div>
 
-          <button id="streamlineMainEqBtn" class="lg-btn lg-btn-emerald px-3.5 py-2 text-xs font-semibold" title="Smart Auto EQ: steers broad tonal balance toward the selected single-line speaker target while preserving narrow (Q > 3.0) and high-frequency (≥ 4 kHz) HpTF adjustments">
+          <button id="streamlineMainEqBtn" class="lg-btn lg-btn-emerald px-3.5 py-2 text-xs font-semibold" title="Match the target broadly; keep narrow (Q&gt;3) &amp; ≥4 kHz detail">
             Auto EQ
           </button>
-          <button id="consolidateMainEqBtn" class="lg-btn lg-btn-sky px-3.5 py-2 text-xs font-semibold" title="Reduce redundant Main Corrections filters and sort by frequency while preserving the exact same FR curve (both broad and high-Q details)">
+          <button id="consolidateMainEqBtn" class="lg-btn lg-btn-sky px-3.5 py-2 text-xs font-semibold" title="Merge redundant filters &amp; sort by frequency (same curve)">
             Simplify &amp; Sort EQ
           </button>
           <button id="addSectionBtn" class="lg-btn px-3.5 py-2 text-xs font-semibold text-slate-100">
@@ -2555,19 +2567,19 @@
               ITU-R BS.1534 MUSHRA
             </span>
             <span id="mushraStatusBadge" class="lg-pill px-2.5 py-0.5 text-[11px] font-mono text-slate-200">
-              Standby — Generate Variations to Begin
+              Ready to generate
             </span>
           </div>
           <h2 class="text-base sm:text-lg font-semibold text-white tracking-tight mt-2">
             MUSHRA Blind Listening Studio
           </h2>
           <p class="text-xs text-slate-300/80 mt-0.5">
-            Generates randomized, blind-labeled spectral variations of your EffeTune preset. Listen to each blind stimulus and rate it with its score slider.
+            Listen blind, then rate each stimulus 0–100.
           </p>
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
-          <select id="mushraAnchorMode" class="lg-input px-2.5 py-1.5 text-xs font-mono" title="Select MUSHRA Anchor type">
+          <select id="mushraAnchorMode" class="lg-input px-2.5 py-1.5 text-xs font-mono" title="Anchor type">
             <option value="lp3500">Anchor: ITU 3.5 kHz LP</option>
             <option value="lp7000">Anchor: 7.0 kHz LP</option>
             <option value="dry">Anchor: Un-EQ'd Dry</option>
@@ -2575,13 +2587,13 @@
           <button id="mushraGenerateBtn" class="lg-btn lg-btn-purple px-4 py-2 text-xs font-semibold">
             Generate &amp; Shuffle Variations
           </button>
-          <button id="mushraListenRefBtn" class="hidden lg-btn lg-btn-sky px-3.5 py-2 text-xs font-semibold" title="Audition the known Reference (unmodified preset)">
+          <button id="mushraListenRefBtn" class="hidden lg-btn lg-btn-sky px-3.5 py-2 text-xs font-semibold" title="Listen to the reference">
             Listen: REF
           </button>
           <button id="mushraRevealBtn" class="hidden lg-btn lg-btn-emerald px-4 py-2 text-xs font-semibold">
             Reveal &amp; Analyze
           </button>
-          <button id="mushraExitAuditionBtn" class="hidden lg-btn px-3 py-2 text-xs font-medium text-slate-200" title="Return live audio to your active Main Analyzer preset">
+          <button id="mushraExitAuditionBtn" class="hidden lg-btn px-3 py-2 text-xs font-medium text-slate-200" title="Back to the analyzer preset">
             Exit Audition
           </button>
         </div>
@@ -2595,30 +2607,30 @@
           <button type="button" id="mushraModeEqBtn" class="lg-btn lg-btn-sky px-3 py-1.5 text-xs font-semibold">EQ Variations</button>
           <button type="button" id="mushraModeBrirBtn" class="lg-btn px-3 py-1.5 text-xs font-semibold text-sky-200">Room / Listener Variations</button>
           <button type="button" id="mushraModeFactBtn" class="lg-btn px-3 py-1.5 text-xs font-semibold text-sky-200">EQ × Room/Listener</button>
-          <span id="mushraModeHint" class="text-[11px] text-slate-400/90">Varies the EffeTune preset · BRIR held constant (currently loaded).</span>
+          <span id="mushraModeHint" class="text-[11px] text-slate-400/90">Varies preset · BRIR fixed.</span>
         </div>
 
         <div id="mushraBrirConfig" class="hidden space-y-3">
           <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
-            <span class="font-mono uppercase tracking-wider text-slate-300/80 mr-1">Constants (held fixed)</span>
+            <span class="font-mono uppercase tracking-wider text-slate-300/80 mr-1">Fixed</span>
             <span id="mushraConstPreset" class="lg-pill px-2 py-0.5 font-mono text-sky-100/90 border-sky-300/30 bg-sky-400/10">Preset: —</span>
             <span id="mushraConstFixed" class="lg-pill px-2 py-0.5 font-mono text-sky-100/90 border-sky-300/30 bg-sky-400/10">Fixed combo: —</span>
             <span id="mushraConstSpeakers" class="lg-pill px-2 py-0.5 font-mono text-sky-100/90 border-sky-300/30 bg-sky-400/10">Speakers: —</span>
-            <span class="text-slate-400/80">Inherited from the ASH Synthesizer tab at draw/generate time.</span>
+            <span class="text-slate-400/80">From the ASH tab.</span>
           </div>
 
           <div class="flex flex-wrap items-center gap-2">
             <label class="text-[11px] font-mono uppercase tracking-wider text-slate-300/80" for="mushraFixedListenerSource">Fixed Listener</label>
-            <select id="mushraFixedListenerSource" class="lg-input px-2.5 py-1.5 text-xs font-mono" title="Listener held constant across stimuli (and used for the reference combo)">
+            <select id="mushraFixedListenerSource" class="lg-input px-2.5 py-1.5 text-xs font-mono" title="Listener kept fixed for all stimuli">
               <option value="current" selected>Current ASH-tab listener</option>
               <option value="file">Local SOFA file…</option>
             </select>
-            <label id="mushraFixedSofaWrap" class="hidden lg-btn px-3 py-1.5 text-xs font-semibold text-sky-100 cursor-pointer" title="Upload a local HRTF .sofa to use as the fixed listener (same format as the ASH tab User SOFA input)">
+            <label id="mushraFixedSofaWrap" class="hidden lg-btn px-3 py-1.5 text-xs font-semibold text-sky-100 cursor-pointer" title="Upload a .sofa to use as the fixed listener">
               <input id="mushraFixedSofaInput" type="file" accept=".sofa" class="hidden" />
               <span id="mushraFixedSofaLabel">+ Choose listener .sofa…</span>
             </label>
             <span id="mushraFixedSofaStatus" class="hidden text-[11px] font-mono text-slate-400/90"></span>
-            <label id="mushraIncludeSofaWrap" class="hidden items-center gap-1.5 text-[11px] text-slate-300/90 cursor-pointer" title="Also allow your local SOFA (panel picker or ASH-tab User SOFA) to be drawn as a variable listener candidate">
+            <label id="mushraIncludeSofaWrap" class="hidden items-center gap-1.5 text-[11px] text-slate-300/90 cursor-pointer" title="Include local .sofa in the random pool">
               <input id="mushraIncludeUserSofa" type="checkbox" class="accent-sky-400" />
               Include local SOFA as listener candidate
             </label>
@@ -2626,8 +2638,8 @@
 
           <div id="mushraFactConfig" class="hidden space-y-2">
             <div class="flex flex-wrap items-center gap-2">
-              <span class="text-[11px] font-mono uppercase tracking-wider text-slate-300/80">EQ Variants (also vary preset)</span>
-              <select id="mushraFactSampling" class="lg-input px-2.5 py-1.5 text-xs font-mono" title="How factorial stimuli are sampled from the preset × BRIR matrix">
+              <span class="text-[11px] font-mono uppercase tracking-wider text-slate-300/80">EQ variants</span>
+              <select id="mushraFactSampling" class="lg-input px-2.5 py-1.5 text-xs font-mono" title="How preset × BRIR combos are sampled">
                 <option value="cells" selected>Random cells of preset × BRIR matrix</option>
                 <option value="ofat">One-at-a-time (vary EQ, then vary BRIR)</option>
               </select>
@@ -2663,7 +2675,7 @@
               </select>
             </div>
             <div>
-              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1" for="mushraBrirCount">Stimuli (incl. REF + Anchor)</label>
+              <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1" for="mushraBrirCount">Stimuli</label>
               <select id="mushraBrirCount" class="lg-input w-full px-2.5 py-1.5 text-xs font-mono">
                 <option value="4">4</option>
                 <option value="6">6</option>
@@ -2676,7 +2688,7 @@
               <button type="button" id="mushraGenerateBrirBtn" class="lg-btn lg-btn-purple px-4 py-2 text-xs font-semibold flex-1">
                 Synthesize, Shuffle &amp; Generate
               </button>
-              <button type="button" id="mushraBrirCancelBtn" class="hidden lg-btn px-3 py-2 text-xs font-semibold text-rose-200" title="Cancel synthesis/LUFS prep (completed stimuli are kept only if generation finishes)">Cancel</button>
+              <button type="button" id="mushraBrirCancelBtn" class="hidden lg-btn px-3 py-2 text-xs font-semibold text-rose-200" title="Cancel">Cancel</button>
             </div>
           </div>
 
@@ -2690,9 +2702,9 @@
             <div>
               <label class="block text-[10px] uppercase tracking-wider text-slate-300/70 mb-1">Room RT60 Range (s)</label>
               <div class="flex items-center gap-1.5">
-                <input id="mushraRoomRt60Min" type="number" min="0" max="5" step="0.05" value="0" class="lg-input w-full px-2 py-1.5 text-xs font-mono" />
+                <input id="mushraRoomRt60Min" aria-label="Room RT60 minimum (seconds)" type="number" min="0" max="5" step="0.05" value="0" class="lg-input w-full px-2 py-1.5 text-xs font-mono" />
                 <span class="text-slate-400 text-xs">–</span>
-                <input id="mushraRoomRt60Max" type="number" min="0" max="5" step="0.05" value="3" class="lg-input w-full px-2 py-1.5 text-xs font-mono" />
+                <input id="mushraRoomRt60Max" aria-label="Room RT60 maximum (seconds)" type="number" min="0" max="5" step="0.05" value="3" class="lg-input w-full px-2 py-1.5 text-xs font-mono" />
               </div>
             </div>
             <div>
@@ -2711,19 +2723,19 @@
           </div>
 
           <div id="mushraFilesPool" class="hidden space-y-2">
-            <label class="lg-btn px-3.5 py-2 text-xs font-semibold text-sky-100 cursor-pointer inline-block" title="Each 4-channel BRIR WAV becomes one candidate stimulus; the currently loaded BRIR (if any) is the hidden reference">
+            <label class="lg-btn px-3.5 py-2 text-xs font-semibold text-sky-100 cursor-pointer inline-block" title="Each WAV = one candidate; loaded BRIR (if any) is the reference">
               <input id="mushraBrirFilesInput" type="file" accept=".wav,audio/wav" multiple class="hidden" />
               <span id="mushraBrirFilesLabel">+ Add BRIR WAV files…</span>
             </label>
-            <p class="text-[11px] text-slate-400/90">Each file is one candidate room/listener. Your currently loaded BRIR (if any) becomes the hidden reference; otherwise the first file is the reference. The preset above stays constant.</p>
+            <p class="text-[11px] text-slate-400/90">Loaded BRIR (if any) is the reference; otherwise the first file is. Preset stays fixed.</p>
           </div>
 
           <div>
             <div class="flex flex-wrap items-center gap-2 mb-1.5">
-              <span class="text-[11px] font-mono uppercase tracking-wider text-slate-300/80">Drawn Pool (pre-shuffle)</span>
-              <button type="button" id="mushraBrirDrawBtn" class="lg-btn px-2.5 py-1 text-[11px] font-semibold text-sky-200">Re-draw Random Pool</button>
-              <input id="mushraBrirSeed" type="text" placeholder="Seed (blank = random)" spellcheck="false" class="lg-input px-2 py-1 text-[11px] font-mono w-44" title="Same seed + same filters = same drawn pool and shuffle assignment" />
-              <span id="mushraBrirPoolNote" class="text-[11px] text-slate-400/80">Hidden reference + anchor are added on top of the drawn variable stimuli.</span>
+              <span class="text-[11px] font-mono uppercase tracking-wider text-slate-300/80">Pool</span>
+              <button type="button" id="mushraBrirDrawBtn" class="lg-btn px-2.5 py-1 text-[11px] font-semibold text-sky-200">Re-draw</button>
+              <input id="mushraBrirSeed" type="text" placeholder="Seed (blank = random)" spellcheck="false" class="lg-input px-2 py-1 text-[11px] font-mono w-44" title="Same seed = same pool &amp; shuffle" />
+              <span id="mushraBrirPoolNote" class="text-[11px] text-slate-400/80">REF + anchor added automatically.</span>
             </div>
             <div id="mushraBrirPoolPreview" class="text-[11px] font-mono text-slate-300/90 space-y-0.5 max-h-36 overflow-y-auto pr-1"></div>
           </div>
@@ -2747,7 +2759,7 @@
             </svg>
           </button>
           <select id="mushraTrackSelect" class="lg-input px-2.5 py-1.5 text-xs font-mono min-w-[160px] max-w-[260px]" title="Select active test track for MUSHRA listening">
-            <option value="-1">No Audio Track Loaded</option>
+            <option value="-1">No track loaded</option>
           </select>
         </div>
         <div class="flex items-center gap-2.5 min-w-0 flex-1">
@@ -2768,9 +2780,9 @@
 
       <!-- Empty / Ready & Pre-Render Progress Placeholder -->
       <div id="mushraEmptyState" class="lg-subcard p-7 text-center space-y-3 border-dashed border-white/15">
-        <p id="mushraEmptyTitle" class="text-sm font-semibold text-white">Ready to Generate MUSHRA Blind Variations</p>
+        <p id="mushraEmptyTitle" class="text-sm font-semibold text-white">Ready to generate</p>
         <p id="mushraEmptySub" class="text-xs text-slate-300/80 max-w-2xl mx-auto">
-          Load an audio track above (and optionally your EffeTune preset + compensated IEM FR + BRIR), then click <strong class="text-purple-200">Generate &amp; Shuffle Variations</strong>. All 13 profiles will be rendered and ITU-R BS.1770 LUFS-matched before the test begins.
+          Load a track (preset, IEM FR and BRIR are optional), then press <strong class="text-purple-200">Generate</strong>. Stimuli are loudness-matched (ITU-R BS.1770).
         </p>
         <div id="mushraPrepProgressWrap" class="hidden max-w-md mx-auto space-y-1.5 pt-1">
           <div class="w-full h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden">
@@ -2794,32 +2806,25 @@
         <p>
           <strong style="color: var(--text-primary);">ASH-Toolset</strong> by
           <a href="https://github.com/ShanonPearce/ASH-Toolset" target="_blank" rel="noopener">Shanon Pearce</a> —
-          the binaural synthesis in the studio above follows the upstream
-          <span class="font-mono">generate_integrated_brir</span> pipeline, with room/HRIR/EQ datasets fetched
-          from the pinned upstream commit <span class="font-mono">8e36665</span> (metadata v4.2.2).
+          synthesis follows upstream
+          <span class="font-mono">generate_integrated_brir</span> pipeline; datasets from pinned commit <span class="font-mono">8e36665</span> (v4.2.2).
         </p>
         <p>
-          <strong style="color: var(--text-primary);">SOFA</strong> — the Spatially Oriented Format for Acoustics and its
-          database at <a href="https://sofacoustics.org" target="_blank" rel="noopener">sofacoustics.org</a>, and all the
-          labs and researchers behind the HRTF collections served through the ASH catalog
-          (SADIE, THK, TU-Berlin, MIT KEMAR, MMHR and many more).
+          <strong style="color: var(--text-primary);">SOFA</strong> — Spatially Oriented Format for Acoustics (<a href="https://sofacoustics.org" target="_blank" rel="noopener">sofacoustics.org</a>) and the labs behind its HRTF collections (SADIE, THK, TU-Berlin, KEMAR, MMHR…).
         </p>
         <p>
-          <strong style="color: var(--text-primary);">EffeTune</strong> — the DSP chain and playback-kernel semantics
-          (IR preparation, PEQ/balance/crossfeed behaviour) mirrored by the analyzer and audio engine.
-          Listening-test methodology follows <strong style="color: var(--text-primary);">ITU-R BS.1534</strong> (MUSHRA),
-          with <strong style="color: var(--text-primary);">ITU-R BS.1770</strong> loudness matching.
+          <strong style="color: var(--text-primary);">EffeTune</strong> — DSP chain and playback behaviour mirrored here.
+          Method: <strong style="color: var(--text-primary);">ITU-R BS.1534</strong> (MUSHRA); loudness: <strong style="color: var(--text-primary);">ITU-R BS.1770</strong>.
         </p>
         <p>
           Speaker-target curves after <strong style="color: var(--text-primary);">Olive et al.</strong>,
           <strong style="color: var(--text-primary);">Floyd Toole</strong> and <strong style="color: var(--text-primary);">Harman</strong>,
-          in the B&amp;K 5128 compensated-IEM context.
+          for B&amp;K 5128 IEMs.
         </p>
         <p>
-          UI design, theming and wallpapers adapted from
+          UI adapted from
           <a href="https://github.com/palipeli/pubicStaticBlog" target="_blank" rel="noopener">palipeli/pubicStaticBlog</a>;
-          built with Tailwind CSS, the h5wasm SOFA/HDF5 parser and the VT323 typeface, with Equalizer APO
-          <span class="font-mono">.txt</span> format compatibility. MyBRIR itself lives at
+          built with Tailwind CSS, h5wasm and VT323. Code:
           <a href="https://github.com/palipeli/pubicBRIReq" target="_blank" rel="noopener">github.com/palipeli/pubicBRIReq</a>.
         </p>
         <p>Thanks to everyone who measured, published and shared the datasets, targets and code that make this possible.</p>
@@ -2848,7 +2853,7 @@
         <!-- Slide 1: welcome -->
         <section class="intro-slide" data-intro-slide aria-label="Welcome">
           <h2 id="introTitle">One graph for your whole chain</h2>
-          <p><strong style="color: var(--text-primary);">MyBRIR</strong> plots your compensated B&amp;K 5128 IEM response, EffeTune preset, APO overlay and 4-channel BRIR on a single graph — then plays back exactly what you see through the EffeTune DSP chain. A template track is already loaded, so press play to hear it.</p>
+          <p><strong style="color: var(--text-primary);">MyBRIR</strong> puts your IEM response, preset, APO and BRIR on one graph — and plays back what you see. A template track is loaded: press play.</p>
           <div class="intro-visual">
             <svg class="intro-svg" viewBox="0 0 560 190" role="img" aria-label="Animated frequency response curve over a speaker target with bounds band">
               <defs>
@@ -2882,13 +2887,13 @@
         <!-- Slide 2: load sources -->
         <section class="intro-slide" data-intro-slide aria-label="Load your files">
           <h2>Load up to four sources</h2>
-          <p>Each slot is independent — upload, drag &amp; drop or paste, and remove any source without disturbing the others. The header chips always show what is loaded.</p>
+          <p>Each slot works on its own — upload, drop, paste or remove, any time.</p>
           <div class="intro-visual">
             <div class="intro-src-grid">
               <div class="intro-src" style="--d: 0.15s;"><span class="intro-src-num">1</span><div class="intro-src-name">IEM FR</div><div class="intro-src-sub">Compensated B&amp;K 5128 measurement file</div></div>
               <div class="intro-src" style="--d: 0.45s;"><span class="intro-src-num">2</span><div class="intro-src-name">EffeTune Preset</div><div class="intro-src-sub">.effetune_preset — volume, IR reverb, PEQs, balance</div></div>
               <div class="intro-src" style="--d: 0.75s;"><span class="intro-src-num">3</span><div class="intro-src-name">4ch BRIR</div><div class="intro-src-sub">True-stereo WAV (LL, LR, RL, RR)</div></div>
-              <div class="intro-src" style="--d: 1.05s;"><span class="intro-src-num">4</span><div class="intro-src-name">APO Overlay</div><div class="intro-src-sub">Equalizer APO .txt filters layered on top</div></div>
+              <div class="intro-src" style="--d: 1.05s;"><span class="intro-src-num">4</span><div class="intro-src-name">APO Overlay</div><div class="intro-src-sub">Equalizer APO .txt</div></div>
             </div>
           </div>
         </section>
@@ -2896,7 +2901,7 @@
         <!-- Slide 3: read the graph -->
         <section class="intro-slide" data-intro-slide aria-label="Read the graph">
           <h2>Read the response</h2>
-          <p>The dashed curve is your selected speaker target (default: Olive et al., All Listeners), with a shaded ±2.5 dB bounds band. Zoom, pan and hover for details — or drag on the graph to draw EQ corrections. Y-span, smoothing and calibration live in the <strong style="color: var(--text-primary);">Display</strong> popover.</p>
+          <p>Dashed: your speaker target (default Olive et al.), shaded ±2.5 dB. Drag to draw EQ. Y-span, smoothing and calibration are under <strong style="color: var(--text-primary);">Display</strong>.</p>
           <div class="intro-visual">
             <svg class="intro-svg" viewBox="0 0 560 190" role="img" aria-label="Animated graph with frequency bands, target curve and bounds">
               <defs>
@@ -2932,7 +2937,7 @@
         <!-- Slide 4: playback tuning -->
         <section class="intro-slide" data-intro-slide aria-label="Tune playback">
           <h2>Tune the playback</h2>
-          <p>Three popovers in the graph toolbar shape what you hear: <strong style="color: var(--text-primary);">Display</strong> (Y-span, smoothing, calibration), <strong style="color: var(--text-primary);">SUM Config</strong> (BRIR channel-sum mode) and <strong style="color: var(--text-primary);">Effetune</strong> (Volume, Tilt, Crossfeed, Stereo Blend, Balance) — applied with the same kernel semantics as upstream EffeTune.</p>
+          <p><strong style="color: var(--text-primary);">Display</strong>, <strong style="color: var(--text-primary);">SUM Config</strong> and <strong style="color: var(--text-primary);">Effetune</strong> shape playback: view settings, BRIR summing, and Volume / Tilt / Crossfeed / Blend / Balance.</p>
           <div class="intro-visual">
             <div class="intro-pop-grid">
               <div class="intro-pop" style="--d: 0.15s;"><div class="intro-pop-title">Display</div><div class="intro-skel" style="width: 82%;"></div><div class="intro-skel" style="width: 58%;"></div><div class="intro-skel" style="width: 70%; margin-bottom: 0;"></div></div>
@@ -2948,7 +2953,7 @@
         <!-- Slide 5: binaural studio -->
         <section class="intro-slide" data-intro-slide aria-label="Binaural studio">
           <h2>Synthesize a BRIR</h2>
-          <p>The <strong style="color: var(--text-primary);">Binaural studio</strong> in the graph sidebar follows the upstream ASH-Toolset pipeline: pick from 199 acoustic spaces and the listener catalog (or load your own .sofa), hit <strong style="color: var(--text-primary);">Generate IR</strong>, and the 4ch BRIR loads straight into the analyzer. Datasets download once and are cached locally.</p>
+          <p>In the <strong style="color: var(--text-primary);">Binaural studio</strong>, pick a space and listener (or your own .sofa), press <strong style="color: var(--text-primary);">Generate IR</strong> — the BRIR loads into the analyzer. Data caches after the first download.</p>
           <div class="intro-visual">
             <div class="intro-selectpill"><span>AS-043 — Listening Room, 3W (RT60 ~0.38s)</span><span aria-hidden="true">⌄</span></div>
             <div class="intro-genbtn"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v3m0 12v3m9-9h-3M6 12H3m14.5-6.5-2 2m-7 7-2 2m11 0-2-2m-7-7-2-2"/></svg>Generate IR</div>
@@ -2960,7 +2965,7 @@
         <!-- Slide 6: export + MUSHRA -->
         <section class="intro-slide" data-intro-slide aria-label="Export and MUSHRA">
           <h2>Export — and test blind</h2>
-          <p>Export your EffeTune preset, APO filters, graph PNG/CSV or the 4ch IR from the tab bar. Then open the <strong style="color: var(--text-primary);">MUSHRA</strong> tab: generate loudness-matched blind variations, rate each stimulus 0–100, and <strong style="color: var(--text-primary);">Reveal &amp; Analyze</strong> to rank them.</p>
+          <p>Export the preset, APO, graph or IR from the tab bar. In <strong style="color: var(--text-primary);">MUSHRA</strong>: rate blind stimuli 0–100, then <strong style="color: var(--text-primary);">Reveal &amp; Analyze</strong>.</p>
           <div class="intro-visual">
             <div class="flex flex-wrap items-center gap-2">
               <span class="intro-chip" style="--d: 0.15s;">Preset</span>
@@ -3011,28 +3016,28 @@
       09 main corrections | 10 graph interaction | 11 export handlers | 12-13 audio engine/controls
       14-15 MUSHRA studio | 16-17 ASH toolset
   -->
-  <script src="js/01-targets-and-state.js?v=20261213-43"></script>
-  <script src="js/02-dsp-utilities.js?v=20261213-43"></script>
-  <script src="js/03-brir-fft-and-parsers.js?v=20261213-43"></script>
-  <script src="js/04-calculation-engine.js?v=20261213-43"></script>
-  <script src="js/05-pipeline-rendering.js?v=20261213-43"></script>
-  <script src="js/06-peq-workbench.js?v=20261213-43"></script>
-  <script src="js/07-graph-rendering.js?v=20261213-43"></script>
-  <script src="js/08-ui-wiring.js?v=20261213-43"></script>
-  <script src="js/09-main-corrections.js?v=20261213-43"></script>
-  <script src="js/10-graph-interaction.js?v=20261213-43"></script>
-  <script src="js/11-export-handlers.js?v=20261213-43"></script>
-  <script src="js/12-audio-engine.js?v=20261213-43"></script>
-  <script src="js/13-audio-controls.js?v=20261213-43"></script>
-  <script src="js/14-mushra-loudness-and-generation.js?v=20261213-43"></script>
-  <script src="js/15-mushra-audition.js?v=20261213-43"></script>
-  <script src="js/16a-ash-catalog.js?v=20261213-43"></script>
-  <script src="js/16-ash-toolset.js?v=20261213-43"></script>
-  <script src="js/17-ash-synthesis.js?v=20261213-43"></script>
-  <script src="js/23-ash-worker-pool.js?v=20261213-43"></script>
-  <script src="js/18-ui-tabs.js?v=20261213-43"></script>
-  <script src="js/19-theme.js?v=20261213-43"></script>
-  <script src="js/20-undo-redo.js?v=20261213-43"></script>
-  <script src="js/21-intro-screen.js?v=20261213-43"></script>
+  <script src="js/01-targets-and-state.js?v=20261216-3"></script>
+  <script src="js/02-dsp-utilities.js?v=20261216-3"></script>
+  <script src="js/03-brir-fft-and-parsers.js?v=20261216-3"></script>
+  <script src="js/04-calculation-engine.js?v=20261216-3"></script>
+  <script src="js/05-pipeline-rendering.js?v=20261216-3"></script>
+  <script src="js/06-peq-workbench.js?v=20261216-3"></script>
+  <script src="js/07-graph-rendering.js?v=20261216-3"></script>
+  <script src="js/08-ui-wiring.js?v=20261216-3"></script>
+  <script src="js/09-main-corrections.js?v=20261216-3"></script>
+  <script src="js/10-graph-interaction.js?v=20261216-3"></script>
+  <script src="js/11-export-handlers.js?v=20261216-3"></script>
+  <script src="js/12-audio-engine.js?v=20261216-3"></script>
+  <script src="js/13-audio-controls.js?v=20261216-3"></script>
+  <script src="js/14-mushra-loudness-and-generation.js?v=20261216-3"></script>
+  <script src="js/15-mushra-audition.js?v=20261216-3"></script>
+  <script src="js/16a-ash-catalog.js?v=20261216-3"></script>
+  <script src="js/16-ash-toolset.js?v=20261216-3"></script>
+  <script src="js/17-ash-synthesis.js?v=20261216-3"></script>
+  <script src="js/23-ash-worker-pool.js?v=20261216-3"></script>
+  <script src="js/18-ui-tabs.js?v=20261216-3"></script>
+  <script src="js/19-theme.js?v=20261216-3"></script>
+  <script src="js/20-undo-redo.js?v=20261216-3"></script>
+  <script src="js/21-intro-screen.js?v=20261216-3"></script>
 </body>
 </html>

@@ -137,6 +137,7 @@
           workerSession: workerSession && !workerSession.failed ? workerSession : null,
           onProgress: async (frac, label) => { await updateProg(8 + frac * 16, label); }
         });
+        if (built.workerSession) workerSession = built.workerSession;
         const grid = built.grid; // [25 elev][72 azim] {L,R} 256 smp @44100
 
         // Direct gain (GUI %.1f rounding, then generation round 2dp, clamp +-10 dB)
@@ -610,7 +611,7 @@
         const elapsedSec = ((performance.now() - tStart) / 1000).toFixed(2);
         await updateProg(100, `Complete: ${room.name} (${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz)`);
         if (timerTxt) timerTxt.textContent = `${elapsedSec}s (100%)`;
-        showToast(`Synthesized 4ch True-Stereo BRIR in ${elapsedSec}s (${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz).`, "success");
+        showToast(`BRIR ready: ${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz (${elapsedSec}s).`, "success");
       } catch (err) {
         console.error("ASH synthesis failed:", err);
         showToast(`ASH synthesis failed: ${err.message || err}`, "error");

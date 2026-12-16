@@ -28,7 +28,7 @@
       }
       if (mushraSel) {
         if (tracks.length === 0) {
-          mushraSel.innerHTML = `<option value="-1">No Audio Track Loaded</option>`;
+          mushraSel.innerHTML = `<option value="-1">No track loaded</option>`;
         } else {
           mushraSel.innerHTML = tracks.map((t, i) => `<option value="${i}" ${i === audioEngine.activeTrackIdx ? "selected" : ""}>Track ${i + 1}/${tracks.length}: ${t.name}</option>`).join("");
         }
@@ -154,7 +154,7 @@
       audioEngine.objectUrl = null;
       audioEngine.trackLoaded = false;
       state.liveFftActive = false;
-      document.getElementById("audioTrackName").textContent = "No Audio Track Loaded — Upload or Drop Audio Here";
+      document.getElementById("audioTrackName").textContent = "No track loaded";
       document.getElementById("unloadAudioBtn").classList.add("hidden");
       document.getElementById("audioScrubber").disabled = true;
       document.getElementById("audioScrubber").value = "0";
@@ -400,4 +400,15 @@
     window.addEventListener("load", () => {
       requestAnimationFrame(() => syncAllSegmentedThumbs());
     });
+
+    // Resync on any geometry change of a segmented container: popover
+    // show/hide, late Tailwind class generation, font swap. The thumb is
+    // absolutely positioned, so syncing cannot retrigger the observer.
+    if (typeof ResizeObserver === "function") {
+      const segObserver = new ResizeObserver(() => syncAllSegmentedThumbs());
+      document.querySelectorAll(".lg-segmented").forEach((el) => segObserver.observe(el));
+    }
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => syncAllSegmentedThumbs()).catch(() => {});
+    }
 

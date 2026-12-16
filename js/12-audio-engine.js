@@ -522,8 +522,8 @@
         liveWetGain,
         liveDryGain,
         summaryText: summaryParts.length > 0
-          ? `Live DSP Chain: ${summaryParts.join(" → ")}`
-          : "Live DSP: Unity Pass-Through (0.0 dB)"
+          ? `Live DSP: ${summaryParts.join(" → ")}`
+          : "Live DSP: flat (0.0 dB)"
       };
     }
 

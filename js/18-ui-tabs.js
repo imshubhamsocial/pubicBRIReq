@@ -87,6 +87,11 @@
             if (pr.bottom > window.innerHeight - 8) {
               pop.style.top = Math.max(8, window.innerHeight - pr.height - 8) + "px";
             }
+            // Segmented thumbs hosted in popovers measure 0 while hidden;
+            // resync now that layout is available.
+            requestAnimationFrame(() => {
+              if (typeof syncAllSegmentedThumbs === "function") syncAllSegmentedThumbs();
+            });
           } else if (scrollLocked) {
             document.documentElement.style.overflow = prevOverflow;
             document.documentElement.style.paddingRight = prevPaddingRight;
@@ -184,9 +189,14 @@
       const tabButtons = Array.from(document.querySelectorAll("[data-ui-tab-btn]"));
       const panels = Array.from(document.querySelectorAll("[data-ui-tab-panel]"));
 
+      const tabScrollY = { analyze: 0, mushra: 0 };
       function activateTab(id, focusBtn = false) {
         if (TAB_MIGRATE[id]) id = TAB_MIGRATE[id];
         if (!TAB_IDS.includes(id)) id = "analyze";
+        const prevBtn = tabButtons.find((b) => b.getAttribute("aria-selected") === "true");
+        const prevId = prevBtn ? prevBtn.getAttribute("data-ui-tab-btn") : null;
+        const switched = prevId && prevId !== id && TAB_IDS.includes(prevId);
+        if (switched) tabScrollY[prevId] = window.scrollY;
         for (const btn of tabButtons) {
           const on = btn.getAttribute("data-ui-tab-btn") === id;
           btn.setAttribute("aria-selected", on ? "true" : "false");
@@ -197,7 +207,16 @@
           panel.hidden = panel.getAttribute("data-ui-tab-panel") !== id;
         }
         try { localStorage.setItem(LS_KEY, id); } catch (_) {}
-        if (id === "analyze") {
+        if (switched) {
+          // Restore the incoming tab's saved scroll offset (0 = top on first
+          // visit). Queued before chip-click scrollIntoView rAFs, which are
+          // enqueued after activateTab returns and therefore still win.
+          const restoreY = tabScrollY[id] || 0;
+          requestAnimationFrame(() => {
+            window.scrollTo(0, restoreY);
+            if (id === "analyze" && typeof renderCanvas === "function") renderCanvas();
+          });
+        } else if (id === "analyze") {
           // Canvas was sized at min-clamp while hidden; redraw at true size.
           requestAnimationFrame(() => {
             if (typeof renderCanvas === "function") renderCanvas();

@@ -28,8 +28,10 @@
     function setSmoothingOctaves(oct) {
       state.smoothOctaves = Math.max(0, Math.min(2.5, oct));
       document.getElementById("smoothSlider").value = String(state.smoothOctaves);
-      const label = state.smoothOctaves <= 1e-5 ? "Off (Raw)" : `${state.smoothOctaves.toFixed(2)} oct`;
-      document.getElementById("smoothBadge").textContent = label;
+      const label = state.smoothOctaves <= 1e-5 ? "Off" : `${state.smoothOctaves.toFixed(2)} oct`;
+      const pill = Array.from(document.querySelectorAll(".smooth-pill")).find((b) => Math.abs(parseFloat(b.dataset.oct) - state.smoothOctaves) < 0.005);
+      const pillLabel = pill ? pill.textContent.trim() : "";
+      document.getElementById("smoothBadge").textContent = pillLabel ? (pillLabel.includes("oct") || pillLabel === "Off" ? pillLabel : `${pillLabel} oct`) : label;
       document.getElementById("smoothSliderVal").textContent = label;
 
       document.querySelectorAll(".smooth-pill").forEach((btn) => {
@@ -74,7 +76,7 @@
       state.iemPointsL = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemPointsR = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemLoaded = false;
-      state.iemLabel = "None Loaded (0.0 dB Unity)";
+      state.iemLabel = "None loaded";
       syncSlotCardVisuals();
       recalculateAll();
       showToast("Unloaded IEM FR (reset to 0.0 dB unity).", "info");
@@ -187,7 +189,7 @@
       state.iemPointsL = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemPointsR = [...UNITY_PASS_THROUGH_BASELINE];
       state.iemLoaded = false;
-      state.iemLabel = "None Loaded (0.0 dB Unity)";
+      state.iemLabel = "None loaded";
       state.preset = null;
       state.presetFileName = "";
       state.brirLoaded = false;
@@ -219,16 +221,16 @@
       ta.value = "";
 
       if (mode === "iem") {
-        title.textContent = "Paste Compensated B&K 5128 IEM Frequency Response";
-        sub.textContent = "Accepts 2-column (Freq Hz, dB) or 3-column (Freq Hz, Left dB, Right dB) text from Squiglink / AutoEQ / REW.";
+        title.textContent = "Paste IEM response";
+        sub.textContent = "2 columns (freq, dB) or 3 columns (freq, L, R) — e.g. Squiglink, AutoEQ, REW.";
         chRow.classList.remove("hidden");
       } else if (mode === "preset") {
-        title.textContent = "Paste EffeTune Preset JSON (.effetune_preset)";
-        sub.textContent = "Paste raw JSON containing the EffeTune 'pipeline' array.";
+        title.textContent = "Paste EffeTune preset";
+        sub.textContent = "JSON with a 'pipeline' array.";
         chRow.classList.add("hidden");
       } else {
-        title.textContent = "Paste Equalizer APO Configuration (.txt)";
-        sub.textContent = "Accepts Preamp, Channel (L/R/ALL), and Filter ON/OFF PK/LS/HS/LP/HP/NO lines.";
+        title.textContent = "Paste APO .txt";
+        sub.textContent = "Preamp, Channel and Filter lines (Equalizer APO format).";
         chRow.classList.add("hidden");
       }
       modal.classList.remove("hidden");

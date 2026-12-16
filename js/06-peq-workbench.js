@@ -39,8 +39,8 @@
       if (!state.preset || !Array.isArray(state.preset.pipeline)) {
         effeContainer.innerHTML = `
           <div class="lg-subcard p-8 text-center space-y-2 border-dashed border-white/15">
-            <p class="text-sm font-semibold text-white">No EffeTune Preset or 15-Band PEQ Blocks Loaded</p>
-            <p class="text-xs text-slate-300/80">Upload a <code class="text-purple-200">.effetune_preset</code> file above or click <span class="text-purple-200 font-semibold">+ Add 15-Band PEQ</span> to start building a custom 15-band EQ block.</p>
+            <p class="text-sm font-semibold text-white">No preset loaded</p>
+            <p class="text-xs text-slate-300/80">Upload a <code class="text-purple-200">.effetune_preset</code> above, or add a 15-band PEQ to start.</p>
           </div>
         `;
       } else {
@@ -217,7 +217,7 @@
         </div>
         ${
           apo.filters.length === 0
-            ? `<div class="lg-subcard p-6 text-center text-xs text-slate-300/80 border-dashed border-white/15">No Equalizer APO filters loaded. Upload or paste an APO <code class="text-amber-200">.txt</code> file above or click <strong class="text-amber-200">+ Add APO Filter</strong>.</div>`
+            ? `<div class="lg-subcard p-6 text-center text-xs text-slate-300/80 border-dashed border-white/15">No APO filters. Upload a <code class="text-amber-200">.txt</code> above or click <strong class="text-amber-200">+ Add APO Filter</strong>.</div>`
             : `<div class="lg-subcard overflow-x-auto">
                 <table class="w-full text-left border-collapse text-xs">
                   <thead>

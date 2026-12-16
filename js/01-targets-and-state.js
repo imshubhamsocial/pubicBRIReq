@@ -207,7 +207,7 @@
       iemPointsL: [...UNITY_PASS_THROUGH_BASELINE],
       iemPointsR: [...UNITY_PASS_THROUGH_BASELINE],
       iemLoaded: false,
-      iemLabel: "None Loaded (0.0 dB Unity)",
+      iemLabel: "None loaded",
       speakerTargetId: "olive_all",
       anchorMode: "independent", // "independent" (Match L/R default) | "linked" | "raw"
       offsetTrimDb: 0.0,

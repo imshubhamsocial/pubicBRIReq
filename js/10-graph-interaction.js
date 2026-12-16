@@ -131,7 +131,7 @@
         panBtn.className = "lg-seg-btn px-3 py-1 text-xs font-medium text-slate-300 hover:text-white";
         syncSegmentedThumb("toolModeSeg", eqBtn, "purple");
         frCanvas.style.cursor = "crosshair";
-        helpPill.innerHTML = "<span>Click+Drag: Create/Edit EQ</span><span>•</span><span>R-Click Dot: Type</span><span>•</span><span>Drag/Hover+Wheel: Q</span><span>•</span><span>Right/Alt-Drag: Pan</span>";
+        helpPill.innerHTML = "<span>Drag: draw EQ</span><span>•</span><span>Right-click dot: type</span><span>•</span><span>Wheel: Q</span><span>•</span><span>Right-drag: pan</span>";
       } else {
         panBtn.className = "lg-seg-btn px-3 py-1 text-xs font-semibold text-white";
         eqBtn.className = "lg-seg-btn px-3 py-1 text-xs font-medium text-slate-300 hover:text-white";

@@ -377,6 +377,7 @@ async function buildAshHrirGridDatasetWorker(src, opts, session) {
     return grid;
   };
 
+  if (opts.onProgress) await opts.onProgress(0, "Stage 1/6: starting workers & loading HRIR dataset...");
   await session.initSofa(src, opts);
   const built = await session.buildRows((frac, label) => {
     if (opts.onProgress) return opts.onProgress(frac, label);
@@ -450,3 +451,16 @@ async function buildAshHrirGridDatasetWorker(src, opts, session) {
   };
   return { grid, positions, nearestIndices, ctf };
 }
+
+// Pre-warm the pool on idle after load: spawn workers and round-trip a ping
+// so importScripts + JIT happen before the first synthesis instead of on
+// its critical path (empty HTTP cache / incognito first Generate).
+function prewarmAshWorkers() {
+  try {
+    if (typeof Worker === "undefined") return;
+    const recs = ensureAshWorkerRecords();
+    for (const rec of recs) ashWorkerCall(rec, { type: "ping" }).catch(() => {});
+  } catch (_) {}
+}
+if (typeof requestIdleCallback === "function") requestIdleCallback(() => prewarmAshWorkers(), { timeout: 4000 });
+else setTimeout(prewarmAshWorkers, 1000);

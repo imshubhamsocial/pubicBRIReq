@@ -72,7 +72,19 @@
     // Single fetch path for all ASH datasets: IndexedDB cache (pinned URLs are
     // immutable), then direct, then configured CORS proxies. Throws on failure
     // so synthesis fails closed instead of silently dropping a dataset.
+    const ashFetchInflight = new Map();
     async function fetchAshArrayBuffer(url, opts = {}) {
+      // Dedupe concurrent fetches (startup auto-load vs Generate) so a cold
+      // dataset downloads once, not twice in parallel.
+      const key = opts.cache === false ? `${url}|nocache` : url;
+      const pending = ashFetchInflight.get(key);
+      if (pending) return pending;
+      const p = fetchAshArrayBufferUncached(url, opts);
+      ashFetchInflight.set(key, p);
+      try { return await p; } finally { if (ashFetchInflight.get(key) === p) ashFetchInflight.delete(key); }
+    }
+
+    async function fetchAshArrayBufferUncached(url, opts = {}) {
       const useCache = opts.cache !== false;
       if (useCache) {
         const hit = await ashCacheGet(url);
@@ -83,7 +95,9 @@
         const res = await fetch(url);
         if (res.ok) {
           const buf = await res.arrayBuffer();
-          if (useCache) await ashCachePut(url, buf);
+          // Cache write off the critical path: a slow IDB put of a large
+          // dataset must not stall the fetch/synthesis that needs the bytes.
+          if (useCache) ashCachePut(url, buf).catch(() => {});
           return { buf, viaProxy: false, fromCache: false };
         }
         lastErr = new Error(`HTTP ${res.status} fetching ${url}`);
@@ -94,7 +108,7 @@
           const res = await fetch(purl);
           if (res.ok) {
             const buf = await res.arrayBuffer();
-            if (useCache) await ashCachePut(url, buf);
+            if (useCache) ashCachePut(url, buf).catch(() => {});
             return { buf, viaProxy: true, fromCache: false };
           }
           lastErr = new Error(`HTTP ${res.status} via proxy for ${url}`);
@@ -687,7 +701,7 @@
           const totalListeners = datasets.dummy.reduce((s, d) => s + d.listeners.length, 0) + datasets.human.reduce((s, d) => s + d.listeners.length, 0);
           const ver = ashState.metadata?.version ? `v${ashState.metadata.version}` : "latest";
           badge.textContent = `Synced ASH-Toolset ${ver} (${ashState.spaces.length} spaces, ${totalListeners} SOFA/HRIRs)`;
-          showToast(`Synced ASH-Toolset ${ver} (${ashState.spaces.length} rooms, ${totalListeners} listeners).`, "success");
+          showToast(`Catalog synced (${ashState.spaces.length} rooms, ${totalListeners} listeners).`, "success");
         } catch (err) {
           console.warn("ASH catalog fetch error:", err);
           ashState.spaces = [...ASH_CURATED_SPACES];
@@ -696,7 +710,7 @@
           populateAshSpaceSelect();
           populateAshDatasetSelect();
           const totalListeners = ASH_CURATED_DATASETS.dummy.reduce((s, d) => s + d.listeners.length, 0) + ASH_CURATED_DATASETS.human.reduce((s, d) => s + d.listeners.length, 0);
-          badge.textContent = `Built-in ASH-Toolset v4.2.2 (${ashState.spaces.length} spaces, ${totalListeners} SOFA/HRIRs)`;
+          badge.textContent = `Saved catalog (v4.2.2): ${ashState.spaces.length} spaces, ${totalListeners} listeners`;
         } finally {
           ashState.catalogPromise = null;
         }
@@ -880,10 +894,10 @@
           const tag = cand.kind === "npy" ? "NPY" : "SOFA";
           pill.textContent = `${tag} Loaded (${sofa.irLen} smp)`;
           const prov = cand.kind === "npy"
-            ? (ASH_GDRIVE_HIGH_IDS.has(listener.id) ? "precompiled (upstream gdrive-high path)" : "precompiled repo NPY — deviation from fresh upstream SOFA build")
-            : "SOFA fresh build (upstream GUI-cold path)";
+            ? (ASH_GDRIVE_HIGH_IDS.has(listener.id) ? "precompiled NPY (gdrive-high)" : "precompiled NPY")
+            : "SOFA build";
           metaBox.textContent = `${tag} Loaded: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz | ${prov}${sofa.loadedViaProxy ? " via CORS proxy" : ""}${listener.flipPolarity ? " | polarity flipped" : ""}`;
-          showToast(`Fetched & parsed ${tag} listener: ${listener.name}`, "success");
+          showToast(`Loaded listener: ${listener.name}`, "success");
           return;
         } catch (err) {
           lastErr = err;
@@ -1858,6 +1872,28 @@
           return await buildAshHrirGridDatasetWorker(src, opts, opts.workerSession);
         } catch (err) {
           opts.workerSession.fail(err);
+          // One retry with a fresh session before the main-thread fallback:
+          // cold-cache worker start/import failures are usually transient,
+          // and the fallback is ~10x slower at Stage 2.
+          try { if (opts.onProgress) await opts.onProgress(0.02, "Stage 1/6: workers failed to start — retrying..."); } catch (_) {}
+          // Terminate the failed pool explicitly: sibling workers may not
+          // have fired onerror yet, and ensureAshWorkerRecords would
+          // otherwise hand the retry session zombie workers.
+          try { for (const rec of opts.workerSession.recs || []) { rec.failed = true; try { rec.w.terminate(); } catch (_) {} } } catch (_) {}
+          let retrySession = null;
+          try { retrySession = typeof createAshWorkerSession === "function" ? createAshWorkerSession() : null; } catch (_) {}
+          if (retrySession && !retrySession.failed) {
+            try {
+              const res = await buildAshHrirGridDatasetWorker(src, opts, retrySession);
+              // Let the caller continue later stages on the retry session
+              // instead of the failed one it originally created.
+              res.workerSession = retrySession;
+              return res;
+            } catch (err2) {
+              retrySession.fail(err2);
+            }
+          }
+          try { if (opts.onProgress) await opts.onProgress(0.02, "Stage 1/6: workers unavailable — using main thread (slower)..."); } catch (_) {}
         }
       }
       const dirFix = ashDirFixFromUi(opts.dirFixUi);

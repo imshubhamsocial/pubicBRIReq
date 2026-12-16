@@ -264,7 +264,7 @@
         mushraState.lufsTrackName = track.name;
         if (badgeEl) {
           const audLabel = mushraState.auditionKey === "REF" ? "REF" : `Stimulus ${mushraState.auditionKey || "REF"}`;
-          badgeEl.textContent = `Blind Test Active — Auditioning ${audLabel} | ITU-R BS.1770 Matched (${mushraState.refLufs.toFixed(1)} LUFS)`;
+          badgeEl.textContent = `Blind test — ${audLabel} · ITU-R BS.1770 (${mushraState.refLufs.toFixed(1)} LUFS)`;
         }
         if (audioEngine.ctx) await rebuildAudioDspChain();
         if (mushraState.revealed) revealAndAnalyzeMushra();
@@ -274,7 +274,7 @@
       mushraState.lufsMatching = true;
       mushraState.lufsMatched = false;
       if (badgeEl) {
-        badgeEl.textContent = `Measuring Integrated LUFS (ITU-R BS.1770) on "${track.name}"...`;
+        badgeEl.textContent = `Measuring LUFS (ITU-R BS.1770) on "${track.name}"...`;
       }
 
       try {
@@ -283,7 +283,7 @@
 
         const totalSteps = 1 + mushraState.stimuli.length;
         if (onProgress) onProgress(0, totalSteps, "REF");
-        if (badgeEl) badgeEl.textContent = `LUFS Matching (ITU-R BS.1770): 1/${totalSteps} (REF)...`;
+        if (badgeEl) badgeEl.textContent = `Matching loudness (ITU-R BS.1770): 1/${totalSteps} (REF)...`;
         const refRes = await renderPresetAndMeasureLufs(decoded, mushraState.referencePreset, mushraState.mode === "eq" ? null : mushraState.referenceBrir);
         if (seq !== mushraState.lufsMatchSeq) return false;
         const refLufs = refRes.lufs;
@@ -298,7 +298,7 @@
         const batchSize = Math.max(1, Math.min(4, Math.floor((256 * 1024 * 1024) / bytesPerRender)));
         for (let start = 0; start < mushraState.stimuli.length; start += batchSize) {
           const batch = mushraState.stimuli.slice(start, start + batchSize);
-          if (badgeEl) badgeEl.textContent = `LUFS Matching (ITU-R BS.1770): ${start + 2}/${totalSteps} (${batch[0].key})...`;
+          if (badgeEl) badgeEl.textContent = `Matching loudness (ITU-R BS.1770): ${start + 2}/${totalSteps} (${batch[0].key})...`;
           const results = await Promise.all(batch.map((s) => renderPresetAndMeasureLufs(decoded, s.preset, s.brirRef || null)));
           if (seq !== mushraState.lufsMatchSeq) return false;
 
@@ -336,7 +336,7 @@
         mushraState.lufsTrackName = track.name;
         if (badgeEl) {
           const audLabel = mushraState.auditionKey === "REF" ? "REF" : `Stimulus ${mushraState.auditionKey || "REF"}`;
-          badgeEl.textContent = `Blind Test Active — Auditioning ${audLabel} | ITU-R BS.1770 Matched (${refLufs.toFixed(1)} LUFS)`;
+          badgeEl.textContent = `Blind test — ${audLabel} · ITU-R BS.1770 (${refLufs.toFixed(1)} LUFS)`;
         }
 
         if (audioEngine.ctx) await rebuildAudioDspChain();
@@ -654,7 +654,7 @@
 
     async function generateMushraVariations() {
       if (!audioEngine.trackLoaded || audioEngine.activeTrackIdx < 0) {
-        showToast("Load an audio test track first so all stimuli can be ITU-R BS.1770 LUFS-matched before starting.", "warn");
+        showToast("Load a test track first — stimuli are matched to ITU-R BS.1770.", "warn");
         return;
       }
       if (mushraState.lufsMatching) return;
@@ -751,17 +751,17 @@
       document.getElementById("mushraListenRefBtn").classList.add("hidden");
       document.getElementById("mushraRevealBtn").classList.add("hidden");
       document.getElementById("mushraExitAuditionBtn").classList.add("hidden");
-      emptyTitle.textContent = "Rendering & Loudness-Matching All MUSHRA Stimuli...";
-      emptySub.textContent = "Computing ITU-R BS.1770 integrated LUFS and caching equalized tracks before the blind test begins.";
+      emptyTitle.textContent = "Rendering & matching loudness...";
+      emptySub.textContent = "Measuring ITU-R BS.1770 LUFS and caching tracks — the test starts when this finishes.";
       progWrap.classList.remove("hidden");
       progBar.style.width = "0%";
-      progText.textContent = "0 / 13 profiles rendered & matched";
+      progText.textContent = "0/13 rendered";
 
       const ok = await loudnessMatchMushraStimuli((done, total, label) => {
         const pct = Math.round((done / total) * 100);
         genBtn.textContent = `Calculating LUFS (${done}/${total})...`;
         progBar.style.width = `${pct}%`;
-        progText.textContent = `${done} / ${total} profiles rendered & cached (${label})`;
+        progText.textContent = `${done}/${total} rendered (${label})`;
       });
 
       genBtn.disabled = false;
@@ -769,8 +769,8 @@
       progWrap.classList.add("hidden");
 
       if (!ok) {
-        emptyTitle.textContent = "Ready to Generate MUSHRA Blind Variations";
-        emptySub.textContent = "Load an audio track above (and optionally your EffeTune preset + compensated IEM FR + BRIR), then click Generate & Shuffle Variations. All 13 profiles will be rendered and ITU-R BS.1770 LUFS-matched before the test begins.";
+        emptyTitle.textContent = "Ready to generate";
+        emptySub.textContent = "Load a track (preset, IEM FR and BRIR are optional), then press Generate. Stimuli are loudness-matched (ITU-R BS.1770).";
         return;
       }
 
@@ -781,11 +781,11 @@
       document.getElementById("mushraListenRefBtn").classList.remove("hidden");
       document.getElementById("mushraRevealBtn").classList.remove("hidden");
       document.getElementById("mushraExitAuditionBtn").classList.remove("hidden");
-      document.getElementById("mushraStatusBadge").textContent = `Blind Test Active (12 Stimuli A–L) — Auditioning REF | ITU-R BS.1770 Matched (${mushraState.refLufs.toFixed(1)} LUFS)`;
+      document.getElementById("mushraStatusBadge").textContent = `Blind test (12 stimuli A–L) — REF · ITU-R BS.1770 (${mushraState.refLufs.toFixed(1)} LUFS)`;
 
       renderMushraDeck();
       if (audioEngine.ctx) await rebuildAudioDspChain();
-      showToast(`All 12 stimuli rendered, cached & LUFS-matched to ${mushraState.refLufs.toFixed(2)} LUFS. Ready to begin!`, "success");
+      showToast(`12 stimuli ready (matched to ${mushraState.refLufs.toFixed(2)} LUFS).`, "success");
     }
 
     /* ========================================================================
@@ -1212,7 +1212,7 @@
     async function generateMushraBrirVariations(targetMode) {
       const genMode = targetMode === "factorial" ? "factorial" : "brir";
       if (!audioEngine.trackLoaded || audioEngine.activeTrackIdx < 0) {
-        showToast("Load an audio test track first so all stimuli can be ITU-R BS.1770 LUFS-matched before starting.", "warn");
+        showToast("Load a test track first — stimuli are matched to ITU-R BS.1770.", "warn");
         return;
       }
       if (mushraState.lufsMatching) return;
@@ -1256,8 +1256,8 @@
       document.getElementById("mushraExitAuditionBtn").classList.add("hidden");
       emptyTitle.textContent = source === "files" ? "Preparing Uploaded BRIR Pool..." : "Synthesizing Room/Listener Pool...";
       emptySub.textContent = source === "files"
-        ? "Parsing candidate BRIRs, then rendering and LUFS-matching every stimulus before the blind test begins."
-        : "Synthesizing each drawn room × listener BRIR with the ASH pipeline, then rendering and LUFS-matching every stimulus before the blind test begins.";
+        ? "Parsing BRIRs, then rendering & matching loudness..."
+        : "Synthesizing BRIRs, then rendering & matching loudness...";
       progWrap.classList.remove("hidden");
       setProgress(0, "0%");
 
@@ -1447,8 +1447,8 @@
           score: 50
         }));
 
-        emptyTitle.textContent = "Rendering & Loudness-Matching All MUSHRA Stimuli...";
-        emptySub.textContent = "Computing ITU-R BS.1770 integrated LUFS and caching rendered tracks before the blind test begins.";
+        emptyTitle.textContent = "Rendering & matching loudness...";
+        emptySub.textContent = "Measuring ITU-R BS.1770 LUFS and caching tracks — the test starts when this finishes.";
         setProgress(50, "LUFS matching…");
         ok = await loudnessMatchMushraStimuli((done, total, label) => {
           setProgress(50 + Math.round((done / total) * 50), `LUFS matching ${done}/${total} (${label})`);
@@ -1463,10 +1463,10 @@
         document.getElementById("mushraRevealBtn").classList.remove("hidden");
         document.getElementById("mushraExitAuditionBtn").classList.remove("hidden");
         const modeLabel = genMode === "factorial" ? "EQ × Room/Listener" : "Room/Listener";
-        document.getElementById("mushraStatusBadge").textContent = `Blind Test Active (${modeLabel}, ${mushraState.stimuli.length} Stimuli) — Auditioning REF | ITU-R BS.1770 Matched (${mushraState.refLufs.toFixed(1)} LUFS)`;
+        document.getElementById("mushraStatusBadge").textContent = `Blind test (${modeLabel}, ${mushraState.stimuli.length} stimuli) — REF · ITU-R BS.1770 (${mushraState.refLufs.toFixed(1)} LUFS)`;
         renderMushraDeck();
         if (audioEngine.ctx) await rebuildAudioDspChain();
-        showToast(`All ${mushraState.stimuli.length} ${modeLabel} stimuli rendered, cached & LUFS-matched to ${mushraState.refLufs.toFixed(2)} LUFS. Ready to begin!`, "success");
+        showToast(`${mushraState.stimuli.length} stimuli ready (matched to ${mushraState.refLufs.toFixed(2)} LUFS).`, "success");
       } catch (err) {
         console.error("BRIR-mode MUSHRA generation failed:", err);
         failOut(`Generation failed: ${err.message || err}`);

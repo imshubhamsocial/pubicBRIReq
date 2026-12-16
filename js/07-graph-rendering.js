@@ -346,7 +346,7 @@
             const tTxt = h.t0.toUpperCase();
             const gTxt = NON_GAIN_FILTER_TYPES.has(h.t0) ? "" : `  ${h.g0 >= 0 ? "+" : ""}${h.g0.toFixed(1)} dB`;
             const qTxt = `Q ${h.q0.toFixed(2)}`;
-            const badgeText = `MC #${String(h.bandIdx + 1).padStart(2, "0")} [${tTxt}]  ${fTxt}Hz${gTxt}  ${qTxt}  [R-Click: Type | Scroll: Q]`;
+            const badgeText = `MC #${String(h.bandIdx + 1).padStart(2, "0")} [${tTxt}]  ${fTxt}Hz${gTxt}  ${qTxt}`;
             ctx.font = "600 10.5px 'JetBrains Mono', monospace";
             const tw = ctx.measureText(badgeText).width + 14;
             const bx = Math.max(pad.left + 6, Math.min(pad.left + plotW - tw - 6, h.x - tw / 2));

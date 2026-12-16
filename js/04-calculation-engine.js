@@ -511,7 +511,7 @@
 
       document.getElementById("emptyCanvasHint").classList.toggle("hidden", !isChainEmpty);
       document.getElementById("complianceBadge").textContent = isChainEmpty
-        ? `Target RMSE: ${targetRmseDb.toFixed(2)} dB (Unity Pass-Through)`
+        ? `Target RMSE: ${targetRmseDb.toFixed(2)} dB (flat)`
         : `Target RMSE: ${targetRmseDb.toFixed(2)} dB (±1.5dB: ${targetMatchPct.toFixed(1)}%)`;
 
       const net1kL = evalBand1kDb(netDspL, "logdb");

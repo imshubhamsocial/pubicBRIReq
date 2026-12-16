@@ -419,6 +419,8 @@ async function ashWHandle(m, progress) {
       };
       return { lufs: computeIntegratedLufs(buf) };
     }
+    case "ping":
+      return {};
     case "reset":
       ashWReset();
       return {};

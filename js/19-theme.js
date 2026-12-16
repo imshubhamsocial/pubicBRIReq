@@ -58,9 +58,9 @@
       // and resolution semantics as the blog's three-button chooser).
       const THEME_CYCLE = ["auto", "light", "dark"];
       const THEME_META = {
-        auto: { label: "Auto", title: "Theme: Auto (follow system) — click to cycle Auto / Light / Dark" },
-        light: { label: "Light", title: "Theme: Light — click to cycle Auto / Light / Dark" },
-        dark: { label: "Dark", title: "Theme: Dark — click to cycle Auto / Light / Dark" }
+        auto: { label: "Auto", title: "Auto theme — click to cycle Auto / Light / Dark" },
+        light: { label: "Light", title: "Light theme — click to cycle Auto / Light / Dark" },
+        dark: { label: "Dark", title: "Dark theme — click to cycle Auto / Light / Dark" }
       };
       function syncThemeToggle(pref) {
         const btn = document.getElementById("themeToggleBtn");

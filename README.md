@@ -102,8 +102,7 @@ Notes:
 - **Generate IR** synthesizes and loads the 4ch BRIR; **Sync ASH Catalog**
   refreshes the space/listener catalog from GitHub; **Export IR** writes the
   4ch WAV.
-- **Advanced Settings** panel (below the graph): the exact ASH-Toolset
-  configuration — spatial resolution (Low/Medium/High), FIR lengths,
+- **Advanced Settings** panel (below the graph): spatial resolution (Low/Medium/High), FIR lengths,
   symmetry/polarity, diffuse-field calibration (incl. CTF retain modes for
   SOFA-built listeners and the Parametric EQ mode), suppression,
   calibration method/factor/smoothing/cutoffs, tail crop, max output

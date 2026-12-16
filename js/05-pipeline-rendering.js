@@ -9,7 +9,7 @@
         : "w-2 h-2 rounded-full bg-slate-600 shrink-0";
       document.getElementById("iemSlotLabel").textContent = state.iemLoaded
         ? state.iemLabel
-        : "None Loaded (0.0 dB Unity)";
+        : "None loaded";
       document.getElementById("unloadIemBtn").classList.toggle("hidden", !state.iemLoaded);
 
       document.getElementById("presetSlotDot").className = state.preset
@@ -17,7 +17,7 @@
         : "w-2 h-2 rounded-full bg-slate-600 shrink-0";
       document.getElementById("presetSlotLabel").textContent = state.preset
         ? `${state.preset.name || state.presetFileName} (${state.preset.pipeline.length} stages)`
-        : "None Loaded (0.0 dB Unity)";
+        : "None loaded";
       document.getElementById("unloadPresetBtn").classList.toggle("hidden", !state.preset);
 
       document.getElementById("brirSlotDot").className = state.brirLoaded
@@ -25,7 +25,7 @@
         : "w-2 h-2 rounded-full bg-slate-600 shrink-0";
       document.getElementById("brirSlotLabel").textContent = state.brirLoaded
         ? `${state.brirFileName} (${state.brirLengthSamples.toLocaleString()} smp @ ${state.sampleRate} Hz)`
-        : "None Loaded (Dry Pass-Through)";
+        : "None loaded";
       document.getElementById("unloadBrirBtn").classList.toggle("hidden", !state.brirLoaded);
 
       const hasApo = state.apoOverlay.filters.length > 0 || Math.abs(state.apoOverlay.preampDb) > 1e-4;
@@ -34,7 +34,7 @@
         : "w-2 h-2 rounded-full bg-slate-600 shrink-0";
       document.getElementById("apoSlotLabel").textContent = hasApo
         ? `${state.apoOverlay.fileName || "APO Overlay"} (${state.apoOverlay.filters.length} filters)`
-        : "None Loaded (0.0 dB Unity)";
+        : "None loaded";
       document.getElementById("unloadApoBtn").classList.toggle("hidden", !hasApo);
 
       document.getElementById("sampleRateBadge").textContent = `fs = ${state.sampleRate.toLocaleString()} Hz`;
