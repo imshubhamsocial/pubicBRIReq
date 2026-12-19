@@ -22,6 +22,8 @@
       activePatch: null,
       meterTapConnected: false,
       ctxPrefsApplied: null,
+      audioElListeners: [],
+      ctxRecreatePromise: null,
       liveBrirWetGain: null,
       liveBrirDryGain: null,
       brirBufferCacheKey: "",
@@ -42,7 +44,12 @@
       isScrubbing: false
     };
 
-    const audioEl = document.getElementById("dspAudioElement");
+    let audioEl = document.getElementById("dspAudioElement");
+
+    function addAudioElListener(type, handler, opts) {
+      audioEngine.audioElListeners.push({ type, handler, opts });
+      audioEl.addEventListener(type, handler, opts);
+    }
 
     function formatTimeMMSS(sec) {
       if (!isFinite(sec) || sec < 0) return "00:00";
@@ -123,14 +130,7 @@
       } catch (_) { return dflt; }
     }
 
-    function ensureAudioContextInitialized() {
-      if (audioEngine.ctx) {
-        if (audioEngine.ctx.state === "suspended") {
-          audioEngine.ctx.resume().catch(() => {});
-        }
-        return audioEngine.ctx;
-      }
-
+    function initAudioContextGraph() {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       const ctxPrefs = readLiveCtxPrefs();
       let ctx;
@@ -187,6 +187,71 @@
       startAudioMeterLoop();
       rebuildAudioDspChain();
       return ctx;
+    }
+
+    function ensureAudioContextInitialized() {
+      if (audioEngine.ctx && audioEngine.ctx.state !== "closed") {
+        if (audioEngine.ctx.state === "suspended" || audioEngine.ctx.state === "interrupted") {
+          audioEngine.ctx.resume().catch(() => {});
+        }
+        return audioEngine.ctx;
+      }
+      return initAudioContextGraph();
+    }
+
+    async function recreateAudioContext() {
+      if (audioEngine.ctxRecreatePromise) return audioEngine.ctxRecreatePromise;
+      audioEngine.ctxRecreatePromise = (async () => {
+        const oldCtx = audioEngine.ctx;
+        const oldEl = audioEl;
+        const hadSrc = oldEl.hasAttribute("src") && oldEl.getAttribute("src");
+        const savedTime = isFinite(oldEl.currentTime) ? oldEl.currentTime : 0;
+        const wasPlaying = Boolean(hadSrc) && !oldEl.paused && !oldEl.ended;
+
+        if (oldCtx && oldCtx.state !== "closed") {
+          await Promise.race([
+            oldCtx.close().catch(() => {}),
+            new Promise((r) => setTimeout(r, 500))
+          ]);
+        }
+
+        // Replace <audio> so createMediaElementSource can bind to the new context.
+        const nextEl = document.createElement("audio");
+        nextEl.id = oldEl.id;
+        nextEl.className = oldEl.className;
+        nextEl.preload = oldEl.preload || "metadata";
+        nextEl.loop = oldEl.loop;
+        if (hadSrc) nextEl.src = oldEl.getAttribute("src");
+        if (oldEl.parentNode) oldEl.parentNode.replaceChild(nextEl, oldEl);
+        try { oldEl.pause(); oldEl.removeAttribute("src"); oldEl.load(); } catch (_) {}
+        audioEl = nextEl;
+        for (const l of audioEngine.audioElListeners) {
+          audioEl.addEventListener(l.type, l.handler, l.opts);
+        }
+        if (hadSrc && savedTime > 0) {
+          audioEl.addEventListener("loadedmetadata", () => {
+            try { audioEl.currentTime = savedTime; } catch (_) {}
+          }, { once: true });
+        }
+
+        audioEngine.ctx = null;
+        audioEngine.activeBranch = null;
+        audioEngine.activePatch = null;
+        audioEngine.liveBrirWetGain = null;
+        audioEngine.liveBrirDryGain = null;
+        audioEngine.fftTapConnected = false;
+        audioEngine.meterTapConnected = false;
+        audioEngine.brirBufferCacheKey = "";
+        audioEngine.brirBufferCache = null;
+        audioEngine.brirOverrideCache = null;
+
+        const newCtx = initAudioContextGraph();
+        if (wasPlaying) audioEl.play().catch(() => {});
+        return newCtx;
+      })().finally(() => {
+        audioEngine.ctxRecreatePromise = null;
+      });
+      return audioEngine.ctxRecreatePromise;
     }
 
     // opts (MUSHRA BRIR-mode overrides): { channels, srcFs, cacheKey, presetObj }.

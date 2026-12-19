@@ -112,6 +112,112 @@ def main():
             # --- Suspend watchdog ---
             page.evaluate("audioEngine.ctx.suspend()")
             check("watchdog resumes suspended ctx", wait_for(page, "audioEngine.ctx?.state === 'running'", 6))
+            st_after = page.evaluate("document.getElementById('liveRoutingStatusText').textContent")
+            check("status clears suspended banner", st_after.startswith("Live:") and "suspended" not in st_after, st_after)
+
+            # --- autoSuspended cleared on Start live input ---
+            page.evaluate("document.getElementById('liveInputToggleBtn').click()")
+            page.wait_for_timeout(400)
+            page.evaluate("""async () => {
+              await audioEngine.ctx.suspend();
+              liveRoutingState.autoSuspended = true;
+            }""")
+            page.evaluate("document.getElementById('liveInputToggleBtn').click()")
+            check("start clears autoSuspended and resumes",
+                  wait_for(page, "liveRoutingState.active && !liveRoutingState.autoSuspended && audioEngine.ctx?.state === 'running'", 8))
+
+            # --- auto-suspend idle guard while waiting (wantActive=true) ---
+            page.evaluate("""() => {
+              stopLiveInput({ keepIntent: true });
+              saveLivePrefs({ suspendIdle: true });
+              liveRoutingState.wantActive = true;
+              liveRoutingState.active = false;
+              liveRoutingState.lastActivityTs = performance.now() - 120000;
+              maybeAutoSuspendContext();
+            }""")
+            page.wait_for_timeout(400)
+            check("maybeAutoSuspend skips while wantActive",
+                  page.evaluate("audioEngine.ctx?.state === 'running' && !liveRoutingState.autoSuspended"))
+            page.evaluate("saveLivePrefs({ suspendIdle: false })")
+
+            # --- Output sink unplug/replug with same deviceId (input stays active) ---
+            page.evaluate("startLiveInput({ fromUserGesture: true })")
+            check("live re-started for sink test", wait_for(page, "liveRoutingState.active", 8))
+            sink_res = page.evaluate("""async () => {
+              const origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+              const ctx = audioEngine.ctx;
+              const origSetSink = ctx.setSinkId ? ctx.setSinkId.bind(ctx) : null;
+              const origDesc = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'sinkId');
+              const calls = [];
+              let fakeSink = '';
+              let present = true;
+              Object.defineProperty(ctx, 'sinkId', { get: () => fakeSink, configurable: true });
+              ctx.setSinkId = async (id) => { calls.push(id); fakeSink = id; };
+              navigator.mediaDevices.enumerateDevices = async () => {
+                const list = await origEnum();
+                const outs = list.filter(d => d.kind !== 'audiooutput');
+                if (present) outs.push({ deviceId: 'dac-123', kind: 'audiooutput', label: 'USB DAC', groupId: 'g-dac' });
+                return outs;
+              };
+              saveLivePrefs({ outputDevice: { deviceId: 'dac-123', label: 'USB DAC', groupId: 'g-dac' }, outputLabel: 'USB DAC' });
+
+              // Initial bind
+              await refreshLiveDeviceLists();
+              // Unplug output (keep input active)
+              present = false;
+              navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+              await new Promise(r => setTimeout(r, 300));
+              const afterUnplug = { sink: fakeSink, needsRebind: liveRoutingState.sinkNeedsRebind, calls: calls.slice() };
+              // Replug output with SAME deviceId
+              present = true;
+              navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+              await new Promise(r => setTimeout(r, 300));
+              const afterReplug = { sink: fakeSink, needsRebind: liveRoutingState.sinkNeedsRebind, calls: calls.slice(), ctxState: ctx.state };
+
+              // Restore
+              navigator.mediaDevices.enumerateDevices = origEnum;
+              if (origSetSink) ctx.setSinkId = origSetSink;
+              if (origDesc) Object.defineProperty(ctx, 'sinkId', { get: origDesc.get.bind(ctx), configurable: true });
+              saveLivePrefs({ outputDevice: null, outputLabel: '' });
+              liveRoutingState.sinkNeedsRebind = false;
+              return { afterUnplug, afterReplug };
+            }""")
+            check("output unplug resets sinkId to default",
+                  sink_res["afterUnplug"]["sink"] == "" and sink_res["afterUnplug"]["needsRebind"] is True,
+                  str(sink_res["afterUnplug"]))
+            check("output replug rebinds same deviceId",
+                  sink_res["afterReplug"]["sink"] == "dac-123" and sink_res["afterReplug"]["needsRebind"] is False
+                  and sink_res["afterReplug"]["ctxState"] == "running",
+                  str(sink_res["afterReplug"]))
+
+            # --- Wedged AudioContext recovery via Stop -> Start ---
+            page.evaluate("""() => {
+              document.getElementById('liveInputToggleBtn').click();
+            }""")
+            page.wait_for_timeout(400)
+            page.evaluate("""() => {
+              window.__oldCtx = audioEngine.ctx;
+              window.__oldCtx.resume = () => new Promise(() => {});
+              Object.defineProperty(window.__oldCtx, 'state', { get: () => 'suspended', configurable: true });
+              document.getElementById('liveInputToggleBtn').click();
+            }""")
+            check("wedged ctx recreated on start",
+                  wait_for(page, "audioEngine.ctx !== window.__oldCtx && audioEngine.ctx?.state === 'running' && liveRoutingState.active", 10))
+            st_recreated = page.evaluate("document.getElementById('liveRoutingStatusText').textContent")
+            check("status healthy after recreate",
+                  st_recreated.startswith("Live:") and "suspended" not in st_recreated, st_recreated)
+            check("audioEl listeners rebound on recreate",
+                  page.evaluate("audioEngine.audioElListeners.length >= 7 && document.getElementById('dspAudioElement') === audioEl"))
+
+            # --- Wedged AudioContext recovery via devicechange while active ---
+            page.evaluate("""() => {
+              window.__oldCtx2 = audioEngine.ctx;
+              window.__oldCtx2.resume = () => new Promise(() => {});
+              Object.defineProperty(window.__oldCtx2, 'state', { get: () => 'suspended', configurable: true });
+              navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+            }""")
+            check("wedged ctx recreated on devicechange",
+                  wait_for(page, "audioEngine.ctx !== window.__oldCtx2 && audioEngine.ctx?.state === 'running' && liveRoutingState.active && liveRoutingState.sourceNode?.context === audioEngine.ctx", 10))
 
             # --- Manual stop clears intent ---
             page.evaluate("document.getElementById('liveInputToggleBtn').click()")

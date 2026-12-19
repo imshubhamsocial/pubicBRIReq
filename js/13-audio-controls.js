@@ -239,20 +239,20 @@
       syncLoopButtonsUI();
     });
 
-    audioEl.addEventListener("loadedmetadata", () => {
+    addAudioElListener("loadedmetadata", () => {
       const durStr = formatTimeMMSS(audioEl.duration);
       document.getElementById("audioDuration").textContent = durStr;
       const mDur = document.getElementById("mushraDuration");
       if (mDur) mDur.textContent = durStr;
     });
-    audioEl.addEventListener("timeupdate", () => {
+    addAudioElListener("timeupdate", () => {
       if (audioEngine.isScrubbing || !isFinite(audioEl.duration) || audioEl.duration <= 0) return;
       const frac = Math.max(0, Math.min(1, audioEl.currentTime / audioEl.duration));
       syncAllScrubbersUI(frac, audioEl.duration);
     });
-    audioEl.addEventListener("play", syncPlayPauseIcons);
-    audioEl.addEventListener("pause", syncPlayPauseIcons);
-    audioEl.addEventListener("ended", syncPlayPauseIcons);
+    addAudioElListener("play", syncPlayPauseIcons);
+    addAudioElListener("pause", syncPlayPauseIcons);
+    addAudioElListener("ended", syncPlayPauseIcons);
 
     function bindScrubberElement(el) {
       if (!el) return;
