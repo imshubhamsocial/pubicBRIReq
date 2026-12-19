@@ -86,7 +86,7 @@
       return !!targetStage.enabled;
     }
 
-    function recalculateAll() {
+    function recalculateAll(opts = null) {
       const fs = state.sampleRate || 48000;
 
       // 1. Evaluate & Cache Compensated IEM Base Curves + Base Smoothing
@@ -557,7 +557,9 @@
 
       renderCanvas();
 
-      if (typeof scheduleAudioDspUpdate === "function") {
+      // opts.skipAudio: analyzer-only refresh (graph follows MIDI patches
+      // without rebuilding the live DSP branch).
+      if (!opts?.skipAudio && typeof scheduleAudioDspUpdate === "function") {
         scheduleAudioDspUpdate();
       }
     }

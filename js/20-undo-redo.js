@@ -340,7 +340,8 @@
       "ashDirectGainSlider", "ashSampleRateSelect", "ashExportBitDepthSelect",
       "advGeneralFirLen", "advSpatialRes", "advCorsProxy", "advForceSymmetry", "advDirectPolarity",
       "advDfCalib", "advSuppCutoff", "advEarlyReflDelay", "advCalibMethod", "advCalibFactor",
-      "advCalibSmoothN", "advCalibLowHz", "advCalibHighHz", "advTailCropDb", "advMaxOutLen"
+      "advCalibSmoothN", "advCalibLowHz", "advCalibHighHz", "advTailCropDb", "advMaxOutLen",
+      "liveCtxSampleRateSelect", "liveLatencyHintSelect"
     ];
     const SETTINGS_CHECKED_IDS = [
       "ashLfAutoCheck", "ashHpRolloffCheck", "advLfNoiseSupp", "advZeroPhaseSupp", "advZeroPhaseLfExt"

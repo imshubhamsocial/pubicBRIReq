@@ -368,3 +368,34 @@
       recalculateAll();
     };
 
+    // "+ Stage" creation: non-PEQ utility stages previously could only
+    // arrive via an imported preset. Defaults follow the same parameter
+    // semantics the analyzer/live kernels interpret (js/04, js/12).
+    const ADD_STAGE_DEFAULTS = {
+      "Volume": { vl: 0 },
+      "IR Reverb": { dw: -15, de: true, dl: 0, pd: 0, dc: false, co: 0, dt: 100, tr: 100 },
+      "Tilt EQ": { f0: 1000, sl: 0 },
+      "Stereo Blend": { stereo: 1 },
+      "Stereo Balance": { bl: 0 },
+      "Crossfeed Filter": { lv: -7.8, lf: 634, dl: 0.3 }
+    };
+
+    window.addPipelineStage = function (kind) {
+      const defaults = ADD_STAGE_DEFAULTS[kind];
+      if (!defaults) return;
+      if (!state.preset) {
+        state.preset = { name: "Custom EffeTune Preset", pipeline: [] };
+        state.presetFileName = "Custom EffeTune Preset";
+      }
+      if (!Array.isArray(state.preset.pipeline)) state.preset.pipeline = [];
+      const stage = { name: kind, enabled: true, parameters: JSON.parse(JSON.stringify(defaults)) };
+      if (kind === "IR Reverb") stage._origIrParams = JSON.parse(JSON.stringify(defaults));
+      state.preset.pipeline.push(stage);
+      syncSlotCardVisuals();
+      renderUtilityPipelineList();
+      renderPeqWorkbench();
+      if (state.brirLoaded) analyzeBrirSpectraAndTelemetry();
+      recalculateAll();
+      showToast(`Added ${kind} stage (appended at the end of the pipeline).`, "success");
+    };
+

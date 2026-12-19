@@ -19,6 +19,8 @@
       meterTimeBufL: null,
       meterTimeBufR: null,
       activeBranch: null,
+      activePatch: null,
+      ctxPrefsApplied: null,
       liveBrirWetGain: null,
       liveBrirDryGain: null,
       brirBufferCacheKey: "",
@@ -64,6 +66,26 @@
       finalOut.connect(audioEngine.fftAnalyser);
     }
 
+    // Live-routing latency prefs (persisted via pubic.settings.v1 controls,
+    // written by js/20). Read directly from localStorage because this module
+    // loads before js/20. Applied only at the single context creation below;
+    // changing them takes effect on reload (the <audio> element is permanently
+    // bound to the first context via createMediaElementSource).
+    function readLiveCtxPrefs() {
+      const dflt = { sampleRate: 48000, latencyHint: "interactive" };
+      try {
+        const raw = localStorage.getItem("pubic.settings.v1");
+        if (!raw) return dflt;
+        const controls = JSON.parse(raw)?.controls || {};
+        const sr = parseInt(controls.liveCtxSampleRateSelect?.v, 10);
+        const lh = String(controls.liveLatencyHintSelect?.v || "");
+        return {
+          sampleRate: [44100, 48000, 96000].includes(sr) ? sr : dflt.sampleRate,
+          latencyHint: ["interactive", "playback", "balanced", "default"].includes(lh) ? lh : dflt.latencyHint
+        };
+      } catch (_) { return dflt; }
+    }
+
     function ensureAudioContextInitialized() {
       if (audioEngine.ctx) {
         if (audioEngine.ctx.state === "suspended") {
@@ -73,8 +95,16 @@
       }
 
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AudioCtx();
+      const ctxPrefs = readLiveCtxPrefs();
+      let ctx;
+      try {
+        ctx = new AudioCtx({ sampleRate: ctxPrefs.sampleRate, latencyHint: ctxPrefs.latencyHint });
+      } catch (_) {
+        try { ctx = new AudioCtx({ latencyHint: ctxPrefs.latencyHint }); }
+        catch (_) { ctx = new AudioCtx(); }
+      }
       audioEngine.ctx = ctx;
+      audioEngine.ctxPrefsApplied = { sampleRate: ctx.sampleRate, latencyHint: ctxPrefs.latencyHint };
 
       audioEngine.mediaSource = ctx.createMediaElementSource(audioEl);
       audioEngine.dspInputBus = ctx.createGain();
@@ -215,6 +245,15 @@
       audioEngine.liveBrirWetGain.gain.setTargetAtTime(wet, now, 0.012);
     }
 
+    // Clickless patch of a retained branch AudioParam (MIDI continuous
+    // controls). Returns false when the param is unavailable, so callers
+    // can fall back to a state write + throttled rebuild.
+    function patchAudioParam(param, linearValue) {
+      if (!audioEngine.ctx || !param || !isFinite(linearValue)) return false;
+      param.setTargetAtTime(Math.max(0, linearValue), audioEngine.ctx.currentTime, 0.01);
+      return true;
+    }
+
     function buildDspBranch(ctx, brirBuffers, presetOverride = null, extraGainDb = 0.0) {
       const activePreset = presetOverride || state.preset;
       const fs = ctx.sampleRate;
@@ -232,6 +271,11 @@
       let liveWetGain = null;
       let liveDryGain = null;
       let brirWired = false;
+      // Retained AudioParams for clickless live patching (MIDI knobs patch
+      // these directly instead of rebuilding the whole branch). Nodes are
+      // created even at identity values (unity gains) so every supported
+      // stage is patchable; steady-state audio is unchanged.
+      const patch = {};
 
       const appendIirBiquad = (target, type, f0, gainDb, q, clampShelfQ = false) => {
         const rawType = (type || "pk").toLowerCase();
@@ -314,13 +358,12 @@
 
           if (stage.name === "Volume") {
             const vl = Number(p.vl) || 0;
-            if (Math.abs(vl) > 1e-5) {
-              const g = track(ctx.createGain());
-              g.gain.value = Math.pow(10.0, vl / 20.0);
-              cur.connect(g);
-              cur = g;
-              summaryParts.push(`Vol ${vl >= 0 ? "+" : ""}${vl.toFixed(1)}dB`);
-            }
+            const g = track(ctx.createGain());
+            g.gain.value = Math.pow(10.0, vl / 20.0);
+            patch.volumeGain = g.gain;
+            cur.connect(g);
+            cur = g;
+            if (Math.abs(vl) > 1e-5) summaryParts.push(`Vol ${vl >= 0 ? "+" : ""}${vl.toFixed(1)}dB`);
           } else if (stage.name === "IR Reverb") {
             cur = appendTrueStereoBrir(cur, stage);
           } else if (stage.name === "Tilt EQ") {
@@ -348,23 +391,23 @@
             }
           } else if (stage.name === "Stereo Blend") {
             const s = Math.max(0, Math.min(2, Number(p.stereo ?? 1)));
-            if (Math.abs(s - 1.0) > 1e-4) {
-              const split = track(ctx.createChannelSplitter(2));
-              const merge = track(ctx.createChannelMerger(2));
-              const gSame = 0.5 + 0.5 * s;
-              const gCross = 0.5 - 0.5 * s;
-              const gLL = track(ctx.createGain()); gLL.gain.value = gSame;
-              const gRR = track(ctx.createGain()); gRR.gain.value = gSame;
-              const gLR = track(ctx.createGain()); gLR.gain.value = gCross;
-              const gRL = track(ctx.createGain()); gRL.gain.value = gCross;
-              cur.connect(split);
-              split.connect(gLL, 0); gLL.connect(merge, 0, 0);
-              split.connect(gRL, 1); gRL.connect(merge, 0, 0);
-              split.connect(gLR, 0); gLR.connect(merge, 0, 1);
-              split.connect(gRR, 1); gRR.connect(merge, 0, 1);
-              cur = merge;
-              summaryParts.push(`Blend ${Math.round(s * 100)}%`);
-            }
+            const split = track(ctx.createChannelSplitter(2));
+            const merge = track(ctx.createChannelMerger(2));
+            const gSame = 0.5 + 0.5 * s;
+            const gCross = 0.5 - 0.5 * s;
+            const gLL = track(ctx.createGain()); gLL.gain.value = gSame;
+            const gRR = track(ctx.createGain()); gRR.gain.value = gSame;
+            const gLR = track(ctx.createGain()); gLR.gain.value = gCross;
+            const gRL = track(ctx.createGain()); gRL.gain.value = gCross;
+            patch.blendSame = [gLL.gain, gRR.gain];
+            patch.blendCross = [gLR.gain, gRL.gain];
+            cur.connect(split);
+            split.connect(gLL, 0); gLL.connect(merge, 0, 0);
+            split.connect(gRL, 1); gRL.connect(merge, 0, 0);
+            split.connect(gLR, 0); gLR.connect(merge, 0, 1);
+            split.connect(gRR, 1); gRR.connect(merge, 0, 1);
+            cur = merge;
+            if (Math.abs(s - 1.0) > 1e-4) summaryParts.push(`Blend ${Math.round(s * 100)}%`);
           } else if (stage.name === "Crossfeed Filter") {
             const xGain = Math.pow(10.0, (p.lv ?? -7.8) / 20.0);
             const delaySec = Math.max(0, Math.min(0.05, (p.dl ?? 0.3) / 1000.0));
@@ -386,6 +429,7 @@
             };
             const xLR = makeCrossPath();
             const xRL = makeCrossPath();
+            patch.crossfeedGain = [xLR.out.gain, xRL.out.gain];
             cur.connect(split);
             split.connect(merge, 0, 0);
             split.connect(merge, 1, 1);
@@ -412,6 +456,7 @@
                 if (Math.abs(mg) > 1e-5) {
                   const mgNode = track(ctx.createGain());
                   mgNode.gain.value = Math.pow(10.0, mg / 20.0);
+                  patch.peqMasterGain = mgNode.gain;
                   cur.connect(mgNode);
                   cur = mgNode;
                 }
@@ -426,6 +471,7 @@
                 const passGain = track(ctx.createGain());
                 let chCur = track(ctx.createGain());
                 if (Math.abs(mg) > 1e-5) chCur.gain.value = Math.pow(10.0, mg / 20.0);
+                patch.peqMasterGain = chCur.gain;
 
                 if (ch === "L") {
                   split.connect(chCur, 0);
@@ -446,19 +492,19 @@
             }
           } else if (stage.name === "Stereo Balance") {
             const bl = Math.max(-1, Math.min(1, Number(p.bl) || 0));
-            if (Math.abs(bl) > 1e-5) {
-              const split = track(ctx.createChannelSplitter(2));
-              const merge = track(ctx.createChannelMerger(2));
-              const gL = track(ctx.createGain());
-              const gR = track(ctx.createGain());
-              gL.gain.value = bl > 0 ? Math.max(1e-6, 1.0 - bl) : 1.0;
-              gR.gain.value = bl < 0 ? Math.max(1e-6, 1.0 + bl) : 1.0;
-              cur.connect(split);
-              split.connect(gL, 0); gL.connect(merge, 0, 0);
-              split.connect(gR, 1); gR.connect(merge, 0, 1);
-              cur = merge;
-              summaryParts.push(`Bal ${bl >= 0 ? "+" : ""}${bl.toFixed(2)}`);
-            }
+            const split = track(ctx.createChannelSplitter(2));
+            const merge = track(ctx.createChannelMerger(2));
+            const gL = track(ctx.createGain());
+            const gR = track(ctx.createGain());
+            gL.gain.value = bl > 0 ? Math.max(1e-6, 1.0 - bl) : 1.0;
+            gR.gain.value = bl < 0 ? Math.max(1e-6, 1.0 + bl) : 1.0;
+            patch.balanceL = gL.gain;
+            patch.balanceR = gR.gain;
+            cur.connect(split);
+            split.connect(gL, 0); gL.connect(merge, 0, 0);
+            split.connect(gR, 1); gR.connect(merge, 0, 1);
+            cur = merge;
+            if (Math.abs(bl) > 1e-5) summaryParts.push(`Bal ${bl >= 0 ? "+" : ""}${bl.toFixed(2)}`);
           }
         }
       }
@@ -515,10 +561,13 @@
       exitFadeGain.gain.value = 0.0;
       cur.connect(exitFadeGain);
 
+      patch.liveWetGain = liveWetGain ? liveWetGain.gain : null;
+      patch.liveDryGain = liveDryGain ? liveDryGain.gain : null;
       return {
         input: entryGain,
         output: exitFadeGain,
         nodes,
+        patch,
         liveWetGain,
         liveDryGain,
         summaryText: summaryParts.length > 0
@@ -591,6 +640,7 @@
       }
 
       audioEngine.activeBranch = nextBranch;
+      audioEngine.activePatch = nextBranch.patch || null;
       audioEngine.liveBrirWetGain = nextBranch.liveWetGain;
       audioEngine.liveBrirDryGain = nextBranch.liveDryGain;
       document.getElementById("audioDspChainSummary").textContent = nextBranch.summaryText;
@@ -618,7 +668,8 @@
         audioEngine.meterRafId = requestAnimationFrame(tick);
         if (!audioEngine.ctx || !audioEngine.analyserL) return;
 
-        const isPlaying = !audioEl.paused && !audioEl.ended && audioEngine.trackLoaded;
+        const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive())
+          || (!audioEl.paused && !audioEl.ended && audioEngine.trackLoaded);
 
         // 1. Stereo Peak dBFS Meter — skipped entirely while idle (one final
         //    pass on the playing->stopped transition writes the rest state).
