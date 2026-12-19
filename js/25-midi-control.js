@@ -234,6 +234,9 @@
     function handleMidiMessage(event) {
       const data = event.data;
       if (!data || data.length < 2) return;
+      // Instrumentation for the Live-tab detail readout (js/24).
+      const descKind = (data[0] & 0xf0) === 0xb0 ? "CC" : (data[0] & 0xf0) === 0x90 ? "Note" : "0x" + (data[0] & 0xf0).toString(16);
+      window.__lastMidiEvent = `${descKind}${data[1]} ch${(data[0] & 0x0f) + 1} = ${data.length > 2 ? data[2] : 0}`;
       const status = data[0] & 0xf0;
       const channel = data[0] & 0x0f;
       const number = data[1];

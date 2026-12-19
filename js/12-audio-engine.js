@@ -660,6 +660,8 @@
       audioEngine.liveBrirWetGain = nextBranch.liveWetGain;
       audioEngine.liveBrirDryGain = nextBranch.liveDryGain;
       document.getElementById("audioDspChainSummary").textContent = nextBranch.summaryText;
+      const liveSummaryEl = document.getElementById("liveDspChainSummary");
+      if (liveSummaryEl) liveSummaryEl.textContent = nextBranch.summaryText;
     }
 
     function scheduleAudioDspUpdate() {
@@ -678,14 +680,22 @@
       const dbL = document.getElementById("meterDbL");
       const dbR = document.getElementById("meterDbR");
       const clipLed = document.getElementById("audioClipLed");
+      // Live-tab duplicates of the same readouts (player is Analyze-only).
+      const liveBarL = document.getElementById("liveMeterBarL");
+      const liveBarR = document.getElementById("liveMeterBarR");
+      const liveDbL = document.getElementById("liveMeterDbL");
+      const liveDbR = document.getElementById("liveMeterDbR");
+      const liveClipLed = document.getElementById("liveClipLed");
 
       let meterWasPlaying = false;
       const tick = (ts) => {
         audioEngine.meterRafId = requestAnimationFrame(tick);
         if (!audioEngine.ctx || !audioEngine.analyserL) return;
-        // ~30 fps DOM/meter cadence is plenty for peak readouts and halves
-        // the always-on rAF cost vs per-frame work.
-        if (ts - (audioEngine.lastMeterTs || 0) < 33) return;
+        // Meter cadence from Live power settings (js/24 sets
+        // window.__liveMeterFps; power saver caps it at 10). Default 30 fps
+        // is plenty for peak readouts and halves the always-on rAF cost.
+        const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 33;
+        if (ts - (audioEngine.lastMeterTs || 0) < meterGap) return;
         audioEngine.lastMeterTs = ts;
 
         const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive())
@@ -713,10 +723,15 @@
         barR.style.width = `${pctR.toFixed(1)}%`;
         dbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
         dbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+        if (liveBarL) liveBarL.style.width = `${pctL.toFixed(1)}%`;
+        if (liveBarR) liveBarR.style.width = `${pctR.toFixed(1)}%`;
+        if (liveDbL) liveDbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
+        if (liveDbR) liveDbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
 
         if (peakL >= 0.99 || peakR >= 0.99) {
           audioEngine.clipped = true;
           clipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition";
+          if (liveClipLed) liveClipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition cursor-pointer";
         }
         }
 

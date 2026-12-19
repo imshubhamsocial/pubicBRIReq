@@ -22,7 +22,15 @@
       active: false,
       busy: false,
       inputLabel: "",
-      devicesKnown: false
+      devicesKnown: false,
+      battery: null,
+      wakeLock: null,
+      autoSuspended: false,
+      lastActivityTs: 0,
+      meterFrames: 0,
+      meterFpsMeasured: 0,
+      lastFpsTs: 0,
+      lastFpsFrames: 0
     };
     let livePrefsCache = null;
 
@@ -234,6 +242,8 @@
           showToast("Live input is not BlackHole — safety limiter enabled (feedback protection).", "warn");
         }
 
+        liveRoutingState.lastActivityTs = performance.now();
+        refreshWakeLock();
         await refreshLiveDeviceLists();
         startLiveInputMeterLoop();
         updateLiveLatencyReadout();
@@ -262,8 +272,10 @@
       const tick = (ts) => {
         liveRoutingState.meterRafId = requestAnimationFrame(tick);
         if (!liveRoutingState.active || !liveRoutingState.analyser) return;
-        if (ts - (liveRoutingState.lastMeterTs || 0) < 33) return;
+        const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 33;
+        if (ts - (liveRoutingState.lastMeterTs || 0) < meterGap) return;
         liveRoutingState.lastMeterTs = ts;
+        liveRoutingState.meterFrames++;
         liveRoutingState.analyser.getFloatTimeDomainData(liveRoutingState.analyserBuf);
         let peak = 0;
         for (let i = 0; i < liveRoutingState.analyserBuf.length; i++) {
@@ -299,6 +311,8 @@
         }, 80);
       }
       if (stream) stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
+      liveRoutingState.lastActivityTs = performance.now();
+      refreshWakeLock();
       setLiveRoutingStatus("Live input idle", false);
     }
 
@@ -365,4 +379,255 @@
       setLiveRoutingStatus("Live input idle", false);
     }
 
+    // =========================================================================
+    // POWER / PERFORMANCE SETTINGS + LIVE DETAILS INSTRUMENTATION
+    // =========================================================================
+    function effectiveLiveMeterFps() {
+      const prefs = loadLivePrefs();
+      let fps = parseInt(prefs.meterFps, 10);
+      if (![60, 30, 10].includes(fps)) fps = 30;
+      const b = liveRoutingState.battery;
+      if (prefs.powerSaver && b && !b.charging) fps = Math.min(fps, 10);
+      return fps;
+    }
+
+    function applyLiveMeterFps() {
+      window.__liveMeterFps = effectiveLiveMeterFps();
+    }
+
+    async function refreshWakeLock() {
+      const want = loadLivePrefs().keepAwake && liveRoutingState.active;
+      try {
+        if (want && !liveRoutingState.wakeLock && navigator.wakeLock) {
+          liveRoutingState.wakeLock = await navigator.wakeLock.request("screen");
+          liveRoutingState.wakeLock.addEventListener("release", () => { liveRoutingState.wakeLock = null; });
+        } else if (!want && liveRoutingState.wakeLock) {
+          await liveRoutingState.wakeLock.release();
+          liveRoutingState.wakeLock = null;
+        }
+      } catch (_) { liveRoutingState.wakeLock = null; }
+    }
+
+    function maybeAutoSuspendContext() {
+      const ctx = audioEngine.ctx;
+      if (!ctx || ctx.state !== "running" || !loadLivePrefs().suspendIdle) return;
+      if (liveRoutingState.active || !audioEl.paused) return;
+      if (performance.now() - (liveRoutingState.lastActivityTs || 0) < 60000) return;
+      ctx.suspend().then(() => { liveRoutingState.autoSuspended = true; }).catch(() => {});
+    }
+
+    function resumeAutoSuspendedContext() {
+      if (!liveRoutingState.autoSuspended) return;
+      liveRoutingState.autoSuspended = false;
+      audioEngine.ctx?.resume().catch(() => {});
+    }
+
+    const liveDetailCache = {};
+    function setLiveDetail(id, txt) {
+      if (liveDetailCache[id] === txt) return;
+      liveDetailCache[id] = txt;
+      const el = liveEl(id);
+      if (el) el.textContent = txt;
+    }
+
+    function refreshLiveDetails() {
+      const ctx = audioEngine.ctx;
+      // Context line
+      if (!ctx) {
+        setLiveDetail("liveDetailCtx", "not created");
+      } else {
+        const totalMs = ctx.outputLatency != null ? (((ctx.baseLatency || 0) + ctx.outputLatency) * 1000).toFixed(1) : "n/a";
+        let extra = "";
+        try {
+          const ps = ctx.playbackStats;
+          if (ps && ps.totalFramesCount != null) extra = ` · ${ps.totalFramesCount.toLocaleString()} fr`;
+        } catch (_) {}
+        setLiveDetail("liveDetailCtx", `${ctx.state} · ${(ctx.sampleRate / 1000).toFixed(1)} kHz · ≈${totalMs} ms${extra}`);
+      }
+      // Input track actual settings (proves AEC/NS/AGC state)
+      const track = liveRoutingState.stream?.getAudioTracks?.()[0];
+      if (track) {
+        try {
+          const s = track.getSettings();
+          setLiveDetail("liveDetailInput", `${track.label || "input"} · ${s.sampleRate || "?"} Hz · ${s.channelCount || "?"}ch · AEC ${s.echoCancellation ? "on" : "off"}`);
+        } catch (_) {
+          setLiveDetail("liveDetailInput", track.label || "input");
+        }
+      } else {
+        setLiveDetail("liveDetailInput", "stopped");
+      }
+      // Output sink
+      if (ctx && "sinkId" in ctx) {
+        const outSel = liveEl("liveOutputSelect");
+        const lbl = ctx.sinkId
+          ? (outSel?.selectedOptions?.[0]?.dataset?.deviceLabel || outSel?.selectedOptions?.[0]?.textContent || ctx.sinkId)
+          : "system default";
+        setLiveDetail("liveDetailOutput", String(lbl).slice(0, 44));
+      } else {
+        setLiveDetail("liveDetailOutput", "system default");
+      }
+      // DSP graph stats
+      const branch = audioEngine.activeBranch;
+      if (branch) {
+        const patchKeys = audioEngine.activePatch ? Object.keys(audioEngine.activePatch).filter((k) => audioEngine.activePatch[k]).length : 0;
+        setLiveDetail("liveDetailGraph", `${branch.nodes.length} nodes · rebuild #${audioEngine.rebuildSeq} · ${patchKeys} patch pts`);
+      } else {
+        setLiveDetail("liveDetailGraph", "—");
+      }
+      // Heap (Chromium performance.memory)
+      try {
+        if (performance.memory) {
+          const usedMb = performance.memory.usedJSHeapSize / 1048576;
+          const limMb = performance.memory.jsHeapSizeLimit / 1048576;
+          setLiveDetail("liveDetailHeap", `${usedMb.toFixed(0)} / ${limMb.toFixed(0)} MB`);
+        } else {
+          setLiveDetail("liveDetailHeap", "n/a (browser)");
+        }
+      } catch (_) { setLiveDetail("liveDetailHeap", "n/a"); }
+      // Battery
+      const bat = liveRoutingState.battery;
+      setLiveDetail("liveDetailBattery", bat ? `${Math.round(bat.level * 100)}%${bat.charging ? " · charging" : " · discharging"}` : "n/a");
+      // Meter fps (measured from the live-input loop when active, else target)
+      const now = performance.now();
+      if (liveRoutingState.lastFpsTs) {
+        const dt = (now - liveRoutingState.lastFpsTs) / 1000;
+        if (dt >= 0.9) {
+          liveRoutingState.meterFpsMeasured = Math.round((liveRoutingState.meterFrames - liveRoutingState.lastFpsFrames) / dt);
+          liveRoutingState.lastFpsTs = now;
+          liveRoutingState.lastFpsFrames = liveRoutingState.meterFrames;
+        }
+      } else {
+        liveRoutingState.lastFpsTs = now;
+        liveRoutingState.lastFpsFrames = liveRoutingState.meterFrames;
+      }
+      setLiveDetail("liveDetailFps", liveRoutingState.active
+        ? `${liveRoutingState.meterFpsMeasured} fps (target ${effectiveLiveMeterFps()})`
+        : `target ${effectiveLiveMeterFps()} fps`);
+      // Last MIDI
+      setLiveDetail("liveDetailMidi", window.__lastMidiEvent || "—");
+      maybeAutoSuspendContext();
+    }
+
+    function refreshLiveControlLabels() {
+      const volLabel = liveEl("liveOutVolLabel");
+      if (volLabel) {
+        volLabel.textContent = audioEngine.muted
+          ? "MUTE"
+          : `${audioEngine.outputGainDb >= 0 ? "+" : ""}${audioEngine.outputGainDb.toFixed(1)} dB`;
+      }
+      const volSlider = liveEl("liveOutVolSlider");
+      if (volSlider && document.activeElement !== volSlider) volSlider.value = String(audioEngine.outputGainDb);
+      const muteBtn = liveEl("liveMuteBtn");
+      if (muteBtn) muteBtn.textContent = audioEngine.muted ? "Unmute" : "Mute";
+      const dspLbl = liveEl("liveDspToggleLabel");
+      const dspDot = liveEl("liveDspToggleDot");
+      const dspBtn = liveEl("liveDspToggleBtn");
+      if (dspLbl) dspLbl.textContent = audioEngine.dspActive ? "DSP: ACTIVE (A/B)" : "DSP: BYPASSED (DRY)";
+      if (dspDot) dspDot.className = "w-2 h-2 rounded-full " + (audioEngine.dspActive
+        ? "bg-emerald-300 shadow-[0_0_8px_rgba(110,231,183,0.9)]"
+        : "bg-amber-300");
+      if (dspBtn) dspBtn.className = "lg-btn px-3 py-1.5 text-xs font-semibold flex items-center gap-1.5 " + (audioEngine.dspActive ? "lg-btn-emerald" : "lg-btn-amber");
+      const limBtn = liveEl("liveLimiterBtn");
+      if (limBtn) {
+        limBtn.textContent = audioEngine.limiterEnabled ? "Limiter: ON" : "Limiter: OFF";
+        limBtn.className = audioEngine.limiterEnabled
+          ? "lg-btn lg-btn-indigo px-3 py-1.5 text-xs font-mono"
+          : "lg-btn px-3 py-1.5 text-xs font-mono text-slate-300";
+      }
+    }
+
+    function initLivePowerAndDetails() {
+      const prefs = loadLivePrefs();
+      const rateSel = liveEl("liveMeterRateSelect");
+      const saverChk = liveEl("livePowerSaverCheck");
+      const awakeChk = liveEl("liveKeepAwakeCheck");
+      const suspendChk = liveEl("liveSuspendIdleCheck");
+      if (rateSel && [60, 30, 10].includes(parseInt(prefs.meterFps, 10))) rateSel.value = String(prefs.meterFps);
+      if (saverChk) saverChk.checked = !!prefs.powerSaver;
+      if (awakeChk) awakeChk.checked = !!prefs.keepAwake;
+      if (suspendChk) suspendChk.checked = !!prefs.suspendIdle;
+      liveRoutingState.lastActivityTs = performance.now();
+
+      try {
+        if (navigator.getBattery) {
+          navigator.getBattery().then((b) => {
+            liveRoutingState.battery = b;
+            const onBattChange = () => { applyLiveMeterFps(); refreshLiveDetails(); };
+            b.addEventListener("chargingchange", onBattChange);
+            b.addEventListener("levelchange", onBattChange);
+          }).catch(() => {});
+        }
+      } catch (_) {}
+
+      rateSel?.addEventListener("change", () => {
+        saveLivePrefs({ meterFps: parseInt(rateSel.value, 10) || 30 });
+        applyLiveMeterFps();
+        refreshLiveDetails();
+      });
+      saverChk?.addEventListener("change", () => {
+        saveLivePrefs({ powerSaver: !!saverChk.checked });
+        applyLiveMeterFps();
+        refreshLiveDetails();
+      });
+      awakeChk?.addEventListener("change", () => {
+        saveLivePrefs({ keepAwake: !!awakeChk.checked });
+        refreshWakeLock();
+      });
+      suspendChk?.addEventListener("change", () => {
+        saveLivePrefs({ suspendIdle: !!suspendChk.checked });
+        liveRoutingState.lastActivityTs = performance.now();
+        if (!suspendChk.checked) resumeAutoSuspendedContext();
+      });
+
+      audioEl.addEventListener("play", () => { liveRoutingState.lastActivityTs = performance.now(); resumeAutoSuspendedContext(); });
+      audioEl.addEventListener("pause", () => { liveRoutingState.lastActivityTs = performance.now(); });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "hidden") {
+          if (loadLivePrefs().suspendIdle && !liveRoutingState.active && audioEngine.ctx?.state === "running") {
+            audioEngine.ctx.suspend().then(() => { liveRoutingState.autoSuspended = true; }).catch(() => {});
+          }
+        } else {
+          resumeAutoSuspendedContext();
+          refreshWakeLock();
+        }
+      });
+
+      // Duplicated player controls (synced through the Analyze-tab handlers)
+      const liveMuteBtn = liveEl("liveMuteBtn");
+      liveMuteBtn?.addEventListener("click", () => {
+        liveEl("audioMuteBtn")?.click();
+        refreshLiveControlLabels();
+      });
+      const liveDspBtn = liveEl("liveDspToggleBtn");
+      liveDspBtn?.addEventListener("click", () => {
+        liveEl("audioDspToggleBtn")?.click();
+        refreshLiveControlLabels();
+      });
+      const liveLimBtn = liveEl("liveLimiterBtn");
+      liveLimBtn?.addEventListener("click", () => {
+        liveEl("audioLimiterBtn")?.click();
+        refreshLiveControlLabels();
+      });
+      const liveVol = liveEl("liveOutVolSlider");
+      liveVol?.addEventListener("input", (e) => {
+        const main = liveEl("audioOutputVolSlider");
+        if (main) {
+          main.value = e.target.value;
+          main.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+        refreshLiveControlLabels();
+      });
+      const liveClip = liveEl("liveClipLed");
+      liveClip?.addEventListener("click", () => {
+        liveEl("audioClipLed")?.click();
+        liveClip.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold text-slate-400 shrink-0 transition cursor-pointer";
+      });
+
+      applyLiveMeterFps();
+      refreshLiveControlLabels();
+      refreshLiveDetails();
+      setInterval(() => { refreshLiveDetails(); refreshLiveControlLabels(); }, 1000);
+    }
+
     initLiveRoutingUi();
+    initLivePowerAndDetails();
