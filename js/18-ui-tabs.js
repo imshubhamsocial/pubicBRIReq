@@ -294,7 +294,10 @@
           const dot = chip.querySelector("[data-chip-dot]");
           const txt = chip.querySelector("[data-chip-text]");
           if (txt && txt.textContent !== c.text) txt.textContent = c.text;
-          if (dot) dot.className = "w-2 h-2 rounded-full " + (c.on ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" : "bg-slate-500");
+          if (dot) {
+            const dotCls = "w-2 h-2 rounded-full " + (c.on ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.9)]" : "bg-slate-500");
+            if (dot.className !== dotCls) dot.className = dotCls;
+          }
         });
       }
       document.querySelectorAll("[data-chip]").forEach((chip) => {

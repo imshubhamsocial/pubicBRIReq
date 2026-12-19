@@ -115,14 +115,6 @@
       }
     }
 
-    window.__presetLibraryStep = function (dir) {
-      const sorted = [...presetLibraryState.entries].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
-      if (!sorted.length) { showToast("Preset library is empty.", "warn"); return; }
-      let idx = sorted.findIndex((e) => e.id === presetLibraryState.lastLoadedId);
-      idx = (idx + dir + sorted.length) % sorted.length;
-      loadLibraryEntry(sorted[idx].id);
-    };
-
     async function saveCurrentToLibrary() {
       if (!state.preset) {
         showToast("No preset loaded — load or build one first.", "warn");

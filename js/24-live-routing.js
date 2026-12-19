@@ -9,7 +9,7 @@
      * the persistent input bus in parallel with the file <audio> element
      * (see js/12), so switching sources never rebuilds the DSP branch.
      * Requires a secure context (HTTPS or localhost): getUserMedia,
-     * setSinkId and Web MIDI are unavailable on file://.
+     * setSinkId is unavailable on file://.
      */
     const LIVE_PREFS_KEY = "pubic.live.v1";
     const liveRoutingState = {
@@ -21,6 +21,11 @@
       meterRafId: null,
       active: false,
       busy: false,
+      wantActive: false,
+      restartTimer: null,
+      restartAttempt: 0,
+      activeDeviceId: "",
+      sinkListenerAttached: false,
       inputLabel: "",
       devicesKnown: false,
       battery: null,
@@ -66,7 +71,77 @@
           : "bg-slate-500");
       }
       const btn = liveEl("liveInputToggleBtn");
-      if (btn) btn.textContent = liveRoutingState.busy ? "Working…" : (live ? "Stop live input" : "Start live input");
+      if (btn) btn.textContent = liveRoutingState.busy ? "Working…" : ((live || liveRoutingState.wantActive) ? "Stop live input" : "Start live input");
+    }
+
+    // Device identity survives unplug/replug: deviceIds can change across
+    // sessions, so match primarily on (label, groupId). Legacy flat fields
+    // (inputDeviceId/inputLabel/outputLabel) are read as fallback and kept
+    // updated alongside the identity objects.
+    function getSavedInputIdentity() {
+      const p = loadLivePrefs();
+      if (p.inputDevice && (p.inputDevice.label || p.inputDevice.deviceId)) return p.inputDevice;
+      if (p.inputDeviceId || p.inputLabel) return { deviceId: p.inputDeviceId || "", label: p.inputLabel || "", groupId: "" };
+      return null;
+    }
+
+    function getSavedOutputIdentity() {
+      const p = loadLivePrefs();
+      if (p.outputDevice && (p.outputDevice.label || p.outputDevice.deviceId)) return p.outputDevice;
+      if (p.outputLabel) return { deviceId: "", label: p.outputLabel, groupId: "" };
+      return null;
+    }
+
+    function matchLiveDevice(devices, kind, saved) {
+      if (!saved || !devices?.length) return null;
+      const list = devices.filter((d) => d.kind === kind);
+      return list.find((d) => saved.label && d.label === saved.label && saved.groupId && d.groupId === saved.groupId)
+        || list.find((d) => saved.deviceId && d.deviceId === saved.deviceId)
+        || list.find((d) => saved.label && d.label === saved.label)
+        || null;
+    }
+
+    function persistSelectionIdentities() {
+      const patch = {};
+      const inSel = liveEl("liveInputSelect");
+      const inOpt = inSel?.selectedOptions?.[0];
+      const savedIn = getSavedInputIdentity();
+      if (inSel?.value && inOpt) {
+        const label = inOpt.dataset?.deviceLabel || "";
+        if (label || !savedIn?.label) {
+          patch.inputDevice = { deviceId: inSel.value, label, groupId: inOpt.dataset?.groupId || "" };
+          patch.inputDeviceId = inSel.value;
+          patch.inputLabel = label;
+        }
+      }
+      const outSel = liveEl("liveOutputSelect");
+      const outOpt = outSel?.selectedOptions?.[0];
+      const savedOut = getSavedOutputIdentity();
+      if (outSel?.value && outOpt) {
+        const label = outOpt.dataset?.deviceLabel || "";
+        if (label || !savedOut?.label) {
+          patch.outputDevice = { deviceId: outSel.value, label, groupId: outOpt.dataset?.groupId || "" };
+          patch.outputLabel = label;
+        }
+      }
+      if (Object.keys(patch).length) saveLivePrefs(patch);
+    }
+
+    function waitingForLabel() {
+      return liveRoutingState.inputLabel || getSavedInputIdentity()?.label || "input device";
+    }
+
+    // Backoff loop used while live intent is on but the device is absent
+    // (unplugged) or gone: replug auto-restarts with no button press.
+    function scheduleLiveRestart() {
+      if (!liveRoutingState.wantActive || liveRoutingState.active || liveRoutingState.busy) return;
+      if (liveRoutingState.restartTimer) return;
+      liveRoutingState.restartAttempt = (liveRoutingState.restartAttempt || 0) + 1;
+      const delay = Math.min(5000, 800 * Math.pow(1.6, liveRoutingState.restartAttempt - 1));
+      liveRoutingState.restartTimer = setTimeout(() => {
+        liveRoutingState.restartTimer = null;
+        if (liveRoutingState.wantActive && !liveRoutingState.active && !liveRoutingState.busy) startLiveInput();
+      }, Math.round(delay));
     }
 
     async function refreshLiveDeviceLists() {
@@ -86,11 +161,15 @@
           const opt = document.createElement("option");
           opt.value = d.deviceId;
           opt.dataset.deviceLabel = d.label || "";
+          opt.dataset.groupId = d.groupId || "";
           opt.textContent = d.label || `${fallbackLabel} ${i + 1}`;
           sel.appendChild(opt);
         });
-        const wanted = prev && list.some((d) => d.deviceId === prev) ? prev
-          : (prevLabel && list.find((d) => d.label === prevLabel)?.deviceId)
+        const savedIn = kind === "audioinput" ? getSavedInputIdentity() : null;
+        const savedMatch = savedIn ? matchLiveDevice(devices, kind, savedIn) : null;
+        const wanted = (savedMatch && savedMatch.deviceId)
+          || (prev && list.some((d) => d.deviceId === prev) ? prev : "")
+          || (prevLabel && list.find((d) => d.label === prevLabel)?.deviceId)
           || list.find((d) => /blackhole/i.test(d.label || ""))?.deviceId
           || list[0]?.deviceId || "";
         if (wanted) sel.value = wanted;
@@ -114,17 +193,54 @@
           const opt = document.createElement("option");
           opt.value = d.deviceId;
           opt.dataset.deviceLabel = d.label || "";
+          opt.dataset.groupId = d.groupId || "";
           opt.textContent = d.label || `Audio output ${i + 1}`;
           outputSel.appendChild(opt);
         });
         outputSel.disabled = !sinkSupported;
-        const savedLabel = loadLivePrefs().outputLabel || "";
-        const match = savedLabel && outs.find((d) => d.label === savedLabel);
-        if (match && match.deviceId !== "default") outputSel.value = match.deviceId;
+        // Remembered output survives unplug: absent from the list simply
+        // leaves the saved identity untouched (and the select on default)
+        // until the device reappears, when it is re-selected + re-applied.
+        const savedOut = getSavedOutputIdentity();
+        const matchOut = matchLiveDevice(devices, "audiooutput", savedOut);
+        if (matchOut && matchOut.deviceId !== "default") {
+          outputSel.value = matchOut.deviceId;
+          const ctxNow = audioEngine.ctx;
+          if (ctxNow && "setSinkId" in ctxNow && ctxNow.sinkId !== matchOut.deviceId) {
+            ctxNow.setSinkId(matchOut.deviceId)
+              .then(() => { updateLiveLatencyReadout(); })
+              .catch(() => {});
+            saveLivePrefs({
+              outputDevice: { deviceId: matchOut.deviceId, label: matchOut.label || "", groupId: matchOut.groupId || "" },
+              outputLabel: matchOut.label || ""
+            });
+          }
+        }
         const note = liveEl("liveOutputNote");
         if (note) note.textContent = sinkSupported
           ? "Output device (Chromium)"
           : "Output selection needs Chromium — using system default";
+      }
+
+      // Keep the sink listener attached once the context exists.
+      const ctxNow = audioEngine.ctx;
+      if (ctxNow && !liveRoutingState.sinkListenerAttached && "sinkchange" in ctxNow) {
+        liveRoutingState.sinkListenerAttached = true;
+        ctxNow.addEventListener("sinkchange", () => {
+          updateLiveLatencyReadout();
+          refreshLiveDeviceLists();
+        });
+      }
+
+      // Active input vanished (unplugged): keep intent, go to waiting so
+      // replug (devicechange or retry) restarts without a button press.
+      if (liveRoutingState.active && liveRoutingState.activeDeviceId) {
+        const stillThere = devices.some((d) => d.kind === "audioinput" && d.deviceId === liveRoutingState.activeDeviceId);
+        if (!stillThere) {
+          stopLiveInput({ keepIntent: true });
+          setLiveRoutingStatus(`Waiting for ${waitingForLabel()}…`, false);
+          scheduleLiveRestart();
+        }
       }
     }
 
@@ -159,10 +275,14 @@
       const ctx = audioEngine.ctx;
       if (!sel || !ctx || !("setSinkId" in ctx)) return false;
       const deviceId = sel.value || "";
-      const label = sel.selectedOptions?.[0]?.dataset?.deviceLabel || sel.selectedOptions?.[0]?.textContent || "";
+      const opt = sel.selectedOptions?.[0];
+      const label = opt?.dataset?.deviceLabel || opt?.textContent || "";
       try {
         await ctx.setSinkId(deviceId);
-        saveLivePrefs({ outputLabel: deviceId ? label : "" });
+        saveLivePrefs({
+          outputDevice: deviceId ? { deviceId, label, groupId: opt?.dataset?.groupId || "" } : null,
+          outputLabel: deviceId ? label : ""
+        });
         updateLiveLatencyReadout();
         return true;
       } catch (err) {
@@ -182,12 +302,25 @@
         return;
       }
       liveRoutingState.busy = true;
+      liveRoutingState.wantActive = true;
       setLiveRoutingStatus("Requesting device…", false);
       try {
         const ctx = ensureAudioContextInitialized();
         const prefs = readLiveCtxPrefs();
         const sel = liveEl("liveInputSelect");
-        const deviceId = sel?.value || "";
+        // Resolve the remembered device by identity; if it is currently
+        // absent (unplugged), wait for it instead of failing — the retry
+        // loop (scheduleLiveRestart) picks it up when it reappears.
+        let enumerated = [];
+        try { enumerated = await navigator.mediaDevices.enumerateDevices(); } catch (_) {}
+        const savedIn = getSavedInputIdentity();
+        const savedMatch = matchLiveDevice(enumerated, "audioinput", savedIn);
+        if (savedIn && enumerated.length > 0 && !savedMatch) {
+          setLiveRoutingStatus(`Waiting for ${savedIn.label || "input device"}…`, false);
+          scheduleLiveRestart();
+          return;
+        }
+        const deviceId = savedMatch?.deviceId || sel?.value || "";
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             deviceId: deviceId ? { exact: deviceId } : undefined,
@@ -200,7 +333,9 @@
         });
         const track = stream.getAudioTracks()[0];
         liveRoutingState.inputLabel = track?.label || sel?.selectedOptions?.[0]?.textContent || "";
-        saveLivePrefs({ inputLabel: liveRoutingState.inputLabel, inputDeviceId: deviceId });
+        try { liveRoutingState.activeDeviceId = track?.getSettings?.().deviceId || deviceId || ""; }
+        catch (_) { liveRoutingState.activeDeviceId = deviceId || ""; }
+        saveLivePrefs({ inputLabel: liveRoutingState.inputLabel, inputDeviceId: liveRoutingState.activeDeviceId || deviceId });
 
         const sourceNode = ctx.createMediaStreamSource(stream);
         const gainNode = ctx.createGain();
@@ -213,6 +348,7 @@
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 1024;
         gainNode.connect(analyser);
+        liveRoutingState.analyserConnected = true;
 
         liveRoutingState.stream = stream;
         liveRoutingState.sourceNode = sourceNode;
@@ -223,9 +359,10 @@
 
         if (track) {
           track.addEventListener("ended", () => {
-            if (liveRoutingState.stream === stream) {
-              stopLiveInput();
-              showToast("Live input device ended.", "warn");
+            if (liveRoutingState.stream === stream && liveRoutingState.wantActive) {
+              stopLiveInput({ keepIntent: true });
+              setLiveRoutingStatus(`Waiting for ${waitingForLabel()}…`, false);
+              scheduleLiveRestart();
             }
           });
         }
@@ -243,26 +380,39 @@
         }
 
         liveRoutingState.lastActivityTs = performance.now();
+        liveRoutingState.restartAttempt = 0;
+        saveLivePrefs({ liveWasActive: true });
         refreshWakeLock();
         await refreshLiveDeviceLists();
+        persistSelectionIdentities();
         startLiveInputMeterLoop();
         updateLiveLatencyReadout();
         setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
         showToast(`Live input: ${liveRoutingState.inputLabel || "audio input"} — route app audio to the matching virtual device output.`, "success");
       } catch (err) {
         const name = err?.name || "";
-        const hint = name === "NotAllowedError"
-          ? "Microphone permission denied — allow it in the browser site settings (see the mic prompt)."
-          : name === "NotFoundError" || name === "OverconstrainedError"
-            ? "Input device not found — refresh the device list and pick another input."
-            : (err?.message || String(err));
-        showToast(`Live input failed: ${hint}`, "error");
-        setLiveRoutingStatus("Live input idle", false);
+        if ((name === "NotFoundError" || name === "OverconstrainedError") && liveRoutingState.wantActive) {
+          // Device absent (unplugged): wait quietly and retry on replug.
+          setLiveRoutingStatus(`Waiting for ${waitingForLabel()}…`, false);
+          scheduleLiveRestart();
+        } else if (name === "NotAllowedError") {
+          liveRoutingState.wantActive = false;
+          saveLivePrefs({ liveWasActive: false });
+          showToast("Live input failed: Microphone permission denied — allow it in the browser site settings (see the mic prompt).", "error");
+          setLiveRoutingStatus("Live input idle", false);
+        } else {
+          showToast(`Live input failed: ${err?.message || String(err)}`, "error");
+          setLiveRoutingStatus("Live input idle", false);
+        }
       } finally {
         liveRoutingState.busy = false;
-        setLiveRoutingStatus(liveRoutingState.active
-          ? `Live: ${liveRoutingState.inputLabel || "audio input"}`
-          : "Live input idle", liveRoutingState.active);
+        if (liveRoutingState.active) {
+          setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
+        } else if (liveRoutingState.wantActive) {
+          setLiveRoutingStatus(`Waiting for ${waitingForLabel()}…`, false);
+        } else {
+          setLiveRoutingStatus("Live input idle", false);
+        }
       }
     }
 
@@ -272,6 +422,19 @@
       const tick = (ts) => {
         liveRoutingState.meterRafId = requestAnimationFrame(tick);
         if (!liveRoutingState.active || !liveRoutingState.analyser) return;
+        // Input analyser only feeds the Live-tab readout: disconnect it
+        // while another tab is shown so it costs no render-thread work.
+        const liveTabNow = (window.__uiActiveTab || "analyze") === "live";
+        if (!liveTabNow && liveRoutingState.analyserConnected) {
+          try { liveRoutingState.gainNode?.disconnect(liveRoutingState.analyser); } catch (_) {}
+          liveRoutingState.analyserConnected = false;
+          return;
+        }
+        if (liveTabNow && !liveRoutingState.analyserConnected) {
+          try { liveRoutingState.gainNode?.connect(liveRoutingState.analyser); } catch (_) {}
+          liveRoutingState.analyserConnected = true;
+        }
+        if (!liveRoutingState.analyserConnected) return;
         const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 33;
         if (ts - (liveRoutingState.lastMeterTs || 0) < meterGap) return;
         liveRoutingState.lastMeterTs = ts;
@@ -290,8 +453,23 @@
       liveRoutingState.meterRafId = requestAnimationFrame(tick);
     }
 
-    function stopLiveInput() {
-      if (!liveRoutingState.active) return;
+    // opts.keepIntent: teardown for unplug/restart paths — live intent
+    // (wantActive + persisted liveWasActive) survives so replug restarts.
+    function stopLiveInput(opts = {}) {
+      const keepIntent = !!opts.keepIntent;
+      if (!keepIntent) {
+        liveRoutingState.wantActive = false;
+        liveRoutingState.restartAttempt = 0;
+        if (liveRoutingState.restartTimer) {
+          clearTimeout(liveRoutingState.restartTimer);
+          liveRoutingState.restartTimer = null;
+        }
+        saveLivePrefs({ liveWasActive: false });
+      }
+      if (!liveRoutingState.active) {
+        if (!keepIntent) setLiveRoutingStatus("Live input idle", false);
+        return;
+      }
       const ctx = audioEngine.ctx;
       const gainNode = liveRoutingState.gainNode;
       const sourceNode = liveRoutingState.sourceNode;
@@ -312,8 +490,42 @@
       }
       if (stream) stream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
       liveRoutingState.lastActivityTs = performance.now();
+      liveRoutingState.analyserConnected = false;
+      liveRoutingState.activeDeviceId = "";
       refreshWakeLock();
-      setLiveRoutingStatus("Live input idle", false);
+      if (!keepIntent) setLiveRoutingStatus("Live input idle", false);
+    }
+
+    // Stream restart for settings that only apply to a fresh stream
+    // (input device). Gain patches live; output sink switches live;
+    // context rate/latency apply on reload (auto-start then reopens).
+    function restartLiveInput() {
+      if (liveRoutingState.busy) return;
+      if (liveRoutingState.active) stopLiveInput({ keepIntent: true });
+      startLiveInput();
+    }
+
+    // Auto-start after reload when the previous session left live input on
+    // (persisted liveWasActive). Permission previously granted = no prompt;
+    // a suspended context (autoplay policy) resumes on first gesture.
+    function maybeAutoStartLiveInput() {
+      if (!loadLivePrefs().liveWasActive) return;
+      let savedTab = "";
+      try { savedTab = localStorage.getItem("biriUiActiveTab") || ""; } catch (_) {}
+      if (savedTab === "mushra" || (window.__uiActiveTab || "") === "mushra") return;
+      const resumeOnce = () => {
+        if (audioEngine.ctx?.state === "suspended") audioEngine.ctx.resume().catch(() => {});
+        window.removeEventListener("pointerdown", resumeOnce);
+        window.removeEventListener("keydown", resumeOnce);
+      };
+      window.addEventListener("pointerdown", resumeOnce);
+      window.addEventListener("keydown", resumeOnce);
+      setTimeout(() => {
+        if (liveRoutingState.active || liveRoutingState.busy) return;
+        // startLiveInput manages intent: absent device -> waiting + retry;
+        // permission denied -> intent cleared there.
+        startLiveInput();
+      }, 600);
     }
 
     function initLiveRoutingUi() {
@@ -333,7 +545,7 @@
       }
 
       toggleBtn.addEventListener("click", () => {
-        if (liveRoutingState.active) stopLiveInput();
+        if (liveRoutingState.active || liveRoutingState.wantActive) stopLiveInput();
         else startLiveInput();
       });
       refreshBtn?.addEventListener("click", () => {
@@ -348,6 +560,11 @@
         }
       });
       outputSel?.addEventListener("change", () => { applyLiveOutputSink(); });
+      const inputSel = liveEl("liveInputSelect");
+      inputSel?.addEventListener("change", () => {
+        persistSelectionIdentities();
+        if (liveRoutingState.active || liveRoutingState.wantActive) restartLiveInput();
+      });
       const onCtxPrefChange = () => {
         if (typeof saveSettingsNow === "function") saveSettingsNow();
         updateLiveLatencyReadout();
@@ -356,10 +573,14 @@
       lhSel?.addEventListener("change", onCtxPrefChange);
 
       if (navigator.mediaDevices?.addEventListener) {
-        navigator.mediaDevices.addEventListener("devicechange", () => { refreshLiveDeviceLists(); });
-      }
-      if (audioEngine.ctx && "sinkchange" in audioEngine.ctx) {
-        audioEngine.ctx.addEventListener("sinkchange", () => { updateLiveLatencyReadout(); });
+        navigator.mediaDevices.addEventListener("devicechange", async () => {
+          await refreshLiveDeviceLists();
+          // Replug while waiting: start immediately (the backoff retry
+          // would also catch it within a few seconds).
+          if (liveRoutingState.wantActive && !liveRoutingState.active && !liveRoutingState.busy) {
+            startLiveInput();
+          }
+        });
       }
       // Restore the saved output sink once the (single) context exists.
       const restoreSink = setInterval(() => {
@@ -503,8 +724,6 @@
       setLiveDetail("liveDetailFps", liveRoutingState.active
         ? `${liveRoutingState.meterFpsMeasured} fps (target ${effectiveLiveMeterFps()})`
         : `target ${effectiveLiveMeterFps()} fps`);
-      // Last MIDI
-      setLiveDetail("liveDetailMidi", window.__lastMidiEvent || "—");
       maybeAutoSuspendContext();
     }
 
@@ -627,6 +846,7 @@
       refreshLiveControlLabels();
       refreshLiveDetails();
       setInterval(() => { refreshLiveDetails(); refreshLiveControlLabels(); }, 1000);
+      maybeAutoStartLiveInput();
     }
 
     initLiveRoutingUi();

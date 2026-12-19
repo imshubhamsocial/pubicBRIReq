@@ -51,11 +51,29 @@
       return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
     }
 
+    // FFT tap is only analyzed while the Analyze tab (graph) is visible.
+    // Off-tab, disconnect it so the 8192-pt analyser stops consuming the
+    // audio render thread; the meter loop re-syncs this on tab changes.
+    function syncFftTap() {
+      const ae = audioEngine;
+      if (!ae.ctx || !ae.fftAnalyser || !ae.outputGainNode) return;
+      const want = (window.__uiActiveTab || "analyze") === "analyze";
+      if (want && !ae.fftTapConnected) {
+        const finalOut = ae.limiterEnabled ? ae.limiterNode : ae.outputGainNode;
+        try { finalOut.connect(ae.fftAnalyser); ae.fftTapConnected = true; } catch (_) {}
+      } else if (!want && ae.fftTapConnected) {
+        try { ae.outputGainNode.disconnect(ae.fftAnalyser); } catch (_) {}
+        try { ae.limiterNode.disconnect(ae.fftAnalyser); } catch (_) {}
+        ae.fftTapConnected = false;
+      }
+    }
+
     function wireOutputStage() {
       if (!audioEngine.ctx || !audioEngine.outputGainNode) return;
       const ctx = audioEngine.ctx;
       try { audioEngine.outputGainNode.disconnect(); } catch (_) {}
       try { audioEngine.limiterNode.disconnect(); } catch (_) {}
+      audioEngine.fftTapConnected = false;
 
       const finalOut = audioEngine.limiterEnabled ? audioEngine.limiterNode : audioEngine.outputGainNode;
       if (audioEngine.limiterEnabled) {
@@ -63,7 +81,7 @@
       }
       finalOut.connect(ctx.destination);
       finalOut.connect(audioEngine.meterSplitter);
-      finalOut.connect(audioEngine.fftAnalyser);
+      syncFftTap();
     }
 
     // Live-routing latency prefs (persisted via pubic.settings.v1 controls,
@@ -247,7 +265,8 @@
       if (audioEngine.liveBrirWetGain) audioEngine.liveBrirWetGain.gain.setTargetAtTime(wet, now, 0.012);
     }
 
-    // Clickless patch of a retained branch AudioParam (MIDI continuous
+    // Clickless patch of a retained branch AudioParam (continuous
+    // Clickless patch of a retained branch AudioParam (continuous
     // controls). Returns false when the param is unavailable, so callers
     // can fall back to a state write + throttled rebuild.
     function patchAudioParam(param, linearValue) {
@@ -273,7 +292,7 @@
       let liveWetGain = null;
       let liveDryGain = null;
       let brirWired = false;
-      // Retained AudioParams for clickless live patching (MIDI knobs patch
+      // Retained AudioParams for clickless live patching (continuous controls patch
       // these directly instead of rebuilding the whole branch). Nodes are
       // created even at identity values (unity gains) so every supported
       // stage is patchable; steady-state audio is unchanged.
@@ -304,7 +323,7 @@
         const { dry, wet } = computeLiveBrirGains(irStage);
         // Dry-only chain (wet exactly 0): skip the 4 convolvers entirely —
         // audio-identical, saves the heaviest nodes' CPU + buffers. Raising
-        // dw later patches liveWetGain==null, which MIDI/UI treat as a
+        // dw later patches liveWetGain==null, which live controls treat as a
         // rebuild trigger (js/25), restoring the convolvers.
         if (wet <= 1e-9) {
           const dryOnlyGain = track(ctx.createGain());
@@ -719,14 +738,21 @@
         const pctL = Math.max(0, Math.min(100, ((dbfsL + 60) / 60) * 100));
         const pctR = Math.max(0, Math.min(100, ((dbfsR + 60) / 60) * 100));
 
-        barL.style.width = `${pctL.toFixed(1)}%`;
-        barR.style.width = `${pctR.toFixed(1)}%`;
-        dbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
-        dbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
-        if (liveBarL) liveBarL.style.width = `${pctL.toFixed(1)}%`;
-        if (liveBarR) liveBarR.style.width = `${pctR.toFixed(1)}%`;
-        if (liveDbL) liveDbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
-        if (liveDbR) liveDbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+        // Tab-aware writes: only the visible tab's readouts are updated
+        // (transform scaleX = compositor-only, no layout). Clip LED below
+        // is event-rare and still written for both.
+        const meterTab = window.__uiActiveTab || "analyze";
+        if (meterTab === "analyze") {
+          barL.style.transform = `scaleX(${pctL / 100})`;
+          barR.style.transform = `scaleX(${pctR / 100})`;
+          dbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
+          dbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+        } else if (meterTab === "live") {
+          if (liveBarL) liveBarL.style.transform = `scaleX(${pctL / 100})`;
+          if (liveBarR) liveBarR.style.transform = `scaleX(${pctR / 100})`;
+          if (liveDbL) liveDbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
+          if (liveDbR) liveDbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+        }
 
         if (peakL >= 0.99 || peakR >= 0.99) {
           audioEngine.clipped = true;
@@ -734,6 +760,8 @@
           if (liveClipLed) liveClipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition cursor-pointer";
         }
         }
+
+        syncFftTap();
 
         // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~30 fps).
         // Gated on the Analyze tab being visible: a full graph redraw at

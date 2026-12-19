@@ -95,7 +95,7 @@
     function pollUndoState() {
       if (undoApplying || undoSuppressPoll || !undoLastSnap) return;
       // Off the Analyze tab the graph/settings are not being edited by hand
-      // (MIDI patches still land), so poll at ~1.8 s instead of 300 ms to
+      // (live param patches still land), so poll at ~1.8 s instead of 300 ms to
       // cut the constant snapshot/hash + settings-build churn.
       const activeTab = window.__uiActiveTab;
       if (activeTab && activeTab !== "analyze" && (++undoPollTick % 6) !== 0) return;

@@ -557,7 +557,7 @@
 
       renderCanvas();
 
-      // opts.skipAudio: analyzer-only refresh (graph follows MIDI patches
+      // opts.skipAudio: analyzer-only refresh (graph follows live param patches
       // without rebuilding the live DSP branch).
       if (!opts?.skipAudio && typeof scheduleAudioDspUpdate === "function") {
         scheduleAudioDspUpdate();
