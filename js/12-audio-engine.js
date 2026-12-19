@@ -20,6 +20,7 @@
       meterTimeBufR: null,
       activeBranch: null,
       activePatch: null,
+      meterTapConnected: false,
       ctxPrefsApplied: null,
       liveBrirWetGain: null,
       liveBrirDryGain: null,
@@ -65,6 +66,24 @@
         try { ae.outputGainNode.disconnect(ae.fftAnalyser); } catch (_) {}
         try { ae.limiterNode.disconnect(ae.fftAnalyser); } catch (_) {}
         ae.fftTapConnected = false;
+      }
+    }
+
+    // Peak-meter analysers only feed Analyze/Live readouts. On the MUSHRA
+    // tab (no meters visible) disconnect them so they cost no render work;
+    // the meter loop re-syncs this on tab changes (like syncFftTap).
+    function syncMeterTap() {
+      const ae = audioEngine;
+      if (!ae.ctx || !ae.meterSplitter || !ae.analyserL || !ae.analyserR) return;
+      const want = (window.__uiActiveTab || "analyze") !== "mushra";
+      if (want && !ae.meterTapConnected) {
+        try { ae.meterSplitter.connect(ae.analyserL, 0); } catch (_) {}
+        try { ae.meterSplitter.connect(ae.analyserR, 1); } catch (_) {}
+        ae.meterTapConnected = true;
+      } else if (!want && ae.meterTapConnected) {
+        try { ae.meterSplitter.disconnect(ae.analyserL); } catch (_) {}
+        try { ae.meterSplitter.disconnect(ae.analyserR); } catch (_) {}
+        ae.meterTapConnected = false;
       }
     }
 
@@ -146,6 +165,7 @@
       audioEngine.meterTimeBufR = new Float32Array(audioEngine.analyserR.fftSize);
       audioEngine.meterSplitter.connect(audioEngine.analyserL, 0);
       audioEngine.meterSplitter.connect(audioEngine.analyserR, 1);
+      audioEngine.meterTapConnected = true;
 
       audioEngine.fftAnalyser = ctx.createAnalyser();
       audioEngine.fftAnalyser.fftSize = 8192;
@@ -200,8 +220,21 @@
       // as the reference EffeTune playback prepares the IR asset.
       const preparedChs = prepareBrirEffeTune(mapIndices.map((idx) => rawChs[idx]), srcFs, irStageParams || {}).channels;
 
-      const buildMonoBuffer = async (samples) => {
-        const windowed = applyAuditoryWindow(samples, srcFs, state.brirTimeWindow);
+      // Window first (shared across channels), then trim trailing samples
+      // below -120 dBFS jointly across channels (preserves inter-channel
+      // timing). Dropped material is < 2^-20 amplitude; only applied when
+      // it saves >10% of convolver length. Bounded by tests/equivalence.py.
+      const windowedChs = preparedChs.map((ch) => applyAuditoryWindow(ch, srcFs, state.brirTimeWindow));
+      const SILENCE_EPS = Math.pow(2, -20);
+      let trimLen = windowedChs[0] ? windowedChs[0].length : 0;
+      for (const ch of windowedChs) {
+        for (let i = ch.length - 1; i >= 0; i--) {
+          if (Math.abs(ch[i]) > SILENCE_EPS) { if (i + 1 < trimLen) trimLen = i + 1; break; }
+        }
+      }
+      const doTrim = trimLen > 0 && windowedChs[0] && trimLen < windowedChs[0].length * 0.9;
+
+      const buildMonoBuffer = async (windowed) => {
         const len = windowed.length;
         const srcBuf = bufCtx.createBuffer(1, len, srcFs);
         const chData = srcBuf.getChannelData(0);
@@ -222,7 +255,7 @@
       };
 
       const [bufLL, bufLR, bufRL, bufRR] = await Promise.all(
-        preparedChs.map((ch) => buildMonoBuffer(ch))
+        windowedChs.map((ch) => buildMonoBuffer(doTrim ? ch.subarray(0, trimLen) : ch))
       );
       const res = { LL: bufLL, LR: bufLR, RL: bufRL, RR: bufRR };
       if (opts?.channels) {
@@ -323,8 +356,8 @@
         const { dry, wet } = computeLiveBrirGains(irStage);
         // Dry-only chain (wet exactly 0): skip the 4 convolvers entirely —
         // audio-identical, saves the heaviest nodes' CPU + buffers. Raising
-        // dw later patches liveWetGain==null, which live controls treat as a
-        // rebuild trigger (js/25), restoring the convolvers.
+        // dw later goes through a branch rebuild (recalculateAll), which
+        // restores the convolvers.
         if (wet <= 1e-9) {
           const dryOnlyGain = track(ctx.createGain());
           dryOnlyGain.gain.value = dry;
@@ -393,12 +426,16 @@
 
           if (stage.name === "Volume") {
             const vl = Number(p.vl) || 0;
-            const g = track(ctx.createGain());
-            g.gain.value = Math.pow(10.0, vl / 20.0);
-            patch.volumeGain = g.gain;
-            cur.connect(g);
-            cur = g;
-            if (Math.abs(vl) > 1e-5) summaryParts.push(`Vol ${vl >= 0 ? "+" : ""}${vl.toFixed(1)}dB`);
+            // Identity volume (0 dB) emits no node — a unity gain is an
+            // exact pass-through, so this is sample-identical and cheaper.
+            if (Math.abs(vl) > 1e-5) {
+              const g = track(ctx.createGain());
+              g.gain.value = Math.pow(10.0, vl / 20.0);
+              patch.volumeGain = g.gain;
+              cur.connect(g);
+              cur = g;
+              summaryParts.push(`Vol ${vl >= 0 ? "+" : ""}${vl.toFixed(1)}dB`);
+            }
           } else if (stage.name === "IR Reverb") {
             cur = appendTrueStereoBrir(cur, stage);
           } else if (stage.name === "Tilt EQ") {
@@ -426,23 +463,27 @@
             }
           } else if (stage.name === "Stereo Blend") {
             const s = Math.max(0, Math.min(2, Number(p.stereo ?? 1)));
-            const split = track(ctx.createChannelSplitter(2));
-            const merge = track(ctx.createChannelMerger(2));
-            const gSame = 0.5 + 0.5 * s;
-            const gCross = 0.5 - 0.5 * s;
-            const gLL = track(ctx.createGain()); gLL.gain.value = gSame;
-            const gRR = track(ctx.createGain()); gRR.gain.value = gSame;
-            const gLR = track(ctx.createGain()); gLR.gain.value = gCross;
-            const gRL = track(ctx.createGain()); gRL.gain.value = gCross;
-            patch.blendSame = [gLL.gain, gRR.gain];
-            patch.blendCross = [gLR.gain, gRL.gain];
-            cur.connect(split);
-            split.connect(gLL, 0); gLL.connect(merge, 0, 0);
-            split.connect(gRL, 1); gRL.connect(merge, 0, 0);
-            split.connect(gLR, 0); gLR.connect(merge, 0, 1);
-            split.connect(gRR, 1); gRR.connect(merge, 0, 1);
-            cur = merge;
-            if (Math.abs(s - 1.0) > 1e-4) summaryParts.push(`Blend ${Math.round(s * 100)}%`);
+            // Identity blend (100%) emits no splitter/merger/gains — the
+            // 0.5/0.5 matrix is an exact pass-through (sample-identical).
+            if (Math.abs(s - 1.0) > 1e-4) {
+              const split = track(ctx.createChannelSplitter(2));
+              const merge = track(ctx.createChannelMerger(2));
+              const gSame = 0.5 + 0.5 * s;
+              const gCross = 0.5 - 0.5 * s;
+              const gLL = track(ctx.createGain()); gLL.gain.value = gSame;
+              const gRR = track(ctx.createGain()); gRR.gain.value = gSame;
+              const gLR = track(ctx.createGain()); gLR.gain.value = gCross;
+              const gRL = track(ctx.createGain()); gRL.gain.value = gCross;
+              patch.blendSame = [gLL.gain, gRR.gain];
+              patch.blendCross = [gLR.gain, gRL.gain];
+              cur.connect(split);
+              split.connect(gLL, 0); gLL.connect(merge, 0, 0);
+              split.connect(gRL, 1); gRL.connect(merge, 0, 0);
+              split.connect(gLR, 0); gLR.connect(merge, 0, 1);
+              split.connect(gRR, 1); gRR.connect(merge, 0, 1);
+              cur = merge;
+              summaryParts.push(`Blend ${Math.round(s * 100)}%`);
+            }
           } else if (stage.name === "Crossfeed Filter") {
             const xGain = Math.pow(10.0, (p.lv ?? -7.8) / 20.0);
             const delaySec = Math.max(0, Math.min(0.05, (p.dl ?? 0.3) / 1000.0));
@@ -450,17 +491,21 @@
             const split = track(ctx.createChannelSplitter(2));
             const merge = track(ctx.createChannelMerger(2));
             const makeCrossPath = () => {
-              const dly = track(ctx.createDelay(0.1));
-              dly.delayTime.value = delaySec;
               const lp = track(ctx.createBiquadFilter());
               lp.type = "lowpass";
               lp.frequency.value = lf;
               lp.Q.value = 0.7071;
               const g = track(ctx.createGain());
               g.gain.value = xGain;
-              dly.connect(lp);
               lp.connect(g);
-              return { in: dly, out: g };
+              // Zero delay is an exact pass-through: skip the DelayNode.
+              if (delaySec > 0) {
+                const dly = track(ctx.createDelay(0.1));
+                dly.delayTime.value = delaySec;
+                dly.connect(lp);
+                return { in: dly, out: g };
+              }
+              return { in: lp, out: g };
             };
             const xLR = makeCrossPath();
             const xRL = makeCrossPath();
@@ -503,22 +548,21 @@
                 const split = track(ctx.createChannelSplitter(2));
                 const merge = track(ctx.createChannelMerger(2));
                 cur.connect(split);
-                const passGain = track(ctx.createGain());
+                // Untouched channel passes straight through (was a unity
+                // GainNode — exact pass-through, removed for graph leanness).
                 let chCur = track(ctx.createGain());
                 if (Math.abs(mg) > 1e-5) chCur.gain.value = Math.pow(10.0, mg / 20.0);
                 patch.peqMasterGain = chCur.gain;
 
                 if (ch === "L") {
                   split.connect(chCur, 0);
-                  split.connect(passGain, 1);
+                  split.connect(merge, 1, 1);
                   for (const b of activeBands) chCur = appendIirBiquad(chCur, b.t, b.f, b.g, b.q, true);
                   chCur.connect(merge, 0, 0);
-                  passGain.connect(merge, 0, 1);
                 } else {
-                  split.connect(passGain, 0);
+                  split.connect(merge, 0, 0);
                   split.connect(chCur, 1);
                   for (const b of activeBands) chCur = appendIirBiquad(chCur, b.t, b.f, b.g, b.q, true);
-                  passGain.connect(merge, 0, 0);
                   chCur.connect(merge, 0, 1);
                 }
                 cur = merge;
@@ -527,19 +571,22 @@
             }
           } else if (stage.name === "Stereo Balance") {
             const bl = Math.max(-1, Math.min(1, Number(p.bl) || 0));
-            const split = track(ctx.createChannelSplitter(2));
-            const merge = track(ctx.createChannelMerger(2));
-            const gL = track(ctx.createGain());
-            const gR = track(ctx.createGain());
-            gL.gain.value = bl > 0 ? Math.max(1e-6, 1.0 - bl) : 1.0;
-            gR.gain.value = bl < 0 ? Math.max(1e-6, 1.0 + bl) : 1.0;
-            patch.balanceL = gL.gain;
-            patch.balanceR = gR.gain;
-            cur.connect(split);
-            split.connect(gL, 0); gL.connect(merge, 0, 0);
-            split.connect(gR, 1); gR.connect(merge, 0, 1);
-            cur = merge;
-            if (Math.abs(bl) > 1e-5) summaryParts.push(`Bal ${bl >= 0 ? "+" : ""}${bl.toFixed(2)}`);
+            // Centered balance emits no splitter/gains/merger (identity).
+            if (Math.abs(bl) > 1e-5) {
+              const split = track(ctx.createChannelSplitter(2));
+              const merge = track(ctx.createChannelMerger(2));
+              const gL = track(ctx.createGain());
+              const gR = track(ctx.createGain());
+              gL.gain.value = bl > 0 ? Math.max(1e-6, 1.0 - bl) : 1.0;
+              gR.gain.value = bl < 0 ? Math.max(1e-6, 1.0 + bl) : 1.0;
+              patch.balanceL = gL.gain;
+              patch.balanceR = gR.gain;
+              cur.connect(split);
+              split.connect(gL, 0); gL.connect(merge, 0, 0);
+              split.connect(gR, 1); gR.connect(merge, 0, 1);
+              cur = merge;
+              summaryParts.push(`Bal ${bl >= 0 ? "+" : ""}${bl.toFixed(2)}`);
+            }
           }
         }
       }
@@ -717,8 +764,11 @@
         if (ts - (audioEngine.lastMeterTs || 0) < meterGap) return;
         audioEngine.lastMeterTs = ts;
 
-        const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive())
-          || (!audioEl.paused && !audioEl.ended && audioEngine.trackLoaded);
+        const meterTab = window.__uiActiveTab || "analyze";
+        // No meters are visible on MUSHRA: skip peak computation entirely
+        // (meterWasPlaying still writes the rest state once on transition).
+        const isPlaying = meterTab !== "mushra" && ((typeof isLiveInputActive === "function" && isLiveInputActive())
+          || (!audioEl.paused && !audioEl.ended && audioEngine.trackLoaded));
 
         // 1. Stereo Peak dBFS Meter — skipped entirely while idle (one final
         //    pass on the playing->stopped transition writes the rest state).
@@ -741,7 +791,6 @@
         // Tab-aware writes: only the visible tab's readouts are updated
         // (transform scaleX = compositor-only, no layout). Clip LED below
         // is event-rare and still written for both.
-        const meterTab = window.__uiActiveTab || "analyze";
         if (meterTab === "analyze") {
           barL.style.transform = `scaleX(${pctL / 100})`;
           barR.style.transform = `scaleX(${pctR / 100})`;
@@ -762,6 +811,7 @@
         }
 
         syncFftTap();
+        syncMeterTap();
 
         // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~30 fps).
         // Gated on the Analyze tab being visible: a full graph redraw at

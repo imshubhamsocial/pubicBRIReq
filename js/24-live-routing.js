@@ -130,7 +130,9 @@
     }
 
     function waitingForLabel() {
-      return liveRoutingState.inputLabel || getSavedInputIdentity()?.label || "input device";
+      // Saved identity wins while waiting: inputLabel can be stale from a
+      // previous session/device when the remembered device is unplugged.
+      return getSavedInputIdentity()?.label || liveRoutingState.inputLabel || "input device";
     }
 
     // Backoff loop used while live intent is on but the device is absent
