@@ -10,7 +10,7 @@
      * ============================================================================
      */
     (function initUiTabs() {
-      const TAB_IDS = ["analyze", "mushra"];
+      const TAB_IDS = ["analyze", "live", "mushra"];
       const TAB_MIGRATE = { listen: "analyze", eq: "analyze", synthesize: "binaural", binaural: "mushra", export: "analyze" };
       const LS_KEY = "biriUiActiveTab";
 
@@ -172,6 +172,13 @@
       setSumOpen = wireDropdown("sumPopoverBtn", "sumPopover", () => { setDisplayOpen(false); setEffetuneOpen(false); });
       setEffetuneOpen = wireDropdown("effetunePopoverBtn", "effetunePopover", () => { setDisplayOpen(false); setSumOpen(false); });
 
+      // --- Live workspace: routing panel (inside the shared player section
+      // in markup) moves into its own tab home. The player section itself is
+      // multi-panel ("analyze live") and stays put. ---
+      const liveRoutingPanel = document.getElementById("liveRoutingPanel");
+      const liveWorkspacePanel = document.getElementById("liveWorkspacePanel");
+      if (liveRoutingPanel && liveWorkspacePanel) liveWorkspacePanel.appendChild(liveRoutingPanel);
+
       // --- SUM Config card -> toolbar host beside Display; Binaural studio -> graph sidebar ---
       const sumHost = document.getElementById("sumConfigHost");
       const sumModeEl = document.getElementById("brirSumMode");
@@ -189,7 +196,7 @@
       const tabButtons = Array.from(document.querySelectorAll("[data-ui-tab-btn]"));
       const panels = Array.from(document.querySelectorAll("[data-ui-tab-panel]"));
 
-      const tabScrollY = { analyze: 0, mushra: 0 };
+      const tabScrollY = { analyze: 0, live: 0, mushra: 0 };
       function activateTab(id, focusBtn = false) {
         if (TAB_MIGRATE[id]) id = TAB_MIGRATE[id];
         if (!TAB_IDS.includes(id)) id = "analyze";
@@ -204,8 +211,10 @@
           if (on && focusBtn) btn.focus();
         }
         for (const panel of panels) {
-          panel.hidden = panel.getAttribute("data-ui-tab-panel") !== id;
+          // Multi-value panels ("analyze live") show on every listed tab.
+          panel.hidden = !panel.getAttribute("data-ui-tab-panel").split(/\s+/).includes(id);
         }
+        window.__uiActiveTab = id;
         try { localStorage.setItem(LS_KEY, id); } catch (_) {}
         if (switched) {
           // Restore the incoming tab's saved scroll offset (0 = top on first

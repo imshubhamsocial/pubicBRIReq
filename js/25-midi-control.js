@@ -96,7 +96,9 @@
         set: (v) => {
           if (!setStageParam("IR Reverb", "dw", v, -96, 12)) return;
           if (typeof updateLiveBrirWetDry === "function") updateLiveBrirWetDry();
-          scheduleMidiAnalyzerSync(true);
+          // Wet==0 dry-only branches have no convolver gain to patch:
+          // fall back to a rebuild so raising dw restores the wet path.
+          scheduleMidiAnalyzerSync(!!audioEngine.activePatch?.liveWetGain);
         }
       },
       irDry: {
@@ -104,7 +106,7 @@
         set: (v) => {
           if (!setStageParam("IR Reverb", "dl", v, -96, 12)) return;
           if (typeof updateLiveBrirWetDry === "function") updateLiveBrirWetDry();
-          scheduleMidiAnalyzerSync(true);
+          scheduleMidiAnalyzerSync(!!audioEngine.activePatch?.liveDryGain);
         }
       },
       stageVolume: {

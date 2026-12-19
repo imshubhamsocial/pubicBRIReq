@@ -259,9 +259,11 @@
     function startLiveInputMeterLoop() {
       if (liveRoutingState.meterRafId) return;
       const dbEl = liveEl("liveInputDb");
-      const tick = () => {
+      const tick = (ts) => {
         liveRoutingState.meterRafId = requestAnimationFrame(tick);
         if (!liveRoutingState.active || !liveRoutingState.analyser) return;
+        if (ts - (liveRoutingState.lastMeterTs || 0) < 33) return;
+        liveRoutingState.lastMeterTs = ts;
         liveRoutingState.analyser.getFloatTimeDomainData(liveRoutingState.analyserBuf);
         let peak = 0;
         for (let i = 0; i < liveRoutingState.analyserBuf.length; i++) {

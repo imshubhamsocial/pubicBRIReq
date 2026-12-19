@@ -91,8 +91,14 @@
       }
     }
 
+    let undoPollTick = 0;
     function pollUndoState() {
       if (undoApplying || undoSuppressPoll || !undoLastSnap) return;
+      // Off the Analyze tab the graph/settings are not being edited by hand
+      // (MIDI patches still land), so poll at ~1.8 s instead of 300 ms to
+      // cut the constant snapshot/hash + settings-build churn.
+      const activeTab = window.__uiActiveTab;
+      if (activeTab && activeTab !== "analyze" && (++undoPollTick % 6) !== 0) return;
       saveSettingsNow();
       let cur;
       try { cur = snapshotUndoState(); } catch (_) { return; }
@@ -443,14 +449,23 @@
       persistInFlight = false;
       if (persistDirty) schedulePersistHistory();
     }
-    function deserializePersistedSnap(s, blobs) {
+    function deserializePersistedSnap(s, blobs, chCache = null) {
       if (!s) return null;
       let chRef = null;
       if (s.brirBlobId && blobs[s.brirBlobId] && Array.isArray(s.chLens)) {
-        const all = new Float32Array(blobs[s.brirBlobId].slice(0));
-        let off = 0;
-        chRef = s.chLens.map((len) => { const a = all.slice(off, off + len); off += len; return a; });
-        if (!chRef.length) chRef = null;
+        // Share one decoded channel set per blob id across all history
+        // entries (arrays are immutable by contract — see header). The
+        // previous per-entry .slice() copies multiplied BRIR memory by
+        // the number of surviving history entries.
+        if (chCache && chCache.has(s.brirBlobId)) {
+          chRef = chCache.get(s.brirBlobId);
+        } else {
+          const all = new Float32Array(blobs[s.brirBlobId].slice(0));
+          let off = 0;
+          chRef = s.chLens.map((len) => { const a = all.slice(off, off + len); off += len; return a; });
+          if (!chRef.length) chRef = null;
+          if (chCache && chRef) chCache.set(s.brirBlobId, chRef);
+        }
       }
       return { j: s.j || {}, b: s.b || {}, chRef };
     }
@@ -462,13 +477,14 @@
         const v = await persistIdbGet("brirBlobs", k);
         if (v) blobs[k] = v;
       }
+      const chCache = new Map();
       const de = (e) => {
         if (!e?.snap) return null;
         if (e.snap.brirBlobId && !blobs[e.snap.brirBlobId]) return null;
-        return { label: e.label || "change", snap: deserializePersistedSnap(e.snap, blobs) };
+        return { label: e.label || "change", snap: deserializePersistedSnap(e.snap, blobs, chCache) };
       };
       const current = rec.current && !(rec.current.brirBlobId && !blobs[rec.current.brirBlobId])
-        ? deserializePersistedSnap(rec.current, blobs)
+        ? deserializePersistedSnap(rec.current, blobs, chCache)
         : null;
       return {
         undo: (rec.undo || []).map(de).filter(Boolean),

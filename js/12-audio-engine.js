@@ -237,12 +237,14 @@
     }
 
     function updateLiveBrirWetDry() {
-      if (!audioEngine.ctx || !audioEngine.liveBrirWetGain || !audioEngine.liveBrirDryGain) return;
+      if (!audioEngine.ctx || (!audioEngine.liveBrirWetGain && !audioEngine.liveBrirDryGain)) return;
       const irStage = state.preset?.pipeline?.find((s) => s.name === "IR Reverb");
       const { dry, wet } = computeLiveBrirGains(irStage);
       const now = audioEngine.ctx.currentTime;
-      audioEngine.liveBrirDryGain.gain.setTargetAtTime(dry, now, 0.012);
-      audioEngine.liveBrirWetGain.gain.setTargetAtTime(wet, now, 0.012);
+      // Dry-only branches (wet==0) have no wet gain; patch whichever exists.
+      // Callers that raise dw from 0 must rebuild to recreate convolvers.
+      if (audioEngine.liveBrirDryGain) audioEngine.liveBrirDryGain.gain.setTargetAtTime(dry, now, 0.012);
+      if (audioEngine.liveBrirWetGain) audioEngine.liveBrirWetGain.gain.setTargetAtTime(wet, now, 0.012);
     }
 
     // Clickless patch of a retained branch AudioParam (MIDI continuous
@@ -300,6 +302,20 @@
       const appendTrueStereoBrir = (inputNode, irStage) => {
         if (!brirBuffers) return inputNode;
         const { dry, wet } = computeLiveBrirGains(irStage);
+        // Dry-only chain (wet exactly 0): skip the 4 convolvers entirely —
+        // audio-identical, saves the heaviest nodes' CPU + buffers. Raising
+        // dw later patches liveWetGain==null, which MIDI/UI treat as a
+        // rebuild trigger (js/25), restoring the convolvers.
+        if (wet <= 1e-9) {
+          const dryOnlyGain = track(ctx.createGain());
+          dryOnlyGain.gain.value = dry;
+          const drySumOut = track(ctx.createGain());
+          inputNode.connect(dryOnlyGain);
+          dryOnlyGain.connect(drySumOut);
+          liveDryGain = dryOnlyGain;
+          brirWired = true;
+          return drySumOut;
+        }
         const dryGain = track(ctx.createGain());
         const wetGain = track(ctx.createGain());
         dryGain.gain.value = dry;
@@ -667,6 +683,10 @@
       const tick = (ts) => {
         audioEngine.meterRafId = requestAnimationFrame(tick);
         if (!audioEngine.ctx || !audioEngine.analyserL) return;
+        // ~30 fps DOM/meter cadence is plenty for peak readouts and halves
+        // the always-on rAF cost vs per-frame work.
+        if (ts - (audioEngine.lastMeterTs || 0) < 33) return;
+        audioEngine.lastMeterTs = ts;
 
         const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive())
           || (!audioEl.paused && !audioEl.ended && audioEngine.trackLoaded);
@@ -700,8 +720,12 @@
         }
         }
 
-        // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~30 fps)
-        if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 33) {
+        // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~30 fps).
+        // Gated on the Analyze tab being visible: a full graph redraw at
+        // 30 fps is the dominant tab CPU while the Live/MUSHRA tab is shown.
+        // Meters above keep running; returning to Analyze redraws via js/18.
+        if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 33
+          && (window.__uiActiveTab || "analyze") === "analyze") {
           audioEngine.lastFftDrawTs = ts;
           if (isPlaying) {
             audioEngine.fftAnalyser.getFloatFrequencyData(audioEngine.fftBinsBuf);
