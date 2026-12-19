@@ -26,6 +26,8 @@
       restartAttempt: 0,
       activeDeviceId: "",
       sinkListenerAttached: false,
+      ctxWatchdogAttached: false,
+      gestureResumeArmed: false,
       inputLabel: "",
       devicesKnown: false,
       battery: null,
@@ -144,6 +146,49 @@
       }, Math.round(delay));
     }
 
+    // Chrome suspends the AudioContext itself when the output/input device
+    // vanishes; replug + setSinkId does not reliably resume it. While live
+    // intent is on, watch statechange and resume (unless *we* suspended it
+    // via the idle/hidden power option). If resume is gesture-gated by the
+    // autoplay policy, fall back to a one-shot gesture resume.
+    function armGestureResume() {
+      if (liveRoutingState.gestureResumeArmed) return;
+      liveRoutingState.gestureResumeArmed = true;
+      const onGesture = () => {
+        liveRoutingState.gestureResumeArmed = false;
+        window.removeEventListener("pointerdown", onGesture);
+        window.removeEventListener("keydown", onGesture);
+        if (audioEngine.ctx?.state === "suspended" && !liveRoutingState.autoSuspended) {
+          audioEngine.ctx.resume().catch(() => {});
+        }
+      };
+      window.addEventListener("pointerdown", onGesture);
+      window.addEventListener("keydown", onGesture);
+    }
+
+    function resumeLiveContext() {
+      const ctx = audioEngine.ctx;
+      if (!ctx || ctx.state !== "suspended" || liveRoutingState.autoSuspended) return;
+      ctx.resume()
+        .then(() => {
+          if (audioEngine.ctx?.state === "suspended") armGestureResume();
+          updateLiveLatencyReadout();
+        })
+        .catch(() => armGestureResume());
+    }
+
+    function ensureCtxWatchdog() {
+      const ctx = audioEngine.ctx;
+      if (!ctx || liveRoutingState.ctxWatchdogAttached) return;
+      liveRoutingState.ctxWatchdogAttached = true;
+      ctx.addEventListener("statechange", () => {
+        updateLiveLatencyReadout();
+        if (ctx.state === "suspended" && liveRoutingState.wantActive && !liveRoutingState.autoSuspended) {
+          resumeLiveContext();
+        }
+      });
+    }
+
     async function refreshLiveDeviceLists() {
       const inputSel = liveEl("liveInputSelect");
       const outputSel = liveEl("liveOutputSelect");
@@ -208,7 +253,10 @@
           const ctxNow = audioEngine.ctx;
           if (ctxNow && "setSinkId" in ctxNow && ctxNow.sinkId !== matchOut.deviceId) {
             ctxNow.setSinkId(matchOut.deviceId)
-              .then(() => { updateLiveLatencyReadout(); })
+              .then(() => {
+                updateLiveLatencyReadout();
+                if (liveRoutingState.wantActive) resumeLiveContext();
+              })
               .catch(() => {});
             saveLivePrefs({
               outputDevice: { deviceId: matchOut.deviceId, label: matchOut.label || "", groupId: matchOut.groupId || "" },
@@ -223,6 +271,7 @@
       }
 
       // Keep the sink listener attached once the context exists.
+      ensureCtxWatchdog();
       const ctxNow = audioEngine.ctx;
       if (ctxNow && !liveRoutingState.sinkListenerAttached && "sinkchange" in ctxNow) {
         liveRoutingState.sinkListenerAttached = true;
@@ -284,6 +333,7 @@
           outputLabel: deviceId ? label : ""
         });
         updateLiveLatencyReadout();
+        if (liveRoutingState.wantActive) resumeLiveContext();
         return true;
       } catch (err) {
         showToast(`Output device switch failed: ${err.message || err}`, "error");
@@ -385,6 +435,13 @@
         refreshWakeLock();
         await refreshLiveDeviceLists();
         persistSelectionIdentities();
+        // Device switch (unplug/replug) suspends the context in Chrome;
+        // resume now that stream + sink are in place, with gesture fallback.
+        ensureCtxWatchdog();
+        if (ctx.state !== "running") {
+          resumeLiveContext();
+          if (ctx.state !== "running") armGestureResume();
+        }
         startLiveInputMeterLoop();
         updateLiveLatencyReadout();
         setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
@@ -407,7 +464,10 @@
       } finally {
         liveRoutingState.busy = false;
         if (liveRoutingState.active) {
-          setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
+          const suspended = audioEngine.ctx?.state === "suspended";
+          setLiveRoutingStatus(suspended
+            ? `Live: ${liveRoutingState.inputLabel || "audio input"} (suspended — click anywhere to resume)`
+            : `Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
         } else if (liveRoutingState.wantActive) {
           setLiveRoutingStatus(`Waiting for ${waitingForLabel()}…`, false);
         } else {
@@ -513,13 +573,7 @@
       let savedTab = "";
       try { savedTab = localStorage.getItem("biriUiActiveTab") || ""; } catch (_) {}
       if (savedTab === "mushra" || (window.__uiActiveTab || "") === "mushra") return;
-      const resumeOnce = () => {
-        if (audioEngine.ctx?.state === "suspended") audioEngine.ctx.resume().catch(() => {});
-        window.removeEventListener("pointerdown", resumeOnce);
-        window.removeEventListener("keydown", resumeOnce);
-      };
-      window.addEventListener("pointerdown", resumeOnce);
-      window.addEventListener("keydown", resumeOnce);
+      armGestureResume();
       setTimeout(() => {
         if (liveRoutingState.active || liveRoutingState.busy) return;
         // startLiveInput manages intent: absent device -> waiting + retry;
