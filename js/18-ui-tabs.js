@@ -215,6 +215,10 @@
           panel.hidden = !panel.getAttribute("data-ui-tab-panel").split(/\s+/).includes(id);
         }
         window.__uiActiveTab = id;
+        // Source slots are an Analyze-tab concept: the Live tab keeps the
+        // player strip (transport/meters) without the slot row.
+        const slotGridEl = document.getElementById("slotGrid");
+        if (slotGridEl) slotGridEl.classList.toggle("hidden", id !== "analyze");
         try { localStorage.setItem(LS_KEY, id); } catch (_) {}
         if (switched) {
           // Restore the incoming tab's saved scroll offset (0 = top on first
