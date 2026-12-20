@@ -35,6 +35,7 @@
         boundsFill: "rgba(16, 185, 129, 0.16)", boundsStroke: "rgba(5, 150, 105, 0.5)", target: "rgba(5, 150, 105, 0.95)",
         live: ["rgba(2, 132, 199, 0.20)", "rgba(2, 132, 199, 0.08)", "rgba(2, 132, 199, 0.02)"], liveStroke: "rgba(100, 116, 139, 0.4)",
         brirLL: "rgba(219, 39, 119, 0.75)", brirRR: "rgba(225, 29, 72, 0.75)", brirLR: "rgba(147, 51, 234, 0.6)", brirRL: "rgba(79, 70, 229, 0.6)",
+        surrAvg: "rgba(190, 24, 93, 0.95)",
         base: "rgba(100, 116, 139, 0.9)", preApo: "rgba(217, 119, 6, 0.95)",
         netL: "rgba(147, 51, 234, 0.95)", netR: "rgba(192, 38, 211, 0.95)",
         finalLGlow: "rgba(2, 132, 199, 0.18)", finalL: "#0284c7",
@@ -53,6 +54,7 @@
         boundsFill: "rgba(52, 211, 153, 0.20)", boundsStroke: "rgba(52, 211, 153, 0.45)", target: "rgba(52, 211, 153, 0.85)",
         live: ["rgba(125, 211, 252, 0.14)", "rgba(125, 211, 252, 0.06)", "rgba(125, 211, 252, 0.01)"], liveStroke: "rgba(148, 163, 184, 0.24)",
         brirLL: "rgba(244, 114, 182, 0.65)", brirRR: "rgba(251, 113, 133, 0.65)", brirLR: "rgba(192, 132, 252, 0.45)", brirRL: "rgba(129, 140, 248, 0.45)",
+        surrAvg: "rgba(244, 114, 182, 0.95)",
         base: "rgba(148, 163, 184, 0.75)", preApo: "rgba(251, 191, 36, 0.85)",
         netL: "rgba(192, 132, 252, 0.85)", netR: "rgba(232, 121, 249, 0.85)",
         finalLGlow: "rgba(56, 189, 248, 0.24)", finalL: "#38bdf8",
@@ -264,6 +266,11 @@
         drawPolyline(comp.brirPaths.RR, P.brirRR, 1.2, [3, 3]);
         drawPolyline(comp.brirPaths.LR, P.brirLR, 1.0);
         drawPolyline(comp.brirPaths.RL, P.brirRL, 1.0, [2, 2]);
+      }
+
+      // 3b. Virtual Surround diffuse-field average (toggle: Surround DF legend)
+      if (comp.surroundDf && state.visibleCurves.surroundDf) {
+        drawPolyline(comp.surroundDf.avg, P.surrAvg, 2.4);
       }
 
       // 4. Base Compensated IEM FR

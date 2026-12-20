@@ -11,7 +11,9 @@
      * targets, and baked-in LF suppression of precompiled ASH NPY listeners
      * for anechoic spaces (upstream GUI rebuilds those from SOFA).
      */
-    async function synthesizeAsh4chBrir() {
+    async function synthesizeAsh4chBrir(opts = null) {
+      const captureDirs = Array.isArray(opts?.captureDirs) && opts.captureDirs.length ? opts.captureDirs : null;
+      let captureResult = null;
       const tStart = performance.now();
       const progWrap = document.getElementById("ashSynthProgressWrap");
       const progBar = document.getElementById("ashSynthProgressBar");
@@ -26,6 +28,7 @@
         if (progBar) progBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
         if (stageTxt) stageTxt.textContent = label;
         if (timerTxt) timerTxt.textContent = `${sec}s (${Math.round(pct)}%)`;
+        try { if (opts && typeof opts.onProgress === "function") opts.onProgress(Math.min(100, Math.max(0, pct)) / 100, label); } catch (_) {}
         await yieldUi();
       };
       const db2mag = (v) => Math.pow(10.0, v / 20.0);
@@ -566,6 +569,45 @@
           });
         }
 
+        // Opt-in multi-direction capture (js/29 surround set): each extra
+        // direction runs the identical per-pair chain as the true-stereo
+        // channels above (LF division/stage, EQ convolution, legacy EQ,
+        // post-grid zeroing, export scaling) at 0 dB pair gain. All shared
+        // stages (grid, DF calibration, EQ FIR, crop, max_amp) ran once.
+        // The no-opts path below is unchanged (golden-gated).
+        if (captureDirs) {
+          const pairs = [];
+          for (const dir of captureDirs) {
+            const elevDeg = clampNum(Number(dir.elevDeg), -60, 60, 0);
+            const azDeg = clampNum(Number(dir.azimDeg), 0, 355, 0);
+            const azIdx = Math.trunc(azDeg / 5) * 5;
+            const rawPair = rawDirBrir(elevDeg, azIdx);
+            const earChs = [];
+            for (let ear = 0; ear < 2; ear++) {
+              let sig = rawPair[ear];
+              if (invAvgB !== 1) for (let i = 0; i < sig.length; i++) sig[i] *= invAvgB;
+              if (subActive) sig = applyLfStage(sig, ear);
+              const conv = convolveFftPlanned(sig.subarray(0, cropSamples), eqPlan);
+              let out = new Float64Array(cropSamples);
+              out.set(conv.subarray(0, Math.min(cropSamples, conv.length)));
+              if (!inPostGrid(elevDeg, azIdx)) out.fill(0);
+              out = applyLegacyEq(out);
+              const scaled = new Float32Array(cropSamples);
+              for (let i = 0; i < cropSamples; i++) scaled[i] = out[i] * exportScale;
+              if (exportFs !== fs) {
+                const rs = resampleSignalExactLenAsh(Float64Array.from(scaled), fs, exportFs);
+                const o = new Float32Array(rs.length);
+                o.set(rs);
+                earChs.push(o);
+              } else {
+                earChs.push(scaled);
+              }
+            }
+            pairs.push(earChs);
+          }
+          captureResult = { fs: exportFs, taps: pairs[0][0].length, pairs };
+        }
+
         state.sampleRate = exportFs;
         state.brirNumChannels = 4;
         state.brirLengthSamples = finalChs[0].length;
@@ -612,6 +654,7 @@
         await updateProg(100, `Complete: ${room.name} (${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz)`);
         if (timerTxt) timerTxt.textContent = `${elapsedSec}s (100%)`;
         showToast(`BRIR ready: ${finalChs[0].length.toLocaleString()} samples @ ${exportFs} Hz (${elapsedSec}s).`, "success");
+        return captureResult;
       } catch (err) {
         console.error("ASH synthesis failed:", err);
         showToast(`ASH synthesis failed: ${err.message || err}`, "error");

@@ -18,6 +18,7 @@
       "preset", "presetFileName", "apoOverlay",
       "smoothOctaves", "smoothDomain",
       "brirTimeWindow", "brirNorm1k", "brirNormLinear", "brirSumMode", "channelOrder",
+      "upmix71",
       "visibleCurves"
     ];
     const UNDO_BRIR_SCALAR_KEYS = [
@@ -68,6 +69,7 @@
       if (JSON.stringify(pj.preset) !== JSON.stringify(cj.preset)) return "EQ / pipeline change";
       if (pj.iemLoaded !== cj.iemLoaded || pj.iemLabel !== cj.iemLabel) return "IEM load";
       if (JSON.stringify(pj.apoOverlay) !== JSON.stringify(cj.apoOverlay)) return "APO overlay change";
+      if (JSON.stringify(pj.upmix71) !== JSON.stringify(cj.upmix71)) return "Virtual 7.1 change";
       if (JSON.stringify(pj.iemPointsL) !== JSON.stringify(cj.iemPointsL) || JSON.stringify(pj.iemPointsR) !== JSON.stringify(cj.iemPointsR)) return "IEM change";
       return "settings change";
     }
@@ -160,6 +162,7 @@
         if (trimVal) trimVal.textContent = `${(state.offsetTrimDb ?? 0) >= 0 ? "+" : ""}${(state.offsetTrimDb ?? 0).toFixed(1)} dB`;
         if (typeof setAnchorMode === "function") setAnchorMode(state.anchorMode);
         if (typeof setSmoothingOctaves === "function") setSmoothingOctaves(state.smoothOctaves);
+        if (typeof syncUpmix71PanelFromState === "function") syncUpmix71PanelFromState();
 
         syncSlotCardVisuals();
         renderUtilityPipelineList();
@@ -347,10 +350,14 @@
       "advGeneralFirLen", "advSpatialRes", "advCorsProxy", "advForceSymmetry", "advDirectPolarity",
       "advDfCalib", "advSuppCutoff", "advEarlyReflDelay", "advCalibMethod", "advCalibFactor",
       "advCalibSmoothN", "advCalibLowHz", "advCalibHighHz", "advTailCropDb", "advMaxOutLen",
-      "liveCtxSampleRateSelect", "liveLatencyHintSelect"
+      "liveCtxSampleRateSelect", "liveLatencyHintSelect",
+      "upmix71LayoutSelect", "upmix71SourceSelect", "upmix71MethodSelect", "upmix71SideDelayInput", "upmix71RearDelayInput", "upmix71PreampInput",
+      "upmix71Gain_FL", "upmix71Gain_FR", "upmix71Gain_C", "upmix71Gain_LFE", "upmix71Gain_SL", "upmix71Gain_SR", "upmix71Gain_RL", "upmix71Gain_RR",
+      "upmix71Az_FL", "upmix71Az_FR", "upmix71Az_C", "upmix71Az_LFE", "upmix71Az_SL", "upmix71Az_SR", "upmix71Az_RL", "upmix71Az_RR",
+      "upmix71El_FL", "upmix71El_FR", "upmix71El_C", "upmix71El_LFE", "upmix71El_SL", "upmix71El_SR", "upmix71El_RL", "upmix71El_RR"
     ];
     const SETTINGS_CHECKED_IDS = [
-      "ashLfAutoCheck", "ashHpRolloffCheck", "advLfNoiseSupp", "advZeroPhaseSupp", "advZeroPhaseLfExt"
+      "ashLfAutoCheck", "ashHpRolloffCheck", "advLfNoiseSupp", "advZeroPhaseSupp", "advZeroPhaseLfExt", "upmix71AutoPreampCheck"
     ];
     let undoLastSettingsHash = "";
 

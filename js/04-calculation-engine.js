@@ -196,6 +196,13 @@
       const irStageParams = getEffeTuneIrStageParams();
 
       const applyBrirToArrays = (arrL, arrR, stageOverride = null) => {
+        // Virtual Surround (js/28): graph shows the diffuse-field aggregate
+        // of the surround BRIR set (all paths, SUM-mode weighted) instead
+        // of the 4ch fold; HRIR preview / no set leaves the chain dry.
+        if (state.upmix71?.enabled) {
+          if (typeof applyUpmix71SurroundToArrays === "function") applyUpmix71SurroundToArrays(arrL, arrR);
+          return;
+        }
         if (!state.brirLoaded || !state.brirGridSpectra) return;
         const irStage = stageOverride || state.preset?.pipeline?.find((s) => s.name === "IR Reverb");
         // With an EffeTune preset loaded, the IR Reverb stage parameters are
@@ -323,9 +330,9 @@
         }
       }
 
-      if (!brirAppliedInPipeline && state.brirLoaded) {
+      if (!brirAppliedInPipeline && (state.brirLoaded || state.upmix71?.enabled)) {
         const irStage = state.preset?.pipeline?.find((s) => s.name === "IR Reverb");
-        if (!irStage || isPipelineStageEffectivelyEnabled(irStage)) {
+        if (state.upmix71?.enabled || !irStage || isPipelineStageEffectivelyEnabled(irStage)) {
           applyBrirToArrays(effeLDb, effeRDb);
         }
       }
@@ -488,6 +495,23 @@
         };
       }
 
+      // 9b. Virtual Surround diffuse-field average curve (js/28): mean over
+      // all active BRIR paths, drawn toggleably by js/07 (legend Surround DF).
+      let surroundDf = null;
+      if (state.upmix71?.enabled && typeof computeUpmix71AggregateSpectra === "function") {
+        try {
+          const agg = computeUpmix71AggregateSpectra();
+          if (agg && agg.avgMagSq) {
+            const arr = new Float64Array(GRID_SIZE);
+            const nSqA = agg.avgNormSq ?? agg.normSq;
+            for (let i = 0; i < GRID_SIZE; i++) {
+              arr[i] = 10.0 * fastLog10(Math.max(1e-30, agg.avgMagSq[i] * nSqA));
+            }
+            surroundDf = { avg: applyOctaveSmoothing(arr, state.smoothOctaves, state.smoothDomain) };
+          }
+        } catch (_) { surroundDf = null; }
+      }
+
       state.computed = {
         baseL,
         baseR,
@@ -498,6 +522,7 @@
         finalR,
         targetCurve,
         brirPaths,
+        surroundDf,
         targetRmseDb,
         targetMatchPct
       };
@@ -510,9 +535,12 @@
         (!state.preset || state.preset.pipeline.every((s) => !s.enabled || s.name === "Section"));
 
       document.getElementById("emptyCanvasHint").classList.toggle("hidden", !isChainEmpty);
-      document.getElementById("complianceBadge").textContent = isChainEmpty
+      const surroundAggOn = state.upmix71?.enabled && typeof computeUpmix71AggregateSpectra === "function"
+        && (() => { try { return !!computeUpmix71AggregateSpectra(); } catch (_) { return false; } })();
+      document.getElementById("complianceBadge").textContent = (isChainEmpty
         ? `Target RMSE: ${targetRmseDb.toFixed(2)} dB (flat)`
-        : `Target RMSE: ${targetRmseDb.toFixed(2)} dB (±1.5dB: ${targetMatchPct.toFixed(1)}%)`;
+        : `Target RMSE: ${targetRmseDb.toFixed(2)} dB (±1.5dB: ${targetMatchPct.toFixed(1)}%)`)
+        + (state.upmix71?.enabled ? (surroundAggOn ? " · Virtual Surround DF" : " · Virtual Surround (HRIR)") : "");
 
       const net1kL = evalBand1kDb(netDspL, "logdb");
       const net1kR = evalBand1kDb(netDspR, "logdb");

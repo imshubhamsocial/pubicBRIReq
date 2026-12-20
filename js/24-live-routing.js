@@ -1383,6 +1383,10 @@
       } else {
         setLiveDetail("liveDetailEngine", `WebAudio fallback${ei.reason ? ` — ${ei.reason}` : ""}`);
       }
+      if (state.upmix71?.enabled) {
+        const ub = (typeof upmix71StageBackend === "function") ? upmix71StageBackend() : null;
+        setLiveDetail("liveDetailEngine", `${document.getElementById("liveDetailEngine")?.textContent || ""} · Virtual Surround exp${ub ? ` (${ub})` : ""}`);
+      }
       // DSP graph stats
       const branch = audioEngine.activeBranch;
       if (branch) {

@@ -1,0 +1,4 @@
+upmix71 WASM core (experimental virtual-7.1 upmix + binaural fold)
+source: native/upmix71/ (Rust, no_std, wasm32-unknown-unknown)
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+built: 2026-12-20T11:04:53Z

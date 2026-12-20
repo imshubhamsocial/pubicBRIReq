@@ -230,6 +230,32 @@
       dwPercent: 100,
       brirSumMode: "power",
       channelOrder: "LL_LR_RL_RR",
+      // Experimental virtual-7.1 upmix (js/28): post-DSP output stage folding
+      // 7 virtual speakers binaurally; mutually exclusive with the BRIR wet
+      // path while enabled. Defaults mirror the reference E-APO layout.
+      upmix71: {
+        enabled: false,
+        source: "hrir", // "hrir" (anechoic preview) | "brir" (synthesized room set, js/29)
+        brirSetMeta: null, // { key, fs, taps, spaceId, listenerName, generatedAt }
+        layout: "7.1", // "7.1" | "5.1"
+        method: "B", // "B" duplication+separation | "A" duplication only
+        sideDelaySamples: 0,
+        rearDelaySamples: 10,
+        autoPreamp: true,
+        preampDb: -5.8,
+        // Upstream ASH E-APO defaults (constants.py e_apo_*); azimuths signed
+        // (negative = left), converted to ASH grid numbering in js/28.
+        channels: {
+          FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
+          FR:  { gainDb: 0.0, muted: false, azimuthDeg: 30, elevationDeg: 0 },
+          C:   { gainDb: 0.0, muted: false, azimuthDeg: 0, elevationDeg: 0 },
+          LFE: { gainDb: 0.0, muted: true, azimuthDeg: 0, elevationDeg: 0 },
+          SL:  { gainDb: 0.0, muted: false, azimuthDeg: -90, elevationDeg: 0 },
+          SR:  { gainDb: 0.0, muted: false, azimuthDeg: 90, elevationDeg: 0 },
+          RL:  { gainDb: 0.0, muted: false, azimuthDeg: -135, elevationDeg: 0 },
+          RR:  { gainDb: 0.0, muted: false, azimuthDeg: 135, elevationDeg: 0 }
+        }
+      },
       smoothOctaves: 1 / 12,
       smoothDomain: "power",
       // Slot 4: Equalizer APO Overlay (Empty -> no filters)
@@ -259,6 +285,7 @@
         speakerTarget: true,
         targetBounds: true,
         brirPaths: false,
+        surroundDf: true,
         liveFft: true
       },
       computed: null,

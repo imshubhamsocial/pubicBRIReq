@@ -744,9 +744,15 @@
         mushraOverride && typeof getMushraAuditionBrir === "function"
           ? getMushraAuditionBrir()
           : null;
+      // Experimental virtual-7.1 (js/28): post-stage replaces the BRIR wet
+      // path — rebuild with a preset clone whose IR Reverb stage is off.
+      const upmix71On = typeof isUpmix71ActiveForRebuild === "function" && isUpmix71ActiveForRebuild();
+      const upmixPreset = upmix71On && typeof sanitizePresetForUpmix71 === "function"
+        ? sanitizePresetForUpmix71(mushraOverride || state.preset)
+        : null;
 
       let brirBuffers = null;
-      if (mushraBrirDesc?.channels) {
+      if (!upmix71On && mushraBrirDesc?.channels) {
         // MUSHRA BRIR mode: per-stimulus BRIR, constant preset.
         try {
           brirBuffers = await prepareBrirConvolverBuffers(ctx.sampleRate, null, {
@@ -758,7 +764,7 @@
         } catch (err) {
           console.warn("MUSHRA per-stimulus BRIR buffer build failed:", err);
         }
-      } else if (state.brirLoaded) {
+      } else if (!upmix71On && state.brirLoaded) {
         try {
           brirBuffers = await prepareBrirConvolverBuffers(ctx.sampleRate);
         } catch (err) {
@@ -774,7 +780,7 @@
       // (js/27, incl. MUSHRA audition); any failure uses the WebAudio branch.
       let nextBranch = null;
       // Param-only fast path: patch the active worklet node in place.
-      if (!mushraOverride && typeof tryPatchWorkletBranch === "function") {
+      if (!mushraOverride && !upmix71On && typeof tryPatchWorkletBranch === "function") {
         let patched = false;
         try { patched = await tryPatchWorkletBranch(ctx); } catch (_) { patched = false; }
         if (patched && seq === audioEngine.rebuildSeq) {
@@ -793,13 +799,13 @@
               cacheId: `mushra:${mushraState.stimulusSetId || 0}:${mushraBrirDesc.id}`
             }
           : null;
-        try { nextBranch = await tryBuildWorkletBranch(ctx, mushraOverride, wkSource); } catch (_) { nextBranch = null; }
+        try { nextBranch = await tryBuildWorkletBranch(ctx, mushraOverride || upmixPreset, wkSource); } catch (_) { nextBranch = null; }
         if (seq !== audioEngine.rebuildSeq) {
           if (nextBranch?.workletNode) { try { nextBranch.workletNode.close(); } catch (_) {} }
           return;
         }
       }
-      if (!nextBranch) nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride, mushraMatchDb);
+      if (!nextBranch) nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride || upmixPreset, mushraMatchDb);
       audioEngine.dspInputBus.connect(nextBranch.input);
       nextBranch.output.connect(audioEngine.dspMasterGain);
 
@@ -831,6 +837,10 @@
       document.getElementById("audioDspChainSummary").textContent = nextBranch.summaryText;
       const liveSummaryEl = document.getElementById("liveDspChainSummary");
       if (liveSummaryEl) liveSummaryEl.textContent = nextBranch.summaryText;
+      // Virtual-7.1 post-stage wiring (js/28; no-op when inactive).
+      if (typeof syncUpmix71Wiring === "function") {
+        try { syncUpmix71Wiring(); } catch (_) {}
+      }
     }
 
     function scheduleAudioDspUpdate() {
