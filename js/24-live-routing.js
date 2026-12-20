@@ -43,6 +43,8 @@
       wedgeLastRecoveryTs: 0,
       wedgeRecoveryInFlight: false,
       lastRecreateTs: 0,
+      outputPresentPrev: true,
+      outputAppearedTs: 0,
       lastInputActiveTs: 0,
       gestureResumeArmed: false,
       inputLabel: "",
@@ -343,22 +345,41 @@
       const ctx = audioEngine.ctx;
       if (!ctx || ctx.state === "closed") return { ok: false, why: "no-ctx" };
       const shouldFlow = liveRoutingState.active || !audioEl.paused;
-      const t0 = ctx.currentTime;
-      let c0 = null;
-      try { c0 = ctx.getOutputTimestamp().contextTime; } catch (_) {}
-      await liveSleep(waitMs);
-      const nowCtx = audioEngine.ctx;
-      if (!nowCtx || nowCtx.state === "closed") return { ok: false, why: "ctx-replaced" };
-      const t1 = nowCtx.currentTime;
-      let c1 = null;
-      try { c1 = nowCtx.getOutputTimestamp().contextTime; } catch (_) {}
-      const dt = t1 - t0;
-      const cdt = (c0 != null && c1 != null) ? c1 - c0 : null;
+      const sampleWindow = async () => {
+        const c = audioEngine.ctx;
+        if (!c || c.state === "closed") return null;
+        const t0 = c.currentTime;
+        let c0 = null;
+        try { c0 = c.getOutputTimestamp().contextTime; } catch (_) {}
+        await liveSleep(waitMs);
+        const nowCtx = audioEngine.ctx;
+        if (!nowCtx || nowCtx.state === "closed") return null;
+        const t1 = nowCtx.currentTime;
+        let c1 = null;
+        try { c1 = nowCtx.getOutputTimestamp().contextTime; } catch (_) {}
+        return { state: nowCtx.state, dt: t1 - t0, cdt: (c0 != null && c1 != null) ? c1 - c0 : null, sinkId: nowCtx.sinkId || "" };
+      };
+      // Require near-real-time advance: a just-created starved/dead device
+      // stream can crawl at ~20% speed (observed dt=0.061/300ms) while
+      // analysers still show signal — accepting it strands the user silent.
+      // A healthy stream right after a switch may ramp (first window ~0.1),
+      // so a low-but-moving first window gets one extension window; a
+      // sustained crawl fails both.
+      const minDt = Math.max(0.03, (waitMs / 1000) * 0.5);
+      const windowOk = (s) => !!s && s.state === "running" && s.dt > minDt && (s.cdt == null || s.cdt > minDt * 0.5);
+      let s = await sampleWindow();
+      if (!s) return { ok: false, why: "ctx-replaced" };
       let ok;
-      if (!shouldFlow) ok = nowCtx.state === "running" || nowCtx.state === "suspended";
-      else ok = nowCtx.state === "running" && dt > 0.03 && (cdt == null || cdt > 0.01);
-      wedgeLog("probe", { label, ok, state: nowCtx.state, dt: +dt.toFixed(3), cdt: cdt == null ? null : +cdt.toFixed(3), sinkId: nowCtx.sinkId || "" });
-      return { ok, state: nowCtx.state, dt, cdt };
+      if (!shouldFlow) ok = s.state === "running" || s.state === "suspended";
+      else if (windowOk(s)) ok = true;
+      else if (s.state === "running" && s.dt > 0.03) {
+        const s2 = await sampleWindow();
+        wedgeLog("probe", { label: label + "-ext", ok: windowOk(s2), state: s2?.state || null, dt: s2 ? +s2.dt.toFixed(3) : null, cdt: s2 && s2.cdt != null ? +s2.cdt.toFixed(3) : null, minDt: +minDt.toFixed(3), sinkId: s2?.sinkId || "" });
+        ok = windowOk(s2);
+        if (s2) s = s2;
+      } else ok = false;
+      wedgeLog("probe", { label, ok, state: s.state, dt: +s.dt.toFixed(3), cdt: s.cdt == null ? null : +s.cdt.toFixed(3), minDt: +minDt.toFixed(3), sinkId: s.sinkId || "" });
+      return { ok, state: s.state, dt: s.dt, cdt: s.cdt };
     }
 
     async function resolveTargetSinkId() {
@@ -433,6 +454,21 @@
       return p;
     }
 
+    // A just-replugged device appears in enumerateDevices before the OS can
+    // open a healthy stream; binding instantly can create a starved stream
+    // that renders silence and errors seconds later (observed in wedge log).
+    // Wait until ~1.2 s after appearance before the first bind attempt.
+    async function waitForOutputSettle(info) {
+      if (!info?.targetId) return;
+      const appearedTs = liveRoutingState.outputAppearedTs || 0;
+      if (!appearedTs) return;
+      const wait = Math.min(2000, Math.max(0, 1200 - (Date.now() - appearedTs)));
+      if (wait > 0) {
+        wedgeLog("output-settle-wait", { waitMs: Math.round(wait) });
+        await liveSleep(wait);
+      }
+    }
+
     async function runRecoveryLadder(reason) {
       const ctx0 = audioEngine.ctx;
       if (!ctx0 || ctx0.state === "closed") return false;
@@ -460,6 +496,7 @@
           }
           const curSink = audioEngine.ctx?.sinkId || "";
           const tgt = info.targetId;
+          if (tgt && curSink !== tgt) await waitForOutputSettle(info);
           let sinkTimedOut = false;
           const healAfterFail = async (r) => {
             if (!r.ok) {
@@ -661,6 +698,15 @@
         // Remembered output vanished: its sink stream is dead; flag a
         // forced unbind/rebind cycle when it reappears (even same-id).
         if (savedOut && !matchOut) liveRoutingState.sinkNeedsRebind = true;
+        // Track (re)appearance time: a just-replugged USB device enumerates
+        // before CoreAudio can open a clean stream; the ladder waits for a
+        // short settle window before binding (see waitForOutputSettle).
+        const presentNow = !!matchOut;
+        if (presentNow && !liveRoutingState.outputPresentPrev) {
+          liveRoutingState.outputAppearedTs = Date.now();
+          wedgeLog("output-appeared", { deviceId: matchOut.deviceId });
+        }
+        liveRoutingState.outputPresentPrev = presentNow;
         if (matchOut && matchOut.deviceId !== "default") {
           outputSel.value = matchOut.deviceId;
           const ctxNow = audioEngine.ctx;
@@ -1170,11 +1216,11 @@
         return false;
       }
       if (!wasLive && !fileWasPlaying) return false;
-      // One recreation per 20 s per wedge episode: repeated recreations in a
+      // One recreation per 10 s per wedge episode: repeated recreations in a
       // pending-rerun loop churn contexts without getting closer to sound.
       // The manual Reset button clears this cooldown.
       const nowTs = Date.now();
-      if (liveRoutingState.lastRecreateTs && nowTs - liveRoutingState.lastRecreateTs < 20000) {
+      if (liveRoutingState.lastRecreateTs && nowTs - liveRoutingState.lastRecreateTs < 10000) {
         wedgeLog("recreate-cooldown", { sinceMs: nowTs - liveRoutingState.lastRecreateTs });
         return false;
       }
