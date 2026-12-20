@@ -267,16 +267,26 @@
     async function rebindOutputSink(ctx, deviceId, opts = {}) {
       if (!ctx || !("setSinkId" in ctx)) return false;
       if (liveRoutingState.sinkRebindInFlight) return false;
+      const now = Date.now();
+      const sameId = ctx.sinkId === deviceId;
+      const recentSameIdCycle = liveRoutingState.lastSameIdCycleDeviceId === deviceId
+        && (now - (liveRoutingState.lastSameIdCycleTs || 0) < 8000);
+      // Nothing to do: already on the right sink and no forced rebind pending.
+      if (sameId && !liveRoutingState.sinkNeedsRebind) return true;
+
       liveRoutingState.sinkRebindInFlight = true;
       try {
-        // Same-id replug wedge: cycle "" -> deviceId to restart the stream.
-        // If the cycle fails, fall back to a direct set (better to keep the
-        // remembered device than to drop to default).
         let ok = false;
-        if (liveRoutingState.sinkNeedsRebind && ctx.sinkId === deviceId) {
+        if (sameId && liveRoutingState.sinkNeedsRebind) {
+          // Same-id replug wedge: one "" -> deviceId cycle per cooldown window.
+          if (recentSameIdCycle) {
+            liveRoutingState.sinkNeedsRebind = false;
+            return true;
+          }
           await safeSetSinkId(ctx, "");
           ok = await safeSetSinkId(ctx, deviceId);
-          if (!ok) ok = await safeSetSinkId(ctx, deviceId); // direct retry
+          liveRoutingState.lastSameIdCycleDeviceId = deviceId;
+          liveRoutingState.lastSameIdCycleTs = Date.now();
         } else {
           ok = await safeSetSinkId(ctx, deviceId);
         }
@@ -290,8 +300,7 @@
             });
           }
         } else {
-          // Couldn't bind the remembered device now; keep the saved preference
-          // so the next replug/devicechange retries, but don't loop tightly.
+          // Couldn't bind now; keep saved preference so a future replug retries.
           liveRoutingState.sinkNeedsRebind = false;
           liveRoutingState.sinkRebindFailCount = (liveRoutingState.sinkRebindFailCount || 0) + 1;
         }
@@ -409,7 +418,9 @@
         ctxNow.addEventListener("sinkchange", () => {
           updateLiveLatencyReadout();
           const recentRebind = Date.now() - (liveRoutingState.lastSinkRebindTs || 0) < 1500;
-          if (!liveRoutingState.sinkRebindInFlight && !recentRebind && (liveRoutingState.wantActive || !audioEl.paused)) {
+          const selectedId = liveEl("liveOutputSelect")?.value || "";
+          const matchesSelected = (ctxNow.sinkId || "") === selectedId;
+          if (!liveRoutingState.sinkRebindInFlight && !recentRebind && !matchesSelected && (liveRoutingState.wantActive || !audioEl.paused)) {
             liveRoutingState.sinkNeedsRebind = true;
           }
           refreshLiveDeviceLists();
@@ -790,9 +801,8 @@
 
       if (navigator.mediaDevices?.addEventListener) {
         navigator.mediaDevices.addEventListener("devicechange", async () => {
-          const wasLiveActive = liveRoutingState.active;
           // Device replug can leave the sink stream dead while ctx looks
-          // healthy; force a rebind on the next refresh when audio should flow.
+          // healthy; force a single rebind on the next refresh when audio should flow.
           if (liveRoutingState.wantActive || !audioEl.paused) {
             liveRoutingState.sinkNeedsRebind = true;
           }
@@ -801,22 +811,6 @@
           // would also catch it within a few seconds).
           if (liveRoutingState.wantActive && !liveRoutingState.active && !liveRoutingState.busy) {
             startLiveInput();
-            return;
-          }
-          // Output replug while live is active: force one rebind pass after
-          // settle. (No automatic stream reattach here — it caused disruptive
-          // loops; the wedge detector handles frozen-clock cases.)
-          if (wasLiveActive && liveRoutingState.wantActive && !liveRoutingState.wedgeRecoveryInFlight && !window.__skipLiveWedgeReattach) {
-            const now = Date.now();
-            if (now - (liveRoutingState.lastDevicechangeRecoveryTs || 0) > 4000) {
-              liveRoutingState.lastDevicechangeRecoveryTs = now;
-              setTimeout(async () => {
-                if (window.__skipLiveWedgeReattach) return;
-                if (!liveRoutingState.wantActive || liveRoutingState.busy || liveRoutingState.wedgeRecoveryInFlight) return;
-                liveRoutingState.sinkNeedsRebind = true;
-                await reassertOutputSink("devicechange-settle");
-              }, 900);
-            }
           }
         });
       }
