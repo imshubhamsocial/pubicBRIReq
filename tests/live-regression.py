@@ -173,21 +173,24 @@ def main():
               window.__skipLiveWedgeReattach = true;
               saveLivePrefs({ outputDevice: { deviceId: 'dac-123', label: 'USB DAC', groupId: 'g-dac' }, outputLabel: 'USB DAC' });
 
-              // Initial bind
+              // Initial bind (coordinator ladder is async: poll for the bind
+              // while the device is still present, as in real usage).
               await refreshLiveDeviceLists();
+              for (let i = 0; i < 30 && calls.length < 1; i++) await new Promise(r => setTimeout(r, 100));
               // Unplug output (keep input active)
               present = false;
               navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
-              await new Promise(r => setTimeout(r, 350));
+              await new Promise(r => setTimeout(r, 600));
               const afterUnplug = { sink: fakeSink, calls: calls.slice(), sinkNeedsRebind: !!liveRoutingState.sinkNeedsRebind };
-              // Replug output with SAME deviceId
+              // Replug output with SAME deviceId (coordinator ladder is async:
+              // poll until the "" -> device cycle has been issued + verified).
               present = true;
               navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
-              await new Promise(r => setTimeout(r, 500));
+              for (let i = 0; i < 50 && calls.length < 3; i++) await new Promise(r => setTimeout(r, 100));
+              await new Promise(r => setTimeout(r, 400));
               const afterReplug = { sink: fakeSink, calls: calls.slice(), ctxState: ctx.state, sinkNeedsRebind: !!liveRoutingState.sinkNeedsRebind };
 
-              // Let the delayed reattach window pass while skipped, then restore.
-              await new Promise(r => setTimeout(r, 600));
+              // Restore.
               window.__skipLiveWedgeReattach = false;
               navigator.mediaDevices.enumerateDevices = origEnum;
               if (origSetSink) ctx.setSinkId = origSetSink;
@@ -261,6 +264,147 @@ def main():
             }""")
             check("wedge detector counts frozen clock", wedge_res["stuck1"] == 1, str(wedge_res))
             check("wedge detector resets on advancing clock", wedge_res["stuckAfterAdvance"] == 0 and wedge_res["stuckAdvancing"] == 0, str(wedge_res))
+
+            # --- Recovery coordinator: failed switch heal+retry, burst coalescing,
+            # suspended-stuck detector escalation, manual failure keeps pref,
+            # watchdog suppression mid-transition (all stubbed) ---
+            coord_res = page.evaluate("""async () => {
+              const ctx = audioEngine.ctx;
+              const origEnum = navigator.mediaDevices.enumerateDevices.bind(navigator.mediaDevices);
+              const origSetSink = ctx.setSinkId ? ctx.setSinkId.bind(ctx) : null;
+              const origDesc = Object.getOwnPropertyDescriptor(AudioContext.prototype, 'sinkId');
+              const prefDac = { outputDevice: { deviceId: 'dac-123', label: 'USB DAC', groupId: 'g-dac' }, outputLabel: 'USB DAC' };
+              const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+              navigator.mediaDevices.enumerateDevices = async () => {
+                const list = await origEnum();
+                const outs = list.filter(d => d.kind !== 'audiooutput');
+                outs.push({ deviceId: 'dac-123', kind: 'audiooutput', label: 'USB DAC', groupId: 'g-dac' });
+                return outs;
+              };
+              const setFakeSink = (get) => Object.defineProperty(ctx, 'sinkId', { get, configurable: true });
+              const restoreSinkDesc = () => {
+                if (origDesc) Object.defineProperty(ctx, 'sinkId', { get: origDesc.get.bind(ctx), configurable: true });
+                else delete ctx.sinkId;
+              };
+
+              // A) Failed dac leg (Blink leaves ctx stopped; ladder must resume,
+              //    verify, and a second request must reach the target).
+              let fakeSinkA = 'dac-123'; let failDac = true; const callsA = [];
+              setFakeSink(() => fakeSinkA);
+              ctx.setSinkId = async (id) => {
+                callsA.push(id);
+                if (id === 'dac-123' && failDac) { failDac = false; const e = new Error('nf'); e.name = 'NotFoundError'; throw e; }
+                fakeSinkA = id;
+              };
+              saveLivePrefs(prefDac);
+              liveRoutingState.sinkNeedsRebind = true;
+              await requestAudioRecovery('test-fail-heal');
+              const afterFail = { calls: callsA.slice(), sink: fakeSinkA, state: ctx.state };
+              liveRoutingState.sinkNeedsRebind = true;
+              await requestAudioRecovery('test-second-chance');
+              const afterSecond = { calls: callsA.slice(), sink: fakeSinkA, state: ctx.state };
+
+              // B) devicechange burst -> exactly one "" -> device cycle.
+              let fakeSinkB = 'dac-123'; const callsB = [];
+              setFakeSink(() => fakeSinkB);
+              ctx.setSinkId = async (id) => { callsB.push(id); fakeSinkB = id; };
+              saveLivePrefs(prefDac);
+              liveRoutingState.sinkNeedsRebind = false;
+              for (let i = 0; i < 5; i++) navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
+              for (let i = 0; i < 40 && callsB.length < 2; i++) await sleep(100);
+              await sleep(900);
+              const burst = { calls: callsB.slice(), sink: fakeSinkB };
+
+              // Restore real sink plumbing before C/D/E.
+              if (origSetSink) ctx.setSinkId = origSetSink; else delete ctx.setSinkId;
+              restoreSinkDesc();
+
+              // C) Suspended-stuck detector escalation (watchdog held off via
+              // autoSuspended during suspend, then released).
+              liveRoutingState.autoSuspended = true;
+              await ctx.suspend();
+              await sleep(250);
+              const suspendedState = ctx.state;
+              liveRoutingState.autoSuspended = false;
+              liveRoutingState.active = true; liveRoutingState.wantActive = true;
+              liveRoutingState.wedgeStuckCount = 0; liveRoutingState.wedgeLastTime = null;
+              liveRoutingState.wedgeLastRecoveryTs = 0; liveRoutingState.wedgeStage = 0;
+              detectAndRecoverWedge();
+              const cnt1 = liveRoutingState.wedgeStuckCount;
+              detectAndRecoverWedge();
+              let recovered = false;
+              for (let i = 0; i < 60 && !recovered; i++) { await sleep(100); recovered = ctx.state === 'running'; }
+              const det = { suspendedState, cnt1, recovered };
+
+              // D) Manual sink failure keeps the remembered device preference.
+              saveLivePrefs(prefDac);
+              ctx.setSinkId = async () => { const e = new Error('nf'); e.name = 'NotFoundError'; throw e; };
+              const outSel = document.getElementById('liveOutputSelect');
+              if (outSel) outSel.value = '';
+              const okD = await applyLiveOutputSink();
+              const prefAfter = loadLivePrefs().outputDevice;
+              const manual = { ok: okD, keptDeviceId: prefAfter?.deviceId || null };
+              if (origSetSink) ctx.setSinkId = origSetSink; else delete ctx.setSinkId;
+
+              // E) Watchdog/resume suppressed while a switch is in flight.
+              liveRoutingState.autoSuspended = true;
+              await ctx.suspend();
+              await sleep(200);
+              liveRoutingState.autoSuspended = false;
+              let fakeSinkE = 'dac-123'; const callsE = [];
+              setFakeSink(() => fakeSinkE);
+              let releaseFirst = null; let firstE = true;
+              ctx.setSinkId = (id) => {
+                callsE.push(id);
+                if (firstE) { firstE = false; return new Promise((res) => { releaseFirst = () => { fakeSinkE = id; res(); }; }); }
+                fakeSinkE = id; return Promise.resolve();
+              };
+              let resumeCallsE = 0;
+              const origResumeE = ctx.resume.bind(ctx);
+              ctx.resume = (...a) => { resumeCallsE++; return origResumeE(...a); };
+              if (outSel) outSel.value = '';
+              const manualP = applyLiveOutputSink();
+              for (let i = 0; i < 50 && callsE.length < 1; i++) await sleep(100);
+              resumeCallsE = 0;
+              ctx.dispatchEvent(new Event('statechange'));
+              resumeLiveContext();
+              await sleep(350);
+              const resumeDuring = resumeCallsE;
+              releaseFirst();
+              await Promise.race([manualP, sleep(6000)]);
+              let flightRunning = false;
+              for (let i = 0; i < 60 && !flightRunning; i++) { await sleep(100); flightRunning = ctx.state === 'running'; }
+              const flight = { resumeDuring, calls: callsE.slice(), running: flightRunning };
+              delete ctx.resume;
+              if (origSetSink) ctx.setSinkId = origSetSink; else delete ctx.setSinkId;
+              restoreSinkDesc();
+
+              // Full restore.
+              navigator.mediaDevices.enumerateDevices = origEnum;
+              saveLivePrefs({ outputDevice: null, outputLabel: '' });
+              liveRoutingState.sinkNeedsRebind = false;
+              liveRoutingState.wedgeStuckCount = 0;
+              liveRoutingState.autoSuspended = false;
+              return { afterFail, afterSecond, burst, det, manual, flight };
+            }""")
+            check("failed sink leg heals to running, retry reaches target",
+                  coord_res["afterFail"]["calls"] == ["", "dac-123"]
+                  and coord_res["afterFail"]["sink"] == ""
+                  and coord_res["afterFail"]["state"] == "running"
+                  and coord_res["afterSecond"]["sink"] == "dac-123",
+                  str(coord_res["afterFail"]) + " " + str(coord_res["afterSecond"]))
+            check("devicechange burst coalesces to one cycle",
+                  coord_res["burst"]["calls"] == ["", "dac-123"] and coord_res["burst"]["sink"] == "dac-123",
+                  str(coord_res["burst"]))
+            check("detector escalates suspended-stuck to running",
+                  coord_res["det"]["suspendedState"] == "suspended" and coord_res["det"]["cnt1"] == 1 and coord_res["det"]["recovered"] is True,
+                  str(coord_res["det"]))
+            check("manual sink failure keeps remembered device",
+                  coord_res["manual"]["ok"] is False and coord_res["manual"]["keptDeviceId"] == "dac-123",
+                  str(coord_res["manual"]))
+            check("resume suppressed mid-transition, completes after",
+                  coord_res["flight"]["resumeDuring"] == 0 and coord_res["flight"]["running"] is True,
+                  str(coord_res["flight"]))
 
             # --- Single-context contract: Stop -> Start reuses the one context ---
             # (ctx recreation was removed in the revert: the <audio> element is

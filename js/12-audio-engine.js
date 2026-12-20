@@ -126,9 +126,9 @@
 
     function ensureAudioContextInitialized() {
       if (audioEngine.ctx) {
-        if (audioEngine.ctx.state === "suspended") {
-          audioEngine.ctx.resume().catch(() => {});
-        }
+        // No blind resume here: live-path resumes go through the js/24
+        // recovery coordinator (serialized + verified); file-play callers
+        // (js/13) resume explicitly on user gesture.
         return audioEngine.ctx;
       }
 

@@ -78,20 +78,29 @@
   return out;
 })();
 
-/* Wedge snapshot — run while audio is wedged (ctx "running" but silent):
- * samples ctx.currentTime 1 s apart to distinguish a frozen render clock
- * from a live clock with a dead device stream. Async: returns a Promise.
+/* Wedge snapshot — run while audio is wedged (suspended/frozen meters OR
+ * moving meters with no sound). Distinguishes: suspended ctx, frozen
+ * currentTime, advancing currentTime with frozen output timestamp, and
+ * fully advancing clocks (dead sink stream — page-undetectable, rely on
+ * the event log). Also dump dumpWedgeLog() for the full op history.
+ * Async: returns a Promise.
  *
  * (async () => {
  *   const ctx = audioEngine.ctx;
  *   const t0 = ctx.currentTime;
+ *   let c0 = null; try { c0 = ctx.getOutputTimestamp().contextTime; } catch (_) {}
  *   await new Promise(r => setTimeout(r, 1000));
+ *   let c1 = null; try { c1 = ctx.getOutputTimestamp().contextTime; } catch (_) {}
  *   return {
  *     state: ctx.state, sinkId: ctx.sinkId || "(default)",
  *     currentTimeAdvance1s: ctx.currentTime - t0,
+ *     outputTimestampAdvance1s: (c0 != null && c1 != null) ? c1 - c0 : null,
  *     sinkNeedsRebind: liveRoutingState.sinkNeedsRebind,
+ *     autoSuspended: liveRoutingState.autoSuspended,
  *     wedgeStage: liveRoutingState.wedgeStage,
+ *     wedgeStuckCount: liveRoutingState.wedgeStuckCount,
  *     engine: audioEngine.engineInfo,
+ *     wedgeLogTail: (window.dumpWedgeLog ? dumpWedgeLog().slice(-25) : "unavailable"),
  *   };
  * })()
  */
