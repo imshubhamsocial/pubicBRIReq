@@ -208,7 +208,12 @@
       const old = audioEngine.ctx;
       try { if (audioEngine.activeBranch?.dispose) audioEngine.activeBranch.dispose(); } catch (_) {}
       if (old) {
-        try { if (old.state !== "closed") await old.close(); } catch (_) {}
+        try {
+          if (old.state !== "closed") {
+            // Bounded: a wedged renderer must not stall recreation forever.
+            await Promise.race([old.close(), new Promise((r) => setTimeout(r, 3000))]);
+          }
+        } catch (_) {}
       }
       audioEngine.ctx = null;
       audioEngine.mediaSource = null;

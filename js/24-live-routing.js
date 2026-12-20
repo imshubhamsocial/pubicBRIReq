@@ -42,6 +42,7 @@
       wedgeLastSampleTs: 0,
       wedgeLastRecoveryTs: 0,
       wedgeRecoveryInFlight: false,
+      lastRecreateTs: 0,
       lastInputActiveTs: 0,
       gestureResumeArmed: false,
       inputLabel: "",
@@ -251,11 +252,31 @@
       const from = ctx.sinkId || "";
       const started = Date.now();
       liveRoutingState.sinkTransitionInFlight = true;
+      let timedOut = false;
+      const sinkPromise = ctx.setSinkId(deviceId || "");
+      // Bounded wait: Chromium's resolver can pend for many seconds while a
+      // replugged device renegotiates (or indefinitely if its queue stalls).
+      // Never await it unbounded — the coordinator queue would hang behind
+      // it. On timeout the ladder escalates to context recreation (a new
+      // context has its own resolver queue; retries on this ctx would just
+      // queue behind the stuck one).
+      sinkPromise.then(
+        () => { if (timedOut) wedgeLog("setsink-late-ok", { to: deviceId || "", durMs: Date.now() - started, sinkId: ctx.sinkId || "", state: ctx.state }); },
+        (err) => { if (timedOut) wedgeLog("setsink-late-error", { to: deviceId || "", errorName: err?.name || "Error", durMs: Date.now() - started }); }
+      );
       try {
-        await ctx.setSinkId(deviceId || "");
+        await Promise.race([sinkPromise, liveSleep(4000).then(() => { timedOut = true; })]);
+        if (timedOut) {
+          wedgeLog("setsink-timeout", { from, to: deviceId || "", durMs: Date.now() - started, sinkId: ctx.sinkId || "", state: ctx.state });
+          return { ok: false, errorName: "TimeoutError", timedOut: true };
+        }
         wedgeLog("setsink-ok", { from, to: deviceId || "", durMs: Date.now() - started, sinkId: ctx.sinkId || "", state: ctx.state });
         return { ok: true };
       } catch (err) {
+        if (timedOut) {
+          wedgeLog("setsink-timeout", { from, to: deviceId || "", durMs: Date.now() - started, sinkId: ctx.sinkId || "", state: ctx.state });
+          return { ok: false, errorName: "TimeoutError", timedOut: true };
+        }
         const errorName = err?.name || "Error";
         wedgeLog("setsink-error", { from, to: deviceId || "", errorName, durMs: Date.now() - started, sinkId: ctx.sinkId || "", state: ctx.state });
         return { ok: false, errorName };
@@ -274,11 +295,25 @@
       if (!ctx || ctx.state === "closed") return false;
       if (ctx.state === "running") return true;
       liveRoutingState.sinkTransitionInFlight = true;
+      let timedOut = false;
+      const resumePromise = ctx.resume();
+      resumePromise.then(
+        () => { if (timedOut) wedgeLog("resume-late-ok", { state: ctx.state }); },
+        (err) => { if (timedOut) wedgeLog("resume-late-error", { error: err?.name || String(err) }); }
+      );
       try {
-        await ctx.resume();
+        await Promise.race([resumePromise, liveSleep(2500).then(() => { timedOut = true; })]);
+        if (timedOut) {
+          wedgeLog("resume-timeout", { state: ctx.state });
+          return false;
+        }
         wedgeLog("resume-ok", { state: ctx.state, sinkId: ctx.sinkId || "" });
         return ctx.state === "running";
       } catch (err) {
+        if (timedOut) {
+          wedgeLog("resume-timeout", { state: ctx.state });
+          return false;
+        }
         wedgeLog("resume-error", { error: err?.name || String(err), state: ctx.state });
         return false;
       } finally {
@@ -315,10 +350,14 @@
       const saved = getSavedOutputIdentity();
       if (saved) {
         try {
-          const devs = await navigator.mediaDevices.enumerateDevices();
-          const match = matchLiveDevice(devs, "audiooutput", saved);
-          if (match && match.deviceId !== "default") return { targetId: match.deviceId, savedAbsent: false, saved };
-          return { targetId: "", savedAbsent: true, saved };
+          const enumP = navigator.mediaDevices.enumerateDevices().catch(() => null);
+          const devs = await Promise.race([enumP, liveSleep(3000).then(() => null)]);
+          if (devs) {
+            const match = matchLiveDevice(devs, "audiooutput", saved);
+            if (match && match.deviceId !== "default") return { targetId: match.deviceId, savedAbsent: false, saved };
+            return { targetId: "", savedAbsent: true, saved };
+          }
+          wedgeLog("resolve-target-enumerate-timeout", {});
         } catch (_) {}
       }
       return { targetId: liveEl("liveOutputSelect")?.value || "", savedAbsent: false, saved };
@@ -401,23 +440,35 @@
           if (ctx.state !== "running") await doResume();
           const curSink = audioEngine.ctx?.sinkId || "";
           const tgt = info.targetId;
+          let sinkTimedOut = false;
           if (tgt && curSink !== tgt) {
             const r = await doSetSink(tgt);
+            sinkTimedOut = !!r.timedOut;
             if (!r.ok) await doResume();
           } else if (!tgt && curSink) {
             const r = await doSetSink("");
+            sinkTimedOut = !!r.timedOut;
             if (!r.ok) await doResume();
           } else if (tgt && curSink === tgt && (forceRebind || attempt > 1)) {
             // Same-id replug wedge: "" -> deviceId cycle is the only way to
             // restart the stream (same-value setSinkId is a spec no-op).
             liveRoutingState.wedgeStage = 2;
             const r1 = await doSetSink("");
+            sinkTimedOut = !!r1.timedOut;
             if (!r1.ok) await doResume();
-            const r2 = await doSetSink(tgt);
-            if (!r2.ok) await doResume();
+            if (!sinkTimedOut) {
+              const r2 = await doSetSink(tgt);
+              sinkTimedOut = !!r2.timedOut;
+              if (!r2.ok) await doResume();
+            }
           }
           const v = await probeFlow(`attempt-${attempt}`, 300);
           verified = !!v.ok;
+          if (!verified && sinkTimedOut) {
+            // Retries on this ctx queue behind the stuck resolver: escalate.
+            wedgeLog("ladder-timeout-escalate", { attempt });
+            break;
+          }
           if (!verified && attempt < 3) await liveSleep(backoffs[attempt - 1]);
         }
         if (!verified) {
@@ -958,6 +1009,7 @@
       });
       liveEl("liveResetAudioBtn")?.addEventListener("click", () => {
         liveRoutingState.autoSuspended = false;
+        liveRoutingState.lastRecreateTs = 0;
         liveRoutingState.sinkNeedsRebind = true;
         requestAudioRecovery("manual-reset").then((ok) => {
           showToast(ok ? "Audio output reset: sound path verified." : "Audio output reset failed — see console dumpWedgeLog().", ok ? "success" : "error");
@@ -1092,6 +1144,15 @@
         return false;
       }
       if (!wasLive && !fileWasPlaying) return false;
+      // One recreation per 20 s per wedge episode: repeated recreations in a
+      // pending-rerun loop churn contexts without getting closer to sound.
+      // The manual Reset button clears this cooldown.
+      const nowTs = Date.now();
+      if (liveRoutingState.lastRecreateTs && nowTs - liveRoutingState.lastRecreateTs < 20000) {
+        wedgeLog("recreate-cooldown", { sinceMs: nowTs - liveRoutingState.lastRecreateTs });
+        return false;
+      }
+      liveRoutingState.lastRecreateTs = nowTs;
       try {
         if (wasLive) stopLiveInput({ keepIntent: true });
         await liveSleep(150);
