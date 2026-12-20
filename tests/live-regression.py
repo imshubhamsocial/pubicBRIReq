@@ -168,6 +168,9 @@ def main():
                 if (present) outs.push({ deviceId: 'dac-123', kind: 'audiooutput', label: 'USB DAC', groupId: 'g-dac' });
                 return outs;
               };
+              // Prevent the delayed devicechange stream-reattach from running
+              // during this stubbed sink assertion.
+              window.__skipLiveWedgeReattach = true;
               saveLivePrefs({ outputDevice: { deviceId: 'dac-123', label: 'USB DAC', groupId: 'g-dac' }, outputLabel: 'USB DAC' });
 
               // Initial bind
@@ -175,30 +178,89 @@ def main():
               // Unplug output (keep input active)
               present = false;
               navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
-              await new Promise(r => setTimeout(r, 300));
-              const afterUnplug = { sink: fakeSink, calls: calls.slice() };
+              await new Promise(r => setTimeout(r, 350));
+              const afterUnplug = { sink: fakeSink, calls: calls.slice(), sinkNeedsRebind: !!liveRoutingState.sinkNeedsRebind };
               // Replug output with SAME deviceId
               present = true;
               navigator.mediaDevices.dispatchEvent(new Event('devicechange'));
-              await new Promise(r => setTimeout(r, 300));
-              const afterReplug = { sink: fakeSink, calls: calls.slice(), ctxState: ctx.state };
+              await new Promise(r => setTimeout(r, 500));
+              const afterReplug = { sink: fakeSink, calls: calls.slice(), ctxState: ctx.state, sinkNeedsRebind: !!liveRoutingState.sinkNeedsRebind };
 
-              // Restore
+              // Let the delayed reattach window pass while skipped, then restore.
+              await new Promise(r => setTimeout(r, 600));
+              window.__skipLiveWedgeReattach = false;
               navigator.mediaDevices.enumerateDevices = origEnum;
               if (origSetSink) ctx.setSinkId = origSetSink;
               if (origDesc) Object.defineProperty(ctx, 'sinkId', { get: origDesc.get.bind(ctx), configurable: true });
+              else delete ctx.sinkId;
               saveLivePrefs({ outputDevice: null, outputLabel: '' });
               return { afterUnplug, afterReplug };
             }""")
-            # Current contract (no ctx recreation / sink reset): unplug leaves
-            # the bound sink and saved identity untouched; replug re-selects.
-            check("output unplug leaves sink untouched",
-                  sink_res["afterUnplug"]["sink"] == "dac-123" and sink_res["afterUnplug"]["calls"] == ["dac-123"],
+            # New contract: unplug flags rebind but does not thrash sinkId;
+            # replug forces an unbind/rebind cycle even when the deviceId is
+            # unchanged (same-id replug wedge) and leaves ctx running.
+            check("output unplug flags sink rebind (no sink thrash)",
+                  sink_res["afterUnplug"]["sink"] == "dac-123"
+                  and sink_res["afterUnplug"]["calls"] == ["dac-123"]
+                  and sink_res["afterUnplug"]["sinkNeedsRebind"] is True,
                   str(sink_res["afterUnplug"]))
-            check("output replug keeps same sinkId, ctx running",
+            check("output same-id replug rebinds ''->device and stays running",
                   sink_res["afterReplug"]["sink"] == "dac-123"
-                  and sink_res["afterReplug"]["ctxState"] == "running",
+                  and sink_res["afterReplug"]["ctxState"] == "running"
+                  and sink_res["afterReplug"]["calls"][:3] == ["dac-123", "", "dac-123"]
+                  and sink_res["afterReplug"]["sinkNeedsRebind"] is False,
                   str(sink_res["afterReplug"]))
+
+            # --- Wedge detector: frozen vs advancing clock (stubbed) ---
+            wedge_res = page.evaluate("""async () => {
+              const ctx = audioEngine.ctx;
+              const realCurrentTimeDesc = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(ctx), 'currentTime');
+              let fakeTime = ctx.currentTime;
+              Object.defineProperty(ctx, 'currentTime', { get: () => fakeTime, configurable: true });
+              const prevActive = liveRoutingState.active;
+              const prevWant = liveRoutingState.wantActive;
+
+              // Frozen clock while "should flow" -> stuck counter rises (no
+              // recovery trigger called: we stop at count 1 to avoid side effects).
+              liveRoutingState.active = true;
+              liveRoutingState.wantActive = true;
+              liveRoutingState.wedgeStuckCount = 0;
+              liveRoutingState.wedgeLastTime = null;
+              liveRoutingState.wedgeStage = 0;
+              liveRoutingState.wedgeRecoveryInFlight = false;
+              liveRoutingState.wedgeLastRecoveryTs = Date.now(); // throttle real recovery
+              detectAndRecoverWedge(); // primes lastTime
+              detectAndRecoverWedge(); // stuck 1
+              const stuck1 = liveRoutingState.wedgeStuckCount;
+              // Advance clock: counter resets.
+              fakeTime += 1.0;
+              detectAndRecoverWedge();
+              const stuckAfterAdvance = liveRoutingState.wedgeStuckCount;
+
+              // Advancing clock never flags.
+              liveRoutingState.wedgeStuckCount = 0;
+              liveRoutingState.wedgeLastTime = null;
+              detectAndRecoverWedge(); // prime
+              fakeTime += 1.0;
+              detectAndRecoverWedge();
+              fakeTime += 1.0;
+              detectAndRecoverWedge();
+              const stuckAdvancing = liveRoutingState.wedgeStuckCount;
+
+              // Restore
+              if (realCurrentTimeDesc) Object.defineProperty(ctx, 'currentTime', realCurrentTimeDesc);
+              else delete ctx.currentTime;
+              liveRoutingState.active = prevActive;
+              liveRoutingState.wantActive = prevWant;
+              liveRoutingState.wedgeStuckCount = 0;
+              liveRoutingState.wedgeLastTime = null;
+              liveRoutingState.wedgeStage = 0;
+              liveRoutingState.wedgeRecoveryInFlight = false;
+              liveRoutingState.wedgeLastRecoveryTs = 0;
+              return { stuck1, stuckAfterAdvance, stuckAdvancing };
+            }""")
+            check("wedge detector counts frozen clock", wedge_res["stuck1"] == 1, str(wedge_res))
+            check("wedge detector resets on advancing clock", wedge_res["stuckAfterAdvance"] == 0 and wedge_res["stuckAdvancing"] == 0, str(wedge_res))
 
             # --- Single-context contract: Stop -> Start reuses the one context ---
             # (ctx recreation was removed in the revert: the <audio> element is

@@ -53,10 +53,45 @@
   out.live = window.liveRoutingState ? {
     active: liveRoutingState.active,
     wantActive: liveRoutingState.wantActive,
-    label: liveRoutingState.inputLabel
+    label: liveRoutingState.inputLabel,
+    sinkNeedsRebind: !!liveRoutingState.sinkNeedsRebind,
+    wedgeStage: liveRoutingState.wedgeStage || 0
   } : null;
+  if (ae?.ctx && ae.analyserL) {
+    const peak = (an) => {
+      const buf = new Float32Array(an.fftSize);
+      an.getFloatTimeDomainData(buf);
+      let p = 0;
+      for (const v of buf) p = Math.max(p, Math.abs(v));
+      return p;
+    };
+    out.outputPeaks = { L: peak(ae.analyserL), R: peak(ae.analyserR), meterTapConnected: ae.meterTapConnected };
+  }
+  if (ae?.ctx?.getOutputTimestamp) {
+    const ts = ae.ctx.getOutputTimestamp();
+    out.outputTimestamp = { contextTime: ts.contextTime, performanceTime: ts.performanceTime };
+  }
   out.activeTab = window.__uiActiveTab || "(analyze)";
   out.meterFps = window.__liveMeterFps || 30;
+  out.engine = ae?.engineInfo || null;
   console.log(JSON.stringify(out, null, 2));
   return out;
 })();
+
+/* Wedge snapshot — run while audio is wedged (ctx "running" but silent):
+ * samples ctx.currentTime 1 s apart to distinguish a frozen render clock
+ * from a live clock with a dead device stream. Async: returns a Promise.
+ *
+ * (async () => {
+ *   const ctx = audioEngine.ctx;
+ *   const t0 = ctx.currentTime;
+ *   await new Promise(r => setTimeout(r, 1000));
+ *   return {
+ *     state: ctx.state, sinkId: ctx.sinkId || "(default)",
+ *     currentTimeAdvance1s: ctx.currentTime - t0,
+ *     sinkNeedsRebind: liveRoutingState.sinkNeedsRebind,
+ *     wedgeStage: liveRoutingState.wedgeStage,
+ *     engine: audioEngine.engineInfo,
+ *   };
+ * })()
+ */

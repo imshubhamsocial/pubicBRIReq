@@ -144,7 +144,17 @@
       audioEngine.ctx = ctx;
       audioEngine.ctxPrefsApplied = { sampleRate: ctx.sampleRate, latencyHint: ctxPrefs.latencyHint };
 
-      audioEngine.mediaSource = ctx.createMediaElementSource(audioEl);
+      try {
+        audioEngine.mediaSource = ctx.createMediaElementSource(audioEl);
+      } catch (_) {
+        // Recovery path: the <audio> element is already bound to a previous
+        // (now-closed) context and cannot be re-bound. Keep file playback
+        // unavailable but allow DSP/live routing to function.
+        const dummy = ctx.createGain();
+        dummy.gain.value = 0;
+        audioEngine.mediaSource = dummy;
+        audioEngine.mediaSourceIsDummy = true;
+      }
       audioEngine.dspInputBus = ctx.createGain();
       audioEngine.dryBypassGain = ctx.createGain();
       audioEngine.dspMasterGain = ctx.createGain();
@@ -188,6 +198,50 @@
       startAudioMeterLoop();
       rebuildAudioDspChain();
       return ctx;
+    }
+
+    // Last-resort wedge recovery: close the wedged context and build a fresh
+    // one. Media-element file playback cannot be rebound (browser limitation),
+    // so this is only safe when no file playback is active; caller must
+    // reattach live stream / sink / playback state after.
+    async function recreateAudioEngineContext() {
+      const old = audioEngine.ctx;
+      try { if (audioEngine.activeBranch?.dispose) audioEngine.activeBranch.dispose(); } catch (_) {}
+      if (old) {
+        try { if (old.state !== "closed") await old.close(); } catch (_) {}
+      }
+      audioEngine.ctx = null;
+      audioEngine.mediaSource = null;
+      audioEngine.dspInputBus = null;
+      audioEngine.dryBypassGain = null;
+      audioEngine.dspMasterGain = null;
+      audioEngine.outputGainNode = null;
+      audioEngine.limiterNode = null;
+      audioEngine.meterSplitter = null;
+      audioEngine.analyserL = null;
+      audioEngine.analyserR = null;
+      audioEngine.fftAnalyser = null;
+      audioEngine.fftBinsBuf = null;
+      audioEngine.meterTimeBufL = null;
+      audioEngine.meterTimeBufR = null;
+      audioEngine.activeBranch = null;
+      audioEngine.activePatch = null;
+      audioEngine.engineInfo = null;
+      audioEngine.meterTapConnected = false;
+      audioEngine.fftTapConnected = false;
+      audioEngine.ctxPrefsApplied = null;
+      audioEngine.brirBufferCacheKey = "";
+      audioEngine.brirBufferCache = null;
+      audioEngine.brirOverrideCache = null;
+      audioEngine.liveBrirWetGain = null;
+      audioEngine.liveBrirDryGain = null;
+      audioEngine.mediaSourceIsDummy = false;
+      // Reset meter loop id so startAudioMeterLoop() can restart it.
+      if (audioEngine.meterRafId) {
+        try { cancelAnimationFrame(audioEngine.meterRafId); } catch (_) {}
+        audioEngine.meterRafId = null;
+      }
+      return ensureAudioContextInitialized();
     }
 
     // opts (MUSHRA BRIR-mode overrides): { channels, srcFs, cacheKey, presetObj }.

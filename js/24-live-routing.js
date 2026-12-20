@@ -27,6 +27,16 @@
       activeDeviceId: "",
       sinkListenerAttached: false,
       ctxWatchdogAttached: false,
+      sinkNeedsRebind: false,
+      sinkRebindInFlight: false,
+      wedgeStage: 0,
+      wedgeStuckCount: 0,
+      wedgeSilentCount: 0,
+      wedgeLastTime: null,
+      wedgeLastRecoveryTs: 0,
+      wedgeRecoveryInFlight: false,
+      lastDevicechangeRecoveryTs: 0,
+      lastInputActiveTs: 0,
       gestureResumeArmed: false,
       inputLabel: "",
       devicesKnown: false,
@@ -162,7 +172,11 @@
         // auto-suspend, so clear the flag before resuming.
         liveRoutingState.autoSuspended = false;
         if (audioEngine.ctx?.state === "suspended") {
-          audioEngine.ctx.resume().catch(() => {});
+          audioEngine.ctx.resume().then(() => {
+            if (liveRoutingState.sinkNeedsRebind) reassertOutputSink("gesture");
+          }).catch(() => {});
+        } else if (liveRoutingState.sinkNeedsRebind) {
+          reassertOutputSink("gesture");
         }
       };
       window.addEventListener("pointerdown", onGesture);
@@ -173,12 +187,101 @@
       const ctx = audioEngine.ctx;
       if (!ctx || ctx.state !== "suspended" || liveRoutingState.autoSuspended) return;
       ctx.resume()
-        .then(() => {
-          if (audioEngine.ctx?.state === "suspended") armGestureResume();
-          else if (liveRoutingState.active) setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
+        .then(async () => {
+          if (audioEngine.ctx?.state === "suspended") {
+            armGestureResume();
+            return;
+          }
+          // After an OS device switch the context may resume but the output
+          // sink stream stays dead; rebind the remembered sink once.
+          if (liveRoutingState.sinkNeedsRebind) {
+            const prefs = loadLivePrefs();
+            const savedOut = prefs.outputDevice || (prefs.outputLabel ? { deviceId: "", label: prefs.outputLabel, groupId: "" } : null);
+            let targetId = "";
+            try {
+              const devs = await navigator.mediaDevices.enumerateDevices();
+              const match = matchLiveDevice(devs, "audiooutput", savedOut);
+              targetId = match?.deviceId || "";
+            } catch (_) {}
+            if (targetId && "setSinkId" in ctx) {
+              const ok = await rebindOutputSink(ctx, targetId);
+              if (!ok) showToast("Audio output rebind failed — select the output device manually.", "warn");
+            }
+          }
+          if (liveRoutingState.active) setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
           updateLiveLatencyReadout();
         })
         .catch(() => armGestureResume());
+    }
+
+    async function safeSetSinkId(ctx, deviceId, timeoutMs = 1000) {
+      if (!ctx || !("setSinkId" in ctx) || ctx.state === "closed") return false;
+      let timer = null;
+      try {
+        await Promise.race([
+          ctx.setSinkId(deviceId || ""),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("setSinkId_timeout")), timeoutMs);
+          })
+        ]);
+        return true;
+      } catch (_) {
+        return false;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
+    // Force the output stream to restart on the saved device: unbind to
+    // system default first when the ctx already claims the target sink
+    // (same-id replug wedge: sinkId looks right but the device stream is
+    // dead and only an unbind/rebind cycle restarts it in Chromium).
+    async function reassertOutputSink(reason) {
+      const ctx = audioEngine.ctx;
+      if (!ctx || !("setSinkId" in ctx)) return false;
+      const prefs = loadLivePrefs();
+      const savedOut = prefs.outputDevice || (prefs.outputLabel ? { deviceId: "", label: prefs.outputLabel, groupId: "" } : null);
+      let targetId = "";
+      try {
+        const devs = await navigator.mediaDevices.enumerateDevices();
+        const match = matchLiveDevice(devs, "audiooutput", savedOut);
+        targetId = match?.deviceId || (liveEl("liveOutputSelect")?.value || "");
+      } catch (_) {
+        targetId = liveEl("liveOutputSelect")?.value || "";
+      }
+      if (!targetId) return false;
+      const ok = await rebindOutputSink(ctx, targetId);
+      if (!ok && (liveRoutingState.wantActive || !audioEl.paused)) {
+        showToast("Audio output was lost — re-select the output device.", "warn");
+      }
+      if (ok && liveRoutingState.wantActive) resumeLiveContext();
+      return ok;
+    }
+
+    async function rebindOutputSink(ctx, deviceId) {
+      if (!ctx || !("setSinkId" in ctx)) return false;
+      if (liveRoutingState.sinkRebindInFlight) return false;
+      liveRoutingState.sinkRebindInFlight = true;
+      try {
+        if (liveRoutingState.sinkNeedsRebind && ctx.sinkId === deviceId) {
+          await safeSetSinkId(ctx, "");
+        }
+        const ok = await safeSetSinkId(ctx, deviceId);
+        if (ok) {
+          liveRoutingState.sinkNeedsRebind = false;
+          saveLivePrefs({
+            outputDevice: deviceId ? { deviceId, label: liveEl("liveOutputSelect")?.selectedOptions?.[0]?.dataset?.deviceLabel || "", groupId: liveEl("liveOutputSelect")?.selectedOptions?.[0]?.dataset?.groupId || "" } : null,
+            outputLabel: deviceId ? (liveEl("liveOutputSelect")?.selectedOptions?.[0]?.dataset?.deviceLabel || "") : ""
+          });
+        } else {
+          liveRoutingState.sinkNeedsRebind = true;
+          await safeSetSinkId(ctx, "");
+        }
+        updateLiveLatencyReadout();
+        return ok;
+      } finally {
+        liveRoutingState.sinkRebindInFlight = false;
+      }
     }
 
     function ensureCtxWatchdog() {
@@ -188,6 +291,9 @@
       ctx.addEventListener("statechange", () => {
         updateLiveLatencyReadout();
         if (ctx.state === "suspended" && liveRoutingState.wantActive && !liveRoutingState.autoSuspended) {
+          // Chrome suspends around device switches; the sink stream is
+          // typically dead after resume until a rebind cycle restarts it.
+          liveRoutingState.sinkNeedsRebind = true;
           resumeLiveContext();
         }
       });
@@ -252,19 +358,21 @@
         // until the device reappears, when it is re-selected + re-applied.
         const savedOut = getSavedOutputIdentity();
         const matchOut = matchLiveDevice(devices, "audiooutput", savedOut);
+        // Remembered output vanished: its sink stream is dead; flag a
+        // forced unbind/rebind cycle when it reappears (even same-id).
+        if (savedOut && !matchOut) liveRoutingState.sinkNeedsRebind = true;
         if (matchOut && matchOut.deviceId !== "default") {
           outputSel.value = matchOut.deviceId;
           const ctxNow = audioEngine.ctx;
-          if (ctxNow && "setSinkId" in ctxNow && ctxNow.sinkId !== matchOut.deviceId) {
-            ctxNow.setSinkId(matchOut.deviceId)
-              .then(() => {
-                updateLiveLatencyReadout();
+          if (ctxNow && "setSinkId" in ctxNow && (ctxNow.sinkId !== matchOut.deviceId || liveRoutingState.sinkNeedsRebind)) {
+            rebindOutputSink(ctxNow, matchOut.deviceId).then((ok) => {
+              if (ok) {
                 if (liveRoutingState.wantActive) resumeLiveContext();
-              })
-              .catch(() => {});
-            saveLivePrefs({
-              outputDevice: { deviceId: matchOut.deviceId, label: matchOut.label || "", groupId: matchOut.groupId || "" },
-              outputLabel: matchOut.label || ""
+              } else {
+                showToast("Audio output was lost after device change — re-select the output device.", "warn");
+              }
+            }).catch((err) => {
+              showToast(`Audio output rebind failed: ${err?.message || err}`, "error");
             });
           }
         }
@@ -281,6 +389,9 @@
         liveRoutingState.sinkListenerAttached = true;
         ctxNow.addEventListener("sinkchange", () => {
           updateLiveLatencyReadout();
+          if (!liveRoutingState.sinkRebindInFlight && (liveRoutingState.wantActive || !audioEl.paused)) {
+            liveRoutingState.sinkNeedsRebind = true;
+          }
           refreshLiveDeviceLists();
         });
       }
@@ -332,6 +443,7 @@
       const label = opt?.dataset?.deviceLabel || opt?.textContent || "";
       try {
         await ctx.setSinkId(deviceId);
+        liveRoutingState.sinkNeedsRebind = false;
         saveLivePrefs({
           outputDevice: deviceId ? { deviceId, label, groupId: opt?.dataset?.groupId || "" } : null,
           outputLabel: deviceId ? label : ""
@@ -448,6 +560,9 @@
         // Device switch (unplug/replug) suspends the context in Chrome;
         // resume now that stream + sink are in place, with gesture fallback.
         ensureCtxWatchdog();
+        if (liveRoutingState.sinkNeedsRebind && ctx.state === "running") {
+          reassertOutputSink("start");
+        }
         if (ctx.state !== "running") {
           resumeLiveContext();
           if (ctx.state !== "running") armGestureResume();
@@ -649,11 +764,43 @@
 
       if (navigator.mediaDevices?.addEventListener) {
         navigator.mediaDevices.addEventListener("devicechange", async () => {
+          const wasLiveActive = liveRoutingState.active;
+          // Device replug can leave the sink stream dead while ctx looks
+          // healthy; force a rebind on the next refresh when audio should flow.
+          if (liveRoutingState.wantActive || !audioEl.paused) {
+            liveRoutingState.sinkNeedsRebind = true;
+          }
           await refreshLiveDeviceLists();
           // Replug while waiting: start immediately (the backoff retry
           // would also catch it within a few seconds).
           if (liveRoutingState.wantActive && !liveRoutingState.active && !liveRoutingState.busy) {
             startLiveInput();
+            return;
+          }
+          // Output replug while live is active: sink rebind alone may not
+          // recover a dead same-id stream (the reported wedge). Automatically
+          // do the Stop/Start-equivalent stream reattach once after settle.
+          if (wasLiveActive && liveRoutingState.wantActive && !liveRoutingState.wedgeRecoveryInFlight && !window.__skipLiveWedgeReattach) {
+            const now = Date.now();
+            if (now - (liveRoutingState.lastDevicechangeRecoveryTs || 0) > 4000) {
+              liveRoutingState.lastDevicechangeRecoveryTs = now;
+              setTimeout(async () => {
+                if (window.__skipLiveWedgeReattach) return;
+                if (!liveRoutingState.wantActive || liveRoutingState.busy || liveRoutingState.wedgeRecoveryInFlight) return;
+                liveRoutingState.sinkNeedsRebind = true;
+                await reassertOutputSink("devicechange");
+                // Rebind may succeed (setSinkId resolves) while the output is
+                // still dead on same-id replug; stream reattach is the known
+                // manual fix (Stop/Start). Do it once.
+                if (liveRoutingState.wantActive && !liveRoutingState.busy) {
+                  try {
+                    stopLiveInput({ keepIntent: true });
+                    await new Promise(r => setTimeout(r, 150));
+                    await startLiveInput();
+                  } catch (_) {}
+                }
+              }, 900);
+            }
           }
         });
       }
@@ -729,6 +876,129 @@
       liveDetailCache[id] = txt;
       const el = liveEl(id);
       if (el) el.textContent = txt;
+    }
+
+    function isWedgeStillPresent() {
+      const ctx = audioEngine.ctx;
+      const shouldFlow = liveRoutingState.active || (!audioEl.paused && !audioEl.ended);
+      if (!shouldFlow || !ctx || ctx.state !== "running") return false;
+      // If currentTime is advancing again, the render thread recovered.
+      // (Caller may set a probe; otherwise use the stuck count heuristic.)
+      return (liveRoutingState.wedgeStuckCount || 0) >= 2;
+    }
+
+    async function recoverByContextRecreation() {
+      const wasLive = liveRoutingState.wantActive || liveRoutingState.active;
+      const fileWasPlaying = !audioEl.paused && !audioEl.ended;
+      const filePos = audioEl.currentTime || 0;
+      const trackIdx = audioEngine.activeTrackIdx;
+      // Rung 3 cannot safely restore file playback (media element bound once).
+      if (fileWasPlaying && audioEngine.mediaSource && !audioEngine.mediaSourceIsDummy) {
+        showToast("Audio output stalled — reloading the page is required to restore file playback.", "warn");
+        return;
+      }
+      try {
+        if (wasLive) stopLiveInput({ keepIntent: true });
+        await new Promise(r => setTimeout(r, 120));
+        await recreateAudioEngineContext();
+        liveRoutingState.ctxWatchdogAttached = false;
+        liveRoutingState.sinkListenerAttached = false;
+        ensureCtxWatchdog();
+        await refreshLiveDeviceLists();
+        // Restore output sink.
+        liveRoutingState.sinkNeedsRebind = true;
+        await reassertOutputSink("recreate");
+        // Restore live stream.
+        if (wasLive) {
+          await startLiveInput();
+        }
+        // Restore file playback position/state if possible (dummy-source case
+        // means file output is unavailable; report clearly).
+        if (fileWasPlaying && !audioEngine.mediaSourceIsDummy && trackIdx >= 0) {
+          // Best effort: element is still positioned; just resume.
+          try { await audioEl.play(); } catch (_) {}
+        } else if (audioEngine.mediaSourceIsDummy) {
+          showToast("Audio engine was reset after a wedge; file playback needs a page refresh. Live input was restored.", "warn");
+        }
+        updateLiveLatencyReadout();
+      } catch (err) {
+        console.warn("[wedge] context recreation failed", err);
+        showToast("Audio recovery failed — refresh the page if sound is missing.", "error");
+      }
+    }
+
+    async function recoverAudioWedge() {
+      const ctx = audioEngine.ctx;
+      if (!ctx) return;
+      // Rung 1: sink rebind cycle.
+      liveRoutingState.wedgeStage = 1;
+      console.warn("[wedge] rung1 sink rebind");
+      liveRoutingState.sinkNeedsRebind = true;
+      await reassertOutputSink("wedge-r1");
+      await new Promise(r => setTimeout(r, 1200));
+      // Probe: if time advanced during wait, we're good.
+      const tProbe = audioEngine.ctx?.currentTime;
+      await new Promise(r => setTimeout(r, 300));
+      if (audioEngine.ctx && audioEngine.ctx.currentTime > (tProbe || 0) + 0.05) { liveRoutingState.wedgeStuckCount = 0; liveRoutingState.wedgeStage = 0; return; }
+
+      // Rung 2: live stream reattach (equivalent to Stop/Start).
+      if (liveRoutingState.wantActive) {
+        liveRoutingState.wedgeStage = 2;
+        console.warn("[wedge] rung2 live stream reattach");
+        try {
+          stopLiveInput({ keepIntent: true });
+          await new Promise(r => setTimeout(r, 200));
+          await startLiveInput();
+        } catch (err) {
+          console.warn("[wedge] rung2 failed", err);
+        }
+        await new Promise(r => setTimeout(r, 1200));
+        const tProbe2 = audioEngine.ctx?.currentTime;
+        await new Promise(r => setTimeout(r, 300));
+        if (audioEngine.ctx && audioEngine.ctx.currentTime > (tProbe2 || 0) + 0.05) { liveRoutingState.wedgeStuckCount = 0; liveRoutingState.wedgeStage = 0; return; }
+      }
+
+      // Rung 3: full AudioContext recreation (last resort).
+      liveRoutingState.wedgeStage = 3;
+      console.warn("[wedge] rung3 context recreation");
+      await recoverByContextRecreation();
+      liveRoutingState.wedgeStuckCount = 0;
+      liveRoutingState.wedgeStage = 0;
+    }
+
+    function detectAndRecoverWedge() {
+      const ctx = audioEngine.ctx;
+      const shouldFlow = liveRoutingState.active || (!audioEl.paused && !audioEl.ended);
+      if (!shouldFlow || !ctx) {
+        liveRoutingState.wedgeStuckCount = 0;
+        liveRoutingState.wedgeLastTime = null;
+        liveRoutingState.wedgeStage = 0;
+        return;
+      }
+      if (ctx.state !== "running") {
+        liveRoutingState.wedgeStuckCount = 0;
+        liveRoutingState.wedgeLastTime = ctx.currentTime;
+        return;
+      }
+      const now = ctx.currentTime;
+      const last = liveRoutingState.wedgeLastTime;
+      liveRoutingState.wedgeLastTime = now;
+      if (last == null) return;
+      const advanced = now - last;
+      if (advanced < 0.05) {
+        liveRoutingState.wedgeStuckCount = (liveRoutingState.wedgeStuckCount || 0) + 1;
+      } else {
+        liveRoutingState.wedgeStuckCount = 0;
+        liveRoutingState.wedgeStage = 0;
+        return;
+      }
+      if (liveRoutingState.wedgeStuckCount < 2) return;
+      if (liveRoutingState.wedgeRecoveryInFlight) return;
+      const ts = Date.now();
+      if (ts - (liveRoutingState.wedgeLastRecoveryTs || 0) < 8000) return;
+      liveRoutingState.wedgeLastRecoveryTs = ts;
+      liveRoutingState.wedgeRecoveryInFlight = true;
+      recoverAudioWedge().finally(() => { liveRoutingState.wedgeRecoveryInFlight = false; });
     }
 
     function refreshLiveDetails() {
@@ -912,6 +1182,16 @@
         } else {
           resumeAutoSuspendedContext();
           refreshWakeLock();
+          // Device switches while hidden can leave a running ctx with a
+          // dead sink stream; re-assert sink when we become visible again.
+          if (liveRoutingState.sinkNeedsRebind) {
+            const ctxNow = audioEngine.ctx;
+            if (ctxNow?.state === "suspended" && liveRoutingState.wantActive && !liveRoutingState.autoSuspended) {
+              resumeLiveContext();
+            } else {
+              reassertOutputSink("visibility");
+            }
+          }
         }
       });
 
