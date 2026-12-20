@@ -250,7 +250,10 @@
       const frac = Math.max(0, Math.min(1, audioEl.currentTime / audioEl.duration));
       syncAllScrubbersUI(frac, audioEl.duration);
     });
-    audioEl.addEventListener("play", syncPlayPauseIcons);
+    audioEl.addEventListener("play", () => {
+      syncPlayPauseIcons();
+      if (typeof wakeAudioMeterLoop === "function") wakeAudioMeterLoop();
+    });
     audioEl.addEventListener("pause", syncPlayPauseIcons);
     audioEl.addEventListener("ended", syncPlayPauseIcons);
 

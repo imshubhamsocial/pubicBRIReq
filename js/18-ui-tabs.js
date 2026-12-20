@@ -215,6 +215,10 @@
           panel.hidden = !panel.getAttribute("data-ui-tab-panel").split(/\s+/).includes(id);
         }
         window.__uiActiveTab = id;
+        // Re-sync analyser taps immediately: the meter loop may be asleep
+        // (js/12 rAF sleep), so it cannot be relied on to notice the switch.
+        if (typeof syncMeterTap === "function") syncMeterTap();
+        if (typeof syncFftTap === "function") syncFftTap();
         // Source slots are an Analyze-tab concept: the Live tab keeps the
         // player strip (transport/meters) without the slot row.
         const slotGridEl = document.getElementById("slotGrid");

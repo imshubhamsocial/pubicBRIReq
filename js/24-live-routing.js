@@ -453,6 +453,7 @@
           if (ctx.state !== "running") armGestureResume();
         }
         startLiveInputMeterLoop();
+        if (typeof wakeAudioMeterLoop === "function") wakeAudioMeterLoop();
         updateLiveLatencyReadout();
         setLiveRoutingStatus(`Live: ${liveRoutingState.inputLabel || "audio input"}`, true);
         showToast(`Live input: ${liveRoutingState.inputLabel || "audio input"} — route app audio to the matching virtual device output.`, "success");
@@ -494,7 +495,14 @@
       const dbEl = liveEl("liveInputDb");
       const tick = (ts) => {
         liveRoutingState.meterRafId = requestAnimationFrame(tick);
-        if (!liveRoutingState.active || !liveRoutingState.analyser) return;
+        // Sleep when live input is inactive: stop the rAF chain instead of
+        // waking at display rate forever (startLiveInput re-wakes it).
+        if (!liveRoutingState.active) {
+          cancelAnimationFrame(liveRoutingState.meterRafId);
+          liveRoutingState.meterRafId = null;
+          return;
+        }
+        if (!liveRoutingState.analyser) return;
         // Input analyser only feeds the Live-tab readout: disconnect it
         // while another tab is shown so it costs no render-thread work.
         const liveTabNow = (window.__uiActiveTab || "analyze") === "live";
@@ -921,7 +929,16 @@
       applyLiveMeterFps();
       refreshLiveControlLabels();
       refreshLiveDetails();
-      setInterval(() => { refreshLiveDetails(); refreshLiveControlLabels(); }, 1000);
+      // DOM readouts only exist on the Live tab; off-tab, only the cheap
+      // idle auto-suspend check runs (refreshLiveDetails also calls it, but
+      // keeping it here preserves auto-suspend on every tab).
+      setInterval(() => {
+        maybeAutoSuspendContext();
+        if ((window.__uiActiveTab || "analyze") === "live") {
+          refreshLiveDetails();
+          refreshLiveControlLabels();
+        }
+      }, 1000);
       maybeAutoStartLiveInput();
     }
 
