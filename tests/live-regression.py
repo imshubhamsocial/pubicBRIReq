@@ -88,6 +88,13 @@ def main():
             page.evaluate("document.getElementById('liveInputToggleBtn').click()")
             check("live starts (fake device)", wait_for(page, "liveRoutingState.active", 8))
             check("ctx running", wait_for(page, "audioEngine.ctx?.state === 'running'", 5))
+            check("worklet engine active (factory preset, no BRIR loaded)",
+                  wait_for(page, "audioEngine.engineInfo?.kind === 'worklet'", 8),
+                  str(page.evaluate("audioEngine.engineInfo")))
+            page.wait_for_timeout(1400)
+            check("live tab shows engine info",
+                  "WASM" in (page.evaluate("document.getElementById('liveDetailEngine')?.textContent") or ""),
+                  page.evaluate("document.getElementById('liveDetailEngine')?.textContent"))
             page.reload(wait_until="domcontentloaded")
             page.wait_for_timeout(4000)
             page.evaluate("document.querySelector('.intro-x')?.click()")

@@ -767,6 +767,15 @@
       } else {
         setLiveDetail("liveDetailOutput", "system default");
       }
+      // DSP engine (upstream WASM via js/27, or WebAudio mirror fallback)
+      const ei = audioEngine.engineInfo;
+      if (!ei) {
+        setLiveDetail("liveDetailEngine", "—");
+      } else if (ei.kind === "worklet") {
+        setLiveDetail("liveDetailEngine", `EffeTune WASM ${ei.version} (${ei.variant}) · ${ei.effects} eff · lat ${ei.latencyMs ? ei.latencyMs.toFixed(1) + " ms" : "0 ms"}${ei.irFrames ? ` · IR ${ei.irFrames}` : ""}`);
+      } else {
+        setLiveDetail("liveDetailEngine", `WebAudio fallback${ei.reason ? ` — ${ei.reason}` : ""}`);
+      }
       // DSP graph stats
       const branch = audioEngine.activeBranch;
       if (branch) {

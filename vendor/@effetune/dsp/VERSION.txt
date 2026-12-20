@@ -1,0 +1,2 @@
+@effetune/dsp 0.23.0 (MIT License, see LICENSE)
+Source: https://registry.npmjs.org/@effetune/dsp/-/dsp-0.23.0.tgz

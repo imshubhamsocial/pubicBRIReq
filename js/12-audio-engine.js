@@ -20,6 +20,7 @@
       meterTimeBufR: null,
       activeBranch: null,
       activePatch: null,
+      engineInfo: null,
       meterTapConnected: false,
       ctxPrefsApplied: null,
       liveBrirWetGain: null,
@@ -710,7 +711,22 @@
         mushraOverride && typeof getMushraAuditionGainDb === "function"
           ? getMushraAuditionGainDb()
           : 0.0;
-      const nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride, mushraMatchDb);
+      // Realtime engine: upstream EffeTune WASM worklet when available
+      // (js/27); MUSHRA audition and any failure use the WebAudio branch.
+      let nextBranch = null;
+      if (!mushraOverride && typeof tryBuildWorkletBranch === "function") {
+        try { nextBranch = await tryBuildWorkletBranch(ctx, null); } catch (_) { nextBranch = null; }
+        if (seq !== audioEngine.rebuildSeq) {
+          if (nextBranch?.workletNode) { try { nextBranch.workletNode.close(); } catch (_) {} }
+          return;
+        }
+      }
+      if (!nextBranch) {
+        if (mushraOverride) {
+          audioEngine.engineInfo = { kind: "webaudio", version: EFFETUNE_DSP_VERSION, reason: "MUSHRA audition (mirror engine)" };
+        }
+        nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride, mushraMatchDb);
+      }
       audioEngine.dspInputBus.connect(nextBranch.input);
       nextBranch.output.connect(audioEngine.dspMasterGain);
 
@@ -731,6 +747,7 @@
           for (const n of prevBranch.nodes) {
             try { n.disconnect(); } catch (_) {}
           }
+          if (prevBranch.workletNode) { try { prevBranch.workletNode.close(); } catch (_) {} }
         }, 60);
       }
 

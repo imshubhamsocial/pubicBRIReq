@@ -42,6 +42,7 @@ respectfully if a request rests on a wrong premise.
 | Legend toggles, zoom/pan/hover | `js/10-graph-interaction.js` |
 | Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/15-mushra-audition.js` |
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/12-audio-engine.js`, IR prep in `js/03-brir-fft-and-parsers.js` |
+| Realtime WASM engine (upstream `@effetune/dsp` converter/loader, ETA1 assets) | `js/27-effetune-worklet.js`, vendored dist in `vendor/@effetune/dsp/` (pinned; see its `VERSION.txt`) |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
 | ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
 | ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/23-ash-worker-pool.js` (loaded after 17; `22` is the worker script, **not** a page `<script>`) |
@@ -65,10 +66,18 @@ respectfully if a request rests on a wrong premise.
    (golden-verified); any worker failure falls back to that path unchanged.
    Performance changes must remain bit-identical (hash-gated) unless the
    owner explicitly relaxes to the ≤1 PCM24 LSB golden tolerance.
-2. **EffeTune playback semantics:** IR preparation (`prepareBrirEffeTune`,
-   `js/03`) and kernel application (`js/12`, `js/04`) mirror upstream
-   `prepareIr` (leading-silence slice, energy normalization, preset
-   `dw/de/dl/pd/dc/co/dt/tr`, RBJ PEQs with shelf-Q clamp 2.0, balance law).
+2. **EffeTune playback semantics (dual engine):** IR preparation
+   (`prepareBrirEffeTune`, `js/03`) mirrors upstream `prepareIr`
+   (leading-silence slice, energy normalization, preset `dw/de/dl/pd/dc/co/dt/tr`).
+   Realtime playback/live runs the upstream WASM core (`js/27`, vendored
+   `@effetune/dsp` 0.23.0 under `vendor/`) via `pipelineToEffetuneChain` +
+   ETA1 assets from that same preparation; ANY load/conversion failure falls
+   back to the WebAudio mirror branch (`js/12` `buildDspBranch`, RBJ PEQs with
+   shelf-Q clamp 2.0, balance law), which also remains the engine for MUSHRA
+   offline renders and analyzer math (`js/04`). The Live tab Details shows the
+   active engine + latency (`liveDetailEngine`); `window.__forceWebAudioEngine`
+   forces the mirror. `tests/worklet-equivalence.py` gates worklet-vs-mirror
+   residual (≤ −80 dB rel); `tests/equivalence.py` gates the mirror itself.
    The reference chain in `test_suite/` is the ground truth.
 3. **Theme contract:** cookie `theme_preference` (`auto|light|dark`, 365 d);
    `<html data-theme>` is always resolved to `dark`/`light`, never `auto`.
