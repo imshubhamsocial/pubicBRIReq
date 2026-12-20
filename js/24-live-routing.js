@@ -77,24 +77,37 @@
     // Wedge telemetry (Phase 0): timestamped ring buffer of every sink/resume
     // operation and ctx state transition, persisted to localStorage so a
     // wedged session can be pasted/dumped via dumpWedgeLog() in the console.
+    function persistWedgeLog() {
+      try { localStorage.setItem("pubic.wedge.v1", JSON.stringify(liveRoutingState.wedgeLog.slice(-200))); } catch (_) {}
+    }
+
     function wedgeLog(kind, data) {
       const entry = { t: new Date().toISOString(), kind, ...(data || {}) };
       const log = liveRoutingState.wedgeLog;
       log.push(entry);
       if (log.length > 300) log.splice(0, log.length - 300);
-      if (kind.startsWith("recovery-") || kind === "detector-trigger" || kind === "setsink-error" || kind === "ctx-error") {
-        try { localStorage.setItem("pubic.wedge.v1", JSON.stringify(log.slice(-120))); } catch (_) {}
+      // Persist ALL kinds (throttled 1/s): filtering kinds here previously
+      // discarded exactly the evidence needed from a wedged session.
+      const now = Date.now();
+      if (now - (liveRoutingState.wedgeLastPersistTs || 0) > 1000) {
+        liveRoutingState.wedgeLastPersistTs = now;
+        persistWedgeLog();
       }
     }
 
     function dumpWedgeLog() {
+      persistWedgeLog();
       return liveRoutingState.wedgeLog.slice();
     }
 
     try {
       const savedLog = JSON.parse(localStorage.getItem("pubic.wedge.v1") || "[]");
-      if (Array.isArray(savedLog)) liveRoutingState.wedgeLog = savedLog.slice(-120);
+      if (Array.isArray(savedLog)) liveRoutingState.wedgeLog = savedLog.slice(-200);
     } catch (_) {}
+    window.addEventListener("beforeunload", persistWedgeLog);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") persistWedgeLog();
+    });
 
     const liveSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -253,6 +266,7 @@
       const started = Date.now();
       liveRoutingState.sinkTransitionInFlight = true;
       let timedOut = false;
+      wedgeLog("setsink-start", { from, to: deviceId || "", state: ctx.state });
       const sinkPromise = ctx.setSinkId(deviceId || "");
       // Bounded wait: Chromium's resolver can pend for many seconds while a
       // replugged device renegotiates (or indefinitely if its queue stalls).
@@ -265,7 +279,7 @@
         (err) => { if (timedOut) wedgeLog("setsink-late-error", { to: deviceId || "", errorName: err?.name || "Error", durMs: Date.now() - started }); }
       );
       try {
-        await Promise.race([sinkPromise, liveSleep(4000).then(() => { timedOut = true; })]);
+        await Promise.race([sinkPromise, liveSleep(3000).then(() => { timedOut = true; })]);
         if (timedOut) {
           wedgeLog("setsink-timeout", { from, to: deviceId || "", durMs: Date.now() - started, sinkId: ctx.sinkId || "", state: ctx.state });
           return { ok: false, errorName: "TimeoutError", timedOut: true };
@@ -292,30 +306,31 @@
 
     async function doResume() {
       const ctx = audioEngine.ctx;
-      if (!ctx || ctx.state === "closed") return false;
-      if (ctx.state === "running") return true;
+      if (!ctx || ctx.state === "closed") return { ok: false, timedOut: false };
+      if (ctx.state === "running") return { ok: true, timedOut: false };
       liveRoutingState.sinkTransitionInFlight = true;
       let timedOut = false;
+      wedgeLog("resume-start", { state: ctx.state, sinkId: ctx.sinkId || "" });
       const resumePromise = ctx.resume();
       resumePromise.then(
         () => { if (timedOut) wedgeLog("resume-late-ok", { state: ctx.state }); },
         (err) => { if (timedOut) wedgeLog("resume-late-error", { error: err?.name || String(err) }); }
       );
       try {
-        await Promise.race([resumePromise, liveSleep(2500).then(() => { timedOut = true; })]);
+        await Promise.race([resumePromise, liveSleep(1500).then(() => { timedOut = true; })]);
         if (timedOut) {
           wedgeLog("resume-timeout", { state: ctx.state });
-          return false;
+          return { ok: false, timedOut: true };
         }
         wedgeLog("resume-ok", { state: ctx.state, sinkId: ctx.sinkId || "" });
-        return ctx.state === "running";
+        return { ok: ctx.state === "running", timedOut: false };
       } catch (err) {
         if (timedOut) {
           wedgeLog("resume-timeout", { state: ctx.state });
-          return false;
+          return { ok: false, timedOut: true };
         }
         wedgeLog("resume-error", { error: err?.name || String(err), state: ctx.state });
-        return false;
+        return { ok: false, timedOut: false };
       } finally {
         liveRoutingState.sinkTransitionInFlight = false;
       }
@@ -437,36 +452,47 @@
           const ctx = audioEngine.ctx;
           if (!ctx || ctx.state === "closed") break;
           const info = await resolveTargetSinkId();
-          if (ctx.state !== "running") await doResume();
+          wedgeLog("attempt-start", { attempt, targetId: info.targetId, savedAbsent: info.savedAbsent, curSink: audioEngine.ctx?.sinkId || "", state: audioEngine.ctx?.state || null, forceRebind });
+          let resumeTimedOut = false;
+          if (ctx.state !== "running") {
+            const rr = await doResume();
+            resumeTimedOut = !!rr?.timedOut;
+          }
           const curSink = audioEngine.ctx?.sinkId || "";
           const tgt = info.targetId;
           let sinkTimedOut = false;
+          const healAfterFail = async (r) => {
+            if (!r.ok) {
+              const rr = await doResume();
+              if (rr?.timedOut) resumeTimedOut = true;
+            }
+          };
           if (tgt && curSink !== tgt) {
             const r = await doSetSink(tgt);
             sinkTimedOut = !!r.timedOut;
-            if (!r.ok) await doResume();
+            await healAfterFail(r);
           } else if (!tgt && curSink) {
             const r = await doSetSink("");
             sinkTimedOut = !!r.timedOut;
-            if (!r.ok) await doResume();
+            await healAfterFail(r);
           } else if (tgt && curSink === tgt && (forceRebind || attempt > 1)) {
             // Same-id replug wedge: "" -> deviceId cycle is the only way to
             // restart the stream (same-value setSinkId is a spec no-op).
             liveRoutingState.wedgeStage = 2;
             const r1 = await doSetSink("");
             sinkTimedOut = !!r1.timedOut;
-            if (!r1.ok) await doResume();
+            await healAfterFail(r1);
             if (!sinkTimedOut) {
               const r2 = await doSetSink(tgt);
               sinkTimedOut = !!r2.timedOut;
-              if (!r2.ok) await doResume();
+              await healAfterFail(r2);
             }
           }
           const v = await probeFlow(`attempt-${attempt}`, 300);
           verified = !!v.ok;
-          if (!verified && sinkTimedOut) {
-            // Retries on this ctx queue behind the stuck resolver: escalate.
-            wedgeLog("ladder-timeout-escalate", { attempt });
+          if (!verified && (sinkTimedOut || resumeTimedOut)) {
+            // Retries on this ctx queue behind the stuck operation: escalate.
+            wedgeLog("ladder-timeout-escalate", { attempt, sinkTimedOut, resumeTimedOut });
             break;
           }
           if (!verified && attempt < 3) await liveSleep(backoffs[attempt - 1]);
