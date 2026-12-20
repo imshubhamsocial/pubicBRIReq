@@ -190,6 +190,23 @@
     }
 
     async function renderPresetAndMeasureLufs(decodedBuffer, presetObj, brirOverride = null) {
+      // Primary: upstream WASM engine offline render (js/27), latency-aligned.
+      // Any failure falls through to the WebAudio mirror branch below.
+      if (typeof renderEffetuneOffline === "function") {
+        let wkRendered = null;
+        try { wkRendered = await renderEffetuneOffline(decodedBuffer, presetObj, brirOverride); } catch (_) { wkRendered = null; }
+        if (wkRendered) {
+          let lufs = null;
+          if (typeof computeIntegratedLufsInWorker === "function") {
+            const chs = wkRendered.numberOfChannels > 1
+              ? [wkRendered.getChannelData(0), wkRendered.getChannelData(1)]
+              : [wkRendered.getChannelData(0)];
+            lufs = await computeIntegratedLufsInWorker(chs, wkRendered.sampleRate);
+          }
+          if (lufs === null || lufs === undefined) lufs = computeIntegratedLufs(wkRendered);
+          return { lufs, buffer: wkRendered };
+        }
+      }
       const fs = decodedBuffer.sampleRate;
       const len = decodedBuffer.length;
       const offCtx = new OfflineAudioContext(2, len, fs);

@@ -85,7 +85,11 @@
           const cmRaw = String(irParams?.cm || p.cm || "auto");
           const channelMode = ["automatic", "mono", "independent", "trueStereo", "matrix"].includes(cmRaw)
             ? cmRaw : "automatic";
-          const lt = parseInt(p.lt, 10);
+          const ltRaw = parseInt(p.lt, 10);
+          // Live-tab latency selector override (js/24, persisted live prefs)
+          // wins over the preset's stored lt when set to a valid partition.
+          const ltOverride = (typeof loadLivePrefs === "function") ? parseInt(loadLivePrefs().irLatency, 10) : NaN;
+          const lt = [0, 128, 256, 512, 1024].includes(ltOverride) ? ltOverride : ltRaw;
           chain.push({
             id, type: "IRReverb", channel: ch, assets: { impulseResponse: "app-brir" },
             parameters: {
@@ -131,17 +135,21 @@
     // ETA1 asset for the IR stage: same preparation as the convolver buffers
     // (js/12 prepareBrirConvolverBuffers incl. auditory window + effective
     // length trim — keep that computation in sync), resampled to ctx rate.
-    async function buildEffetuneIrEta(encodeEta1, ctxRate) {
-      const irParams = (typeof getEffeTuneIrStageParams === "function") ? getEffeTuneIrStageParams(null) : null;
-      const srcFs = state.sampleRate || 48000;
-      const cacheKey = [state.brirFileName, srcFs, ctxRate, state.channelOrder, state.brirTimeWindow,
-        irParams ? `${irParams.dc ? 1 : 0}|${irParams.co}|${irParams.dt}|${irParams.tr}` : "default"].join("|");
+    async function buildEffetuneIrEta(encodeEta1, ctxRate, source = null) {
+      const rawChs = source?.channels || state.brirRawChannels;
+      if (!rawChs) return null;
+      const irParams = (typeof getEffeTuneIrStageParams === "function") ? getEffeTuneIrStageParams(source?.presetObj || null) : null;
+      const srcFs = source?.srcFs || state.sampleRate || 48000;
+      const prepKey = irParams ? `${irParams.dc ? 1 : 0}|${irParams.co}|${irParams.dt}|${irParams.tr}` : "default";
+      const cacheKey = source?.cacheId
+        ? `${source.cacheId}|${srcFs}|${ctxRate}|${state.brirTimeWindow}|${prepKey}`
+        : [state.brirFileName, srcFs, ctxRate, state.channelOrder, state.brirTimeWindow, prepKey].join("|");
       const hit = effetuneIrEtaCache.get(cacheKey);
       if (hit) return hit;
       const idxLR = state.channelOrder === "LL_LR_RL_RR" ? 1 : 2;
       const idxRL = state.channelOrder === "LL_LR_RL_RR" ? 2 : 1;
       const prepared = prepareBrirEffeTune(
-        [state.brirRawChannels[0], state.brirRawChannels[idxLR], state.brirRawChannels[idxRL], state.brirRawChannels[3]],
+        [rawChs[0], rawChs[idxLR], rawChs[idxRL], rawChs[3]],
         srcFs, irParams || {}
       ).channels;
       const windowedChs = prepared.map((ch) => applyAuditoryWindow(ch, srcFs, state.brirTimeWindow));
@@ -186,9 +194,61 @@
       audioEngine.engineInfo = info;
     }
 
+    // Params that cannot stream-update (upstream semantics.js
+    // STREAM_RECONFIGURATION_PARAMETERS): a change requires node recreation.
+    const EFFETUNE_REBUILD_PARAMS = {
+      IRReverb: new Set(["channelMode", "latency", "convolutionRate"])
+    };
+
+    // Diff two converted chain docs for a setParam-only patch. Returns the
+    // [{id, name, value}] list (possibly empty), or null when anything
+    // structural changed (effect set/order/ids/types/channels/assets,
+    // enabled flags, reconfiguration params) and the node must be rebuilt.
+    function diffEffetuneChainParams(prevDoc, nextDoc) {
+      if (!prevDoc || !nextDoc || prevDoc.chain.length !== nextDoc.chain.length) return null;
+      const patch = [];
+      for (let i = 0; i < prevDoc.chain.length; i++) {
+        const a = prevDoc.chain[i], b = nextDoc.chain[i];
+        if (a.id !== b.id || a.type !== b.type || a.channel !== b.channel) return null;
+        if (!!a.enabled !== !!b.enabled) return null;
+        if (JSON.stringify(a.assets || null) !== JSON.stringify(b.assets || null)) return null;
+        const rebuildSet = EFFETUNE_REBUILD_PARAMS[a.type];
+        const names = new Set([...Object.keys(a.parameters || {}), ...Object.keys(b.parameters || {})]);
+        for (const name of names) {
+          const va = a.parameters?.[name], vb = b.parameters?.[name];
+          if (JSON.stringify(va) === JSON.stringify(vb)) continue;
+          if (rebuildSet && rebuildSet.has(name)) return null;
+          patch.push({ id: b.id, name, value: vb });
+        }
+      }
+      return patch;
+    }
+
+    // Fast path for rebuildAudioDspChain: when a worklet branch is active and
+    // only parameter values changed, patch them in place (clickless, no node
+    // teardown during knob drags). Returns true when patched (caller keeps
+    // the active branch), false to fall through to a full rebuild.
+    async function tryPatchWorkletBranch(ctx) {
+      const branch = audioEngine.activeBranch;
+      if (!branch?.workletNode || !branch.chainDoc) return false;
+      const converted = pipelineToEffetuneChain(state.preset || null, !!state.brirLoaded);
+      if (!converted) return false;
+      const patch = diffEffetuneChainParams(branch.chainDoc, converted.doc);
+      if (!patch || patch.length === 0) return false;
+      try {
+        for (const p of patch) {
+          await branch.workletNode.setParam(p.id, p.name, p.value);
+        }
+      } catch (_) {
+        return false;
+      }
+      branch.chainDoc = structuredClone(converted.doc);
+      return true;
+    }
+
     // Returns a branch-shaped object for rebuildAudioDspChain, or null to fall
     // back to buildDspBranch. Never throws.
-    async function tryBuildWorkletBranch(ctx, presetOverride = null) {
+    async function tryBuildWorkletBranch(ctx, presetOverride = null, source = null) {
       const fallback = (reason) => {
         setEngineInfo({ kind: "webaudio", version: EFFETUNE_DSP_VERSION, reason: String(reason).slice(0, 90) });
         return null;
@@ -202,7 +262,7 @@
         return fallback("APO overlay not in WASM engine");
       }
       const preset = presetOverride || state.preset;
-      const converted = pipelineToEffetuneChain(preset, !!state.brirLoaded);
+      const converted = pipelineToEffetuneChain(preset, !!(source?.channels || state.brirLoaded));
       if (!converted) return fallback("unsupported preset stage");
       let mod;
       try {
@@ -212,7 +272,7 @@
       }
       let etaInfo = null;
       try {
-        if (converted.hasIr) etaInfo = await buildEffetuneIrEta(mod.encodeEta1, ctx.sampleRate);
+        if (converted.hasIr) etaInfo = await buildEffetuneIrEta(mod.encodeEta1, ctx.sampleRate, source);
         const node = await mod.EffeTuneNode.create(ctx, converted.doc, {
           channels: 2,
           seed: 0,
@@ -239,9 +299,72 @@
           liveWetGain: null,
           liveDryGain: null,
           workletNode: node,
+          chainDoc: structuredClone(converted.doc),
           summaryText: `Live DSP [EffeTune WASM]: ${converted.doc.chain.length} effects`
         };
       } catch (err) {
         return fallback(err?.message || "worklet create failed");
+      }
+    }
+
+    // Offline render for MUSHRA stimulus generation (js/14): same converted
+    // chain + ETA asset, rendered in an OfflineAudioContext with headroom
+    // for the node's latency, then latency-aligned back to source timing.
+    // Returns an AudioBuffer, or null to fall back to the WebAudio branch.
+    async function renderEffetuneOffline(decodedBuffer, presetObj = null, brirOverride = null) {
+      if (window.__forceWebAudioEngine) return null;
+      if (!window.AudioWorkletNode || !window.isSecureContext) return null;
+      if (state.apoOverlay && state.apoOverlay.enabled
+        && Array.isArray(state.apoOverlay.filters) && state.apoOverlay.filters.some((f) => f.enabled)) {
+        return null;
+      }
+      const fs = decodedBuffer.sampleRate;
+      const len = decodedBuffer.length;
+      const preset = presetObj || state.preset;
+      const hasBrir = !!(brirOverride?.channels || state.brirLoaded);
+      const converted = pipelineToEffetuneChain(preset, hasBrir);
+      if (!converted) return null;
+      let mod;
+      try {
+        mod = await loadWorkletModule();
+      } catch (_) { return null; }
+      const source = brirOverride?.channels
+        ? {
+            channels: brirOverride.channels,
+            srcFs: brirOverride.fs,
+            presetObj: presetObj || null,
+            cacheId: `mushra:${(typeof mushraState !== "undefined" && mushraState.stimulusSetId) || 0}:${brirOverride.id}`
+          }
+        : null;
+      try {
+        const etaInfo = converted.hasIr ? await buildEffetuneIrEta(mod.encodeEta1, fs, source) : null;
+        const headroom = 8192;
+        const offCtx = new OfflineAudioContext(2, len + headroom, fs);
+        const node = await mod.EffeTuneNode.create(offCtx, converted.doc, {
+          channels: 2,
+          seed: 0,
+          assetResolver: async () => etaInfo?.eta
+        });
+        const lat = node.latencySamples || 0;
+        const src = offCtx.createBufferSource();
+        src.buffer = decodedBuffer;
+        src.connect(node);
+        node.connect(offCtx.destination);
+        src.start(0);
+        const rendered = await offCtx.startRendering();
+        try { node.close(); } catch (_) {}
+        if (lat === 0) {
+          // Trim the headroom tail back to source length.
+          const out = offCtx.createBuffer(2, len, fs);
+          for (let c = 0; c < 2; c++) out.getChannelData(c).set(rendered.getChannelData(c).subarray(0, len));
+          return out;
+        }
+        const out = offCtx.createBuffer(2, len, fs);
+        for (let c = 0; c < 2; c++) {
+          out.getChannelData(c).set(rendered.getChannelData(c).subarray(lat, lat + len));
+        }
+        return out;
+      } catch (_) {
+        return null;
       }
     }

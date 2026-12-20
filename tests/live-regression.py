@@ -222,6 +222,16 @@ def main():
             check("devicechange keeps single ctx + live attachment",
                   wait_for(page, "audioEngine.ctx === window.__onlyCtx && liveRoutingState.active && liveRoutingState.sourceNode?.context === audioEngine.ctx", 10))
 
+            # --- Forced WebAudio fallback (js/27 kill switch) and restore ---
+            page.evaluate("window.__forceWebAudioEngine = true; scheduleAudioDspUpdate()")
+            check("forced fallback to mirror branch",
+                  wait_for(page, "audioEngine.engineInfo?.kind === 'webaudio' && (audioEngine.activeBranch?.nodes?.length || 0) > 10 && !audioEngine.activeBranch?.workletNode", 8),
+                  str(page.evaluate("audioEngine.engineInfo")))
+            page.evaluate("window.__forceWebAudioEngine = false; scheduleAudioDspUpdate()")
+            check("worklet engine restored after fallback",
+                  wait_for(page, "audioEngine.engineInfo?.kind === 'worklet' && !!audioEngine.activeBranch?.workletNode", 8),
+                  str(page.evaluate("audioEngine.engineInfo")))
+
             # --- Manual stop clears intent ---
             page.evaluate("document.getElementById('liveInputToggleBtn').click()")
             page.wait_for_timeout(500)

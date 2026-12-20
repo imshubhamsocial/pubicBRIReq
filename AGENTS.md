@@ -73,8 +73,11 @@ respectfully if a request rests on a wrong premise.
    `@effetune/dsp` 0.23.0 under `vendor/`) via `pipelineToEffetuneChain` +
    ETA1 assets from that same preparation; ANY load/conversion failure falls
    back to the WebAudio mirror branch (`js/12` `buildDspBranch`, RBJ PEQs with
-   shelf-Q clamp 2.0, balance law), which also remains the engine for MUSHRA
-   offline renders and analyzer math (`js/04`). The Live tab Details shows the
+   shelf-Q clamp 2.0, balance law), which also remains the engine for analyzer
+   math (`js/04`). MUSHRA renders/audition use the worklet path first
+   (`renderEffetuneOffline`, js/27) with mirror fallback. Param-only preset
+   edits patch the live node via `setParam` (no recreation); structural/IR/
+   latency changes rebuild. The Live tab Details shows the
    active engine + latency (`liveDetailEngine`); `window.__forceWebAudioEngine`
    forces the mirror. `tests/worklet-equivalence.py` gates worklet-vs-mirror
    residual (≤ −80 dB rel); `tests/equivalence.py` gates the mirror itself.

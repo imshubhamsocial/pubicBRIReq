@@ -81,6 +81,46 @@ async (brirName) => {
 }
 """
 
+# MUSHRA stimulus render (js/14 renderPresetAndMeasureLufs, worklet path)
+# vs the same render forced through the mirror branch: residual + LUFS drift.
+MUSHRA_JS = r"""
+async () => {
+  const fs = 48000, len = fs;
+  const mkBuf = () => {
+    const o = new OfflineAudioContext(2, 1, fs);
+    const b = o.createBuffer(2, len, fs);
+    let seed = 777;
+    const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed / 0x40000000) - 1; };
+    for (let c = 0; c < 2; c++) { const d = b.getChannelData(c); for (let i = 0; i < len; i++) d[i] = rnd() * 0.3; }
+    return b;
+  };
+  const srcBuf = mkBuf();
+  const wk = await renderPresetAndMeasureLufs(srcBuf, state.preset, null);
+  // mirror reference render (same method as RENDER_JS section A)
+  const offA = new OfflineAudioContext(2, len, fs);
+  const bufsA = await prepareBrirConvolverBuffers(fs, offA);
+  const branchA = buildDspBranch(offA, bufsA, null, 0);
+  const srcA = offA.createBufferSource(); srcA.buffer = srcBuf;
+  srcA.connect(branchA.input); branchA.output.gain.value = 1.0; branchA.output.connect(offA.destination);
+  srcA.start(0);
+  const rendA = await offA.startRendering();
+  const mirLufs = computeIntegratedLufs(rendA);
+  let mx = 0, ss = 0, bs = 0;
+  for (let i = 0; i < len; i++) for (let c = 0; c < 2; c++) {
+    const a = rendA.getChannelData(c)[i], bq = wk.buffer.getChannelData(c)[i];
+    const d = a - bq; mx = Math.max(mx, Math.abs(d)); ss += d * d; bs += a * a;
+  }
+  const rms = Math.sqrt(ss / (2 * len)), brms = Math.sqrt(bs / (2 * len));
+  return {
+    relDb: rms > 0 ? 20 * Math.log10(rms / brms) : -Infinity,
+    maxAbsDiff: mx,
+    wkLufs: wk.lufs, mirLufs,
+    lufsDelta: wk.lufs - mirLufs,
+    wkLen: wk.buffer.length, mirLen: rendA.length,
+  };
+}
+"""
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--max-residual-db-rel", type=float, default=-80.0)
@@ -117,6 +157,7 @@ def main():
             if not ok or not page.evaluate("state.brirLoaded"):
                 print("FAIL: BRIR did not load"); return 1
             res = page.evaluate(RENDER_JS)
+            mres = page.evaluate(MUSHRA_JS)
             browser.close()
     finally:
         server.terminate()
@@ -134,6 +175,16 @@ def main():
         print("FAIL: residual above gate"); return 1
     if res["maxAbsDiff"] > args.max_abs_diff:
         print("FAIL: max abs diff above gate"); return 1
+
+    print(f"mushraRender: relDb={mres['relDb']:.1f} maxAbsDiff={mres['maxAbsDiff']:.3e} "
+          f"lufsDelta={mres['lufsDelta']:.3f} (wk {mres['wkLufs']:.2f} vs mirror {mres['mirLufs']:.2f}) "
+          f"lens wk={mres['wkLen']} mirror={mres['mirLen']}")
+    if mres["wkLen"] != mres["mirLen"]:
+        print("FAIL: mushra render length mismatch"); return 1
+    if mres["relDb"] > args.max_residual_db_rel:
+        print("FAIL: mushra residual above gate"); return 1
+    if abs(mres["lufsDelta"]) > 0.1:
+        print("FAIL: mushra LUFS drift above 0.1"); return 1
     print("PASS")
     return 0
 

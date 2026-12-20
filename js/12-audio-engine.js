@@ -712,21 +712,35 @@
           ? getMushraAuditionGainDb()
           : 0.0;
       // Realtime engine: upstream EffeTune WASM worklet when available
-      // (js/27); MUSHRA audition and any failure use the WebAudio branch.
+      // (js/27, incl. MUSHRA audition); any failure uses the WebAudio branch.
       let nextBranch = null;
-      if (!mushraOverride && typeof tryBuildWorkletBranch === "function") {
-        try { nextBranch = await tryBuildWorkletBranch(ctx, null); } catch (_) { nextBranch = null; }
+      // Param-only fast path: patch the active worklet node in place.
+      if (!mushraOverride && typeof tryPatchWorkletBranch === "function") {
+        let patched = false;
+        try { patched = await tryPatchWorkletBranch(ctx); } catch (_) { patched = false; }
+        if (patched && seq === audioEngine.rebuildSeq) {
+          document.getElementById("audioDspChainSummary").textContent = audioEngine.activeBranch.summaryText;
+          const liveSummaryEl = document.getElementById("liveDspChainSummary");
+          if (liveSummaryEl) liveSummaryEl.textContent = audioEngine.activeBranch.summaryText;
+          return;
+        }
+      }
+      if (typeof tryBuildWorkletBranch === "function") {
+        const wkSource = (mushraOverride && mushraBrirDesc?.channels)
+          ? {
+              channels: mushraBrirDesc.channels,
+              srcFs: mushraBrirDesc.fs,
+              presetObj: mushraOverride,
+              cacheId: `mushra:${mushraState.stimulusSetId || 0}:${mushraBrirDesc.id}`
+            }
+          : null;
+        try { nextBranch = await tryBuildWorkletBranch(ctx, mushraOverride, wkSource); } catch (_) { nextBranch = null; }
         if (seq !== audioEngine.rebuildSeq) {
           if (nextBranch?.workletNode) { try { nextBranch.workletNode.close(); } catch (_) {} }
           return;
         }
       }
-      if (!nextBranch) {
-        if (mushraOverride) {
-          audioEngine.engineInfo = { kind: "webaudio", version: EFFETUNE_DSP_VERSION, reason: "MUSHRA audition (mirror engine)" };
-        }
-        nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride, mushraMatchDb);
-      }
+      if (!nextBranch) nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride, mushraMatchDb);
       audioEngine.dspInputBus.connect(nextBranch.input);
       nextBranch.output.connect(audioEngine.dspMasterGain);
 

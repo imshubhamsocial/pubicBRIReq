@@ -772,7 +772,9 @@
       if (!ei) {
         setLiveDetail("liveDetailEngine", "—");
       } else if (ei.kind === "worklet") {
-        setLiveDetail("liveDetailEngine", `EffeTune WASM ${ei.version} (${ei.variant}) · ${ei.effects} eff · lat ${ei.latencyMs ? ei.latencyMs.toFixed(1) + " ms" : "0 ms"}${ei.irFrames ? ` · IR ${ei.irFrames}` : ""}`);
+        const ctxExtraMs = ctx ? (((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000) : 0;
+        const totMs = (ei.latencyMs || 0) + ctxExtraMs;
+        setLiveDetail("liveDetailEngine", `EffeTune WASM ${ei.version} (${ei.variant}) · ${ei.effects} eff · lat ${ei.latencyMs ? ei.latencyMs.toFixed(1) + " ms" : "0 ms"} · tot ~${totMs.toFixed(1)} ms${ei.irFrames ? ` · IR ${ei.irFrames}` : ""}`);
       } else {
         setLiveDetail("liveDetailEngine", `WebAudio fallback${ei.reason ? ` — ${ei.reason}` : ""}`);
       }
@@ -850,6 +852,8 @@
       const saverChk = liveEl("livePowerSaverCheck");
       const awakeChk = liveEl("liveKeepAwakeCheck");
       const suspendChk = liveEl("liveSuspendIdleCheck");
+      const irLatSel = liveEl("liveIrLatencySelect");
+      if (irLatSel && [0, 128, 256, 512, 1024].includes(parseInt(prefs.irLatency, 10))) irLatSel.value = String(parseInt(prefs.irLatency, 10));
       if (rateSel && [60, 30, 10].includes(parseInt(prefs.meterFps, 10))) rateSel.value = String(prefs.meterFps);
       if (saverChk) saverChk.checked = !!prefs.powerSaver;
       if (awakeChk) awakeChk.checked = !!prefs.keepAwake;
@@ -875,6 +879,13 @@
       saverChk?.addEventListener("change", () => {
         saveLivePrefs({ powerSaver: !!saverChk.checked });
         applyLiveMeterFps();
+        refreshLiveDetails();
+      });
+      irLatSel?.addEventListener("change", () => {
+        // Persisted override read by the js/27 converter; null = preset value.
+        const v = irLatSel.value === "preset" ? null : parseInt(irLatSel.value, 10);
+        saveLivePrefs({ irLatency: v });
+        if (typeof scheduleAudioDspUpdate === "function") scheduleAudioDspUpdate();
         refreshLiveDetails();
       });
       awakeChk?.addEventListener("change", () => {
