@@ -108,35 +108,6 @@ Notes from experience:
 - Number inputs render decimal separators per OS locale (`0,5` vs `0.5`);
   always read/write `.value` with `.`-decimal strings.
 
-## Performance iteration (DSP/live path)
-
-DSP changes follow a measure → single change → re-measure loop; no change
-lands on listening impressions alone.
-
-- **Harnesses live in `tests/`** (not session temp dirs):
-  `tests/equivalence.py` renders the factory preset + reference BRIR
-  offline and diffs against `tests/equivalence-baseline.json`
-  (`--save-baseline` refreezes; default compare must pass `--max-diff 0`
-  for bit-identical changes). `tests/live-regression.py` is the consolidated
-  live/tab/library/autostart/replug/suspend suite. `tests/perf-audit.js`
-  is a paste-in-console inventory snippet (nodes by type, IR tail stats,
-  heap, ctx latency).
-- **Conditions card:** every CPU A/B uses the same preset, BRIR, devices,
-  context rate/latencyHint, tab, and meter fps; record them with the
-  numbers. CPU = browser Task Manager, 3 × 60 s median, live input running.
-- **One optimization per iteration.** Gates in order: `node --check` →
-  node-inventory delta is exactly the expected one → equivalence within
-  tolerance → full live regression → CPU A/B. Keep if CPU improves ≥1 pt
-  (or nodes drop with 0 audio diff and CPU neutral); revert the single
-  change otherwise.
-- **Stop rule:** target met, or two consecutive kept changes each yield
-  <0.5 pt — then report the measured floor (convolver share from the
-  no-IR A/B) instead of degrading quality to chase the number. The
-  bit-identical constraint stands unless the owner explicitly relaxes it
-  (cf. invariant 1).
-- Headless Chromium cannot measure real-device CPU; owner Task Manager
-  numbers are the authority for CPU, headless for correctness/equivalence.
-
 ## Misc
 
 - Repo: `github.com/palipeli/pubicBRIReq`; `.gitignore` contains only
