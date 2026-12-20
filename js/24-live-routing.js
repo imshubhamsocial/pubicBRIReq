@@ -250,10 +250,10 @@
         targetId = liveEl("liveOutputSelect")?.value || "";
       }
       if (!targetId) {
-        // No remembered output to restore; fall back to system default.
+        // No remembered output currently present (unplugged) — keep the
+        // saved preference so it rebinds on replug; use system default for now.
         liveRoutingState.sinkNeedsRebind = false;
         await safeSetSinkId(ctx, "");
-        saveLivePrefs({ outputDevice: null, outputLabel: "" });
         return false;
       }
       const ok = await rebindOutputSink(ctx, targetId, { persist: false });
@@ -269,10 +269,17 @@
       if (liveRoutingState.sinkRebindInFlight) return false;
       liveRoutingState.sinkRebindInFlight = true;
       try {
+        // Same-id replug wedge: cycle "" -> deviceId to restart the stream.
+        // If the cycle fails, fall back to a direct set (better to keep the
+        // remembered device than to drop to default).
+        let ok = false;
         if (liveRoutingState.sinkNeedsRebind && ctx.sinkId === deviceId) {
           await safeSetSinkId(ctx, "");
+          ok = await safeSetSinkId(ctx, deviceId);
+          if (!ok) ok = await safeSetSinkId(ctx, deviceId); // direct retry
+        } else {
+          ok = await safeSetSinkId(ctx, deviceId);
         }
-        const ok = await safeSetSinkId(ctx, deviceId);
         if (ok) {
           liveRoutingState.sinkNeedsRebind = false;
           liveRoutingState.sinkRebindFailCount = 0;
@@ -283,14 +290,10 @@
             });
           }
         } else {
-          // Do not keep forcing a broken sink across refreshes: fall back to
-          // system default and clear the saved device so the user isn't locked out.
+          // Couldn't bind the remembered device now; keep the saved preference
+          // so the next replug/devicechange retries, but don't loop tightly.
           liveRoutingState.sinkNeedsRebind = false;
           liveRoutingState.sinkRebindFailCount = (liveRoutingState.sinkRebindFailCount || 0) + 1;
-          await safeSetSinkId(ctx, "");
-          saveLivePrefs({ outputDevice: null, outputLabel: "" });
-          const sel = liveEl("liveOutputSelect");
-          if (sel) sel.value = "";
         }
         updateLiveLatencyReadout();
         return ok;
