@@ -824,7 +824,15 @@ async () => {
   };
   const presetDomTslike = await pickPreset("tslike");
   const presetDomRef = await pickPreset("reference");
-  const presetDom = { tslike: presetDomTslike, reference: presetDomRef };
+  // Gain edit after a preset must NOT re-apply the preset (toast/reset bug).
+  await pickPreset("tslike");
+  const slGainEl = document.getElementById("upmix71Gain_SL");
+  slGainEl.value = "-4";
+  slGainEl.dispatchEvent(new Event("input", { bubbles: true }));
+  await new Promise(r => setTimeout(r, 300));
+  const presetDomGainEdit = { sl: state.upmix71.channels.SL.gainDb, sel: presetSel.value, method: state.upmix71.method };
+  await pickPreset("reference");
+  const presetDom = { tslike: presetDomTslike, reference: presetDomRef, gainEdit: presetDomGainEdit };
   // Prep gate: with nothing prepared, ON must fail fast with ZERO synthesis
   // or grid-build calls (toggling never triggers generation).
   window.__upmix71.setPrepBlocked(true);
@@ -927,6 +935,8 @@ def main():
     pd = ui.get("presetDom", {})
     if pd.get("tslike") != {"sel": "tslike", "method": "A", "fd": -3, "sl": -9} or pd.get("reference") != {"sel": "reference", "method": "B", "fd": 0, "sl": 0}:
         fails.append(f"layout dropdown DOM path broken (stuck select regression): {pd}")
+    if pd.get("gainEdit") != {"sl": -4, "sel": "reference", "method": "A"}:
+        fails.append(f"gain edit after preset re-applied/reset preset (toast regression): {pd.get('gainEdit')}")
     gate = ui.get("gate", {})
     if gate.get("enabled") or gate.get("synthCalls") != 0 or gate.get("gridCalls") != 0:
         fails.append(f"prep gate failed (toggle triggered generation or enabled unprepared): {gate}")

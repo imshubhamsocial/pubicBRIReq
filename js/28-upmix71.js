@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261221-50";
+    const UPMIX71_ASSET_V = "20261221-51";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -628,6 +628,7 @@
       migrateUpmix71State();
       const cfg = state.upmix71;
       const prepBefore = `${cfg.profile}|${cfg.frontDirectDb}|${cfg.centerDirectDb}|${cfg.decorrelateTail}`;
+      const dirsBefore = UPMIX71_SPEAKERS.map((id) => `${cfg.channels[id].azimuthDeg},${cfg.channels[id].elevationDeg}`).join(";");
       cfg.mode = pr.mode;
       cfg.layout = upmix71LayoutOfMode(pr.mode);
       // Extended fields: preset values, else native defaults (so picking
@@ -659,9 +660,11 @@
       upmix71ApplyParamsLive();
       upmix71BuildDiagram();
       if (prepChanged) upmix71ScheduleHrirRefresh();
+      const dirsAfter = UPMIX71_SPEAKERS.map((id) => `${cfg.channels[id].azimuthDeg},${cfg.channels[id].elevationDeg}`).join(";");
+      const dirsChanged = dirsBefore !== dirsAfter;
       if (cfg.source === "brir") {
         upmix71RefreshStatus();
-        showToast(`Layout preset applied — regenerate the surround BRIR set for the new directions.`, "warn");
+        if (dirsChanged) showToast(`Layout preset applied — regenerate the surround BRIR set for the new directions.`, "warn");
       } else if (!prepChanged) {
         upmix71ScheduleHrirRefresh();
       }
@@ -2124,14 +2127,17 @@
       if (advHost) advHost.after(panel);
       else if (aside && panel.parentElement !== aside) aside.appendChild(panel);
       upmix71BuildChannelRows();
-      const onPanelEdit = () => {
+      const onPanelEdit = (e) => {
         // Native <select> fires `input` before `change`; syncing from state
         // on that input would reset the select to the derived preset before
         // the change handler can read the user's pick (dropdown appears
-        // stuck). Handle a fresh preset selection here, before any sync.
+        // stuck). Handle a fresh selection here — but ONLY when the event
+        // came from the preset select itself. Intercepting every panel edit
+        // would re-apply the preset (and toast/reset gains) whenever a gain
+        // tweak makes the derived preset name diverge from the select value.
         const presetSel = document.getElementById("upmix71LayoutPresetSelect");
         const presetVal = presetSel?.value || "";
-        if (presetVal && presetVal !== upmix71CurrentLayoutPresetName(state.upmix71)) {
+        if (e && e.target === presetSel && presetVal && presetVal !== upmix71CurrentLayoutPresetName(state.upmix71)) {
           applyUpmix71LayoutPreset(presetVal);
           return;
         }
