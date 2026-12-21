@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261221-49";
+    const UPMIX71_ASSET_V = "20261221-50";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -112,6 +112,9 @@
     // (factors rounded 2dp half-even as Python round()). Method B
     // sides/rears are pure difference signals; SUB=0 in upmix modes;
     // true modes feed C+SUB into the center BRIR pair (gain_c), no LP.
+    // Enhanced-only deviation: an LFE speaker row (120 Hz LP, center pair):
+    // upmix modes feed it 0.5*(L+R); true modes reroute SUB to it while it
+    // is unmuted (muted falls back to upstream C+SUB). Exact = upstream.
     function computeUpmix71Routing(cfgIn) {
       const cfg = cfgIn || state.upmix71;
       const mode = upmix71ModeOf(cfg);
@@ -119,6 +122,8 @@
       const set = (s, slot, v) => { m[s * 8 + slot] = v; };
       const delays = new Float32Array(8);
       const isB = !cfg || cfg.method !== "A";
+      const enhanced = !cfg || cfg.profile !== "exact";
+      const lfeUnmuted = enhanced && cfg.channels?.LFE && !cfg.channels.LFE.muted;
       if (mode === "2.0") {
         set(0, 0, 1); set(1, 1, 1);
       } else if (mode === "upmix71" || mode === "upmix51") {
@@ -130,6 +135,7 @@
         const center = r2((isB ? 0.7 : 0.2) * adj);
         set(0, 0, front); set(1, 1, front);
         set(2, 0, center); set(2, 1, center);
+        if (enhanced) { set(3, 0, 0.5); set(3, 1, 0.5); } // Enhanced LFE: LP120 mono
         if (isB) {
           set(4, 0, side); set(4, 1, -side); set(5, 0, -side); set(5, 1, side);
           set(6, 0, rear); set(6, 1, -rear); set(7, 0, -rear); set(7, 1, rear);
@@ -143,11 +149,13 @@
         if (mode === "upmix51") { delays[6] = delays[7] = 0; }
       } else if (mode === "true71") {
         set(0, 0, 1); set(1, 1, 1);
-        set(2, 2, 1); set(2, 3, 1); // C+SUB
+        set(2, 2, 1);
+        if (lfeUnmuted) set(3, 3, 1); else set(2, 3, 1); // Enhanced SUB->LFE row, else C+SUB
         set(4, 4, 1); set(5, 5, 1); set(6, 6, 1); set(7, 7, 1);
       } else if (mode === "true51") {
         set(0, 0, 1); set(1, 1, 1);
-        set(2, 2, 1); set(2, 3, 1); // C+SUB
+        set(2, 2, 1);
+        if (lfeUnmuted) set(3, 3, 1); else set(2, 3, 1); // Enhanced SUB->LFE row, else C+SUB
         set(6, 4, 1); set(7, 5, 1); // WAV BL/BR -> RL/RR speakers
       } else if (mode === "downmix71") {
         const d = 0.707;
@@ -170,8 +178,12 @@
       return m;
     }
 
-    function upmix71SpeakerActiveForMode(s, mode) {
-      if (s === 3) return false; // LFE is never a speaker (SUB=0 / C+SUB)
+    function upmix71SpeakerActiveForMode(s, mode, cfgIn) {
+      if (s === 3) {
+        // LFE speaker only in Enhanced (upstream: SUB=0 / C+SUB, no LFE row).
+        const enhanced = !cfgIn || cfgIn.profile !== "exact";
+        return enhanced && (mode === "upmix71" || mode === "upmix51" || mode === "true51" || mode === "true71");
+      }
       if (mode === "2.0" || mode === "downmix71") return s < 2;
       if (mode === "upmix51") return s < 6;
       if (mode === "true51") return s === 0 || s === 1 || s === 2 || s === 6 || s === 7;
@@ -186,7 +198,7 @@
         : modeOrLayout === "5.1" ? "true51"
         : modeOrLayout === "7.1" ? "upmix71"
         : upmix71ModeOf(cfg);
-      if (!upmix71SpeakerActiveForMode(spkIdx, mode)) return 0;
+      if (!upmix71SpeakerActiveForMode(spkIdx, mode, cfg)) return 0;
       return upmix71Db2Lin(Number(ch.gainDb) || 0);
     }
 
@@ -276,9 +288,10 @@
       return worst > 0 ? 20.0 * Math.log10(worst) : 0;
     }
 
-    // 128-word parameter block (ABI 3) shared by the WASM core and mirror:
+    // 128-word parameter block (ABI 4) shared by the WASM core and mirror:
     // 0..63 routing matrix [spk][slot], 64..71 gains, 72..79 delays,
-    // 80 preamp lin, 81 exact-profile flag, 82 taps.
+    // 80 preamp lin, 81 exact-profile flag, 82 taps, 83..90 fractional
+    // delays, 91..95 LFE lowpass (RBJ LP 120 Hz) coefficients.
     function computeUpmix71Params(rate, taps = 256) {
       const cfg = state.upmix71;
       migrateUpmix71State();
@@ -295,6 +308,8 @@
       p[80] = upmix71Db2Lin(computeUpmix71AutoPreampDb());
       p[81] = cfg.profile === "exact" ? 1 : 0;
       p[82] = taps;
+      const lp = computeBiquadCoeffs("lp", 120, 0, 0.7071, rate);
+      p[91] = lp.b0; p[92] = lp.b1; p[93] = lp.b2; p[94] = lp.a1; p[95] = lp.a2;
       return p;
     }
 
@@ -422,8 +437,12 @@
       migrateUpmix71State();
       const routing = computeUpmix71Routing(cfg);
       const maxD = Math.max(0, ...Array.from(routing.delays));
-      const newTaps = taps + Math.ceil(maxD) + 1;
+      // LP tail pad: filtering the LFE IRs in-place would truncate the
+      // 120 Hz ringing at `taps` (measured -64 dB rel residual); extend.
+      const lfeTail = routing.gains[3] ? Math.round(0.050 * fs) : 0;
+      const newTaps = taps + Math.ceil(maxD) + 1 + lfeTail;
       const out = new Float32Array(16 * newTaps);
+      const lpC = computeBiquadCoeffs("lp", 120, 0, 0.7071, fs);
       for (let b = 0; b < 2; b++) {
         for (let ear = 0; ear < 2; ear++) {
           const acc = out.subarray((b * 2 + ear) * newTaps, (b * 2 + ear + 1) * newTaps);
@@ -434,8 +453,22 @@
             const dInt = Math.floor(dTot);
             const frac = dTot - dInt;
             const src = floats.subarray((s * 2 + ear) * taps, (s * 2 + ear + 1) * taps);
-            for (let i = 0; i < taps; i++) {
-              const v = src[i] * w;
+            // Enhanced LFE: bake the 120 Hz LP into this contribution
+            // (expanded path lowpasses the summed row signal; LTI commute).
+            let filt = null;
+            const srcLen = s === 3 ? taps + lfeTail : taps;
+            if (s === 3) {
+              filt = new Float64Array(srcLen);
+              let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+              for (let i = 0; i < srcLen; i++) {
+                const xv = i < taps ? src[i] : 0;
+                const y = lpC.b0 * xv + lpC.b1 * x1 + lpC.b2 * x2 - lpC.a1 * y1 - lpC.a2 * y2;
+                x2 = x1; x1 = xv; y2 = y1; y1 = y;
+                filt[i] = y;
+              }
+            }
+            for (let i = 0; i < srcLen; i++) {
+              const v = (filt ? filt[i] : src[i]) * w;
               acc[i + dInt] += v * (1 - frac);
               if (frac > 0) acc[i + dInt + 1] += v * frac;
             }
@@ -1015,6 +1048,23 @@
       if (upmix71AggCache && upmix71AggCache.key === key) return upmix71AggCache;
       const mat = routing.matrix;
       const sumSqCoeff = (s) => { let a = 0; for (let c = 0; c < 8; c++) a += mat[s * 8 + c] * mat[s * 8 + c]; return a; };
+      // Enhanced LFE lowpass response on the log grid (power + complex).
+      const lpFs = (typeof getUpmix71BrirSet === "function" ? getUpmix71BrirSet()?.fs : 0) || state.sampleRate || 48000;
+      const lpC = computeBiquadCoeffs("lp", 120, 0, 0.7071, lpFs);
+      const lpMagSq = new Float64Array(GRID_SIZE);
+      const lpHre = new Float64Array(GRID_SIZE), lpHim = new Float64Array(GRID_SIZE);
+      for (let i = 0; i < GRID_SIZE; i++) {
+        const w = 2 * Math.PI * freqGrid[i] / lpFs;
+        const c1 = Math.cos(w), s1 = Math.sin(w), c2 = Math.cos(2 * w), s2 = Math.sin(2 * w);
+        lpMagSq[i] = evalBiquadMagSq(lpC, c1, s1, c2, s2);
+        const br = lpC.b0 + lpC.b1 * c1 + lpC.b2 * c2;
+        const bi = -(lpC.b1 * s1 + lpC.b2 * s2);
+        const ar = 1 + lpC.a1 * c1 + lpC.a2 * c2;
+        const ai = -(lpC.a1 * s1 + lpC.a2 * s2);
+        const den = ar * ar + ai * ai || 1e-30;
+        lpHre[i] = (br * ar + bi * ai) / den;
+        lpHim[i] = (bi * ar - br * ai) / den;
+      }
       const mode = state.brirSumMode;
       const magSqL = new Float64Array(GRID_SIZE), magSqR = new Float64Array(GRID_SIZE);
       // Per-speaker power sums (both ears, routing-weighted): retain each
@@ -1027,7 +1077,8 @@
         if (!w2) return arr;
         for (let ear = 0; ear < 2; ear++) {
           const src = spectra[s * 2 + ear].magSq;
-          for (let i = 0; i < GRID_SIZE; i++) arr[i] += w2 * src[i];
+          if (s === 3) { for (let i = 0; i < GRID_SIZE; i++) arr[i] += w2 * lpMagSq[i] * src[i]; }
+          else { for (let i = 0; i < GRID_SIZE; i++) arr[i] += w2 * src[i]; }
         }
         return arr;
       });
@@ -1044,8 +1095,16 @@
             for (let c = 0; c < 8; c++) {
               const w = g * mat[s * 8 + c];
               if (!w) continue;
-              for (let i = 0; i < GRID_SIZE; i++) {
-                slotRe[c][i] += w * sp.re[i]; slotIm[c][i] += w * sp.im[i];
+              if (s === 3) {
+                for (let i = 0; i < GRID_SIZE; i++) {
+                  const hre = lpHre[i], him = lpHim[i];
+                  slotRe[c][i] += w * (hre * sp.re[i] - him * sp.im[i]);
+                  slotIm[c][i] += w * (hre * sp.im[i] + him * sp.re[i]);
+                }
+              } else {
+                for (let i = 0; i < GRID_SIZE; i++) {
+                  slotRe[c][i] += w * sp.re[i]; slotIm[c][i] += w * sp.im[i];
+                }
               }
             }
           }
@@ -1065,7 +1124,8 @@
             if (mode === "ipsi" && s !== 2 && !ipsilateral(s, ear)) continue;
             const src = spectra[s * 2 + ear].magSq;
             const dst = ear === 0 ? magSqL : magSqR;
-            for (let i = 0; i < GRID_SIZE; i++) dst[i] += w2 * src[i];
+            if (s === 3) { for (let i = 0; i < GRID_SIZE; i++) dst[i] += w2 * lpMagSq[i] * src[i]; }
+            else { for (let i = 0; i < GRID_SIZE; i++) dst[i] += w2 * src[i]; }
           }
         }
       }
@@ -1084,6 +1144,7 @@
       let activePaths = 0;
       for (let s = 0; s < 8; s++) {
         if (!routing.gains[s]) continue;
+        if (s === 3) continue; // LFE pair duplicates C; exclude from DF average
         for (let ear = 0; ear < 2; ear++) {
           const src = spectra[s * 2 + ear].magSq;
           for (let i = 0; i < GRID_SIZE; i++) avgMagSq[i] += src[i];
@@ -1150,7 +1211,7 @@
     // ------------------------------------------------------------------
     // Slot union per speaker across all modes (topology is static; mode
     // switches only change coefficient values, including exact zeros).
-    const UPMIX71_SLOT_UNION = [[0, 2, 3, 4, 6], [1, 2, 3, 5, 7], [0, 1, 2, 3], [], [0, 1, 4], [0, 1, 5], [0, 1, 4, 6], [0, 1, 5, 7]];
+    const UPMIX71_SLOT_UNION = [[0, 2, 3, 4, 6], [1, 2, 3, 5, 7], [0, 1, 2, 3], [0, 1, 3], [0, 1, 4], [0, 1, 5], [0, 1, 4, 6], [0, 1, 5, 7]];
     function buildUpmix71MirrorStage(ctx, hrirBuffers, params128) {
       const nodes = [];
       const track = (n) => { nodes.push(n); return n; };
@@ -1179,7 +1240,21 @@
         }
         const trim = track(ctx.createGain());
         trim.gain.value = Math.max(0, params128[64 + s]);
-        sum.connect(trim);
+        if (s === 3) {
+          // Enhanced LFE row: 120 Hz lowpass between sum and trim (core parity).
+          let lpNode = null;
+          try {
+            const hasLp = params128.length > 95 && (params128[91] || params128[92] || params128[93]);
+            const c = hasLp
+              ? { b0: params128[91], b1: params128[92], b2: params128[93], a1: params128[94], a2: params128[95] }
+              : computeBiquadCoeffs("lp", 120, 0, 0.7071, fs);
+            lpNode = track(ctx.createIIRFilter([c.b0, c.b1, c.b2], [1.0, c.a1, c.a2]));
+          } catch (_) { lpNode = null; }
+          if (lpNode) { sum.connect(lpNode); lpNode.connect(trim); }
+          else sum.connect(trim);
+        } else {
+          sum.connect(trim);
+        }
         const delayNode = track(ctx.createDelay(0.02));
         delayNode.delayTime.value = Math.max(0, params128[72 + s] + (params128[83 + s] || 0)) / fs;
         trim.connect(delayNode);
@@ -1742,6 +1817,7 @@
       if (cfg.source === "hrir") warn = " · HRIR preview (not E-APO exact)";
       if ((Number(cfg.frontDirectDb) || 0) < -0.01) warn += ` · fronts direct ${Number(cfg.frontDirectDb).toFixed(1)} dB`;
       if (cfg.profile !== "exact" && (Number(cfg.centerDirectDb) || 0) < -0.01) warn += ` · center pull-back ${Math.abs(Number(cfg.centerDirectDb)).toFixed(1)} dB`;
+      if (cfg.profile !== "exact" && !cfg.channels.LFE?.muted && ["upmix71", "upmix51", "true51", "true71"].includes(mode)) warn += " · LFE on";
       if (cfg.profile !== "exact" && cfg.decorrelateTail) warn += " · tails decorrelated";
       if (cfg.enabled && upmix71Stage?.collapsed) warn += " · collapsed paths";
       if (cfg.enabled && upmix71Stage?.backend === "wasm") warn += upmix71Stage.variant === "512" ? " · 512-core" : " · 128-core";
@@ -1788,18 +1864,18 @@
       const elOpts = [];
       for (let e = -60; e <= 60; e += 5) elOpts.push(e);
       const rowHtml = (id) => {
-        // LFE is not a speaker upstream: SUB feeds the center (C+SUB, gain_c)
-        // in true modes and is silent (SUB=0) in upmix modes. Row is inert.
-        const inert = id === "LFE";
-        const dis = inert ? "disabled" : "";
-        const title = inert ? ' title="SUB feeds center (C+SUB) at the C gain; no separate LFE speaker"' : "";
+        // LFE (Enhanced only): gain/mute enabled by sync when active;
+        // position fixed at center (uses the center pair). Exact: inert.
+        const isLfe = id === "LFE";
+        const disPos = isLfe ? "disabled" : "";
+        const title = isLfe ? ' title="Enhanced only: 120 Hz lowpassed bass through the center pair. In true modes, muting falls back to upstream C+SUB."' : "";
         return `
-        <tr class="border-b border-white/5${inert ? " opacity-50" : ""}" data-upmix71-row="${id}">
+        <tr class="border-b border-white/5" data-upmix71-row="${id}">
           <td class="py-1 pr-2 font-mono text-slate-100">${id === "FL" ? "L" : id === "FR" ? "R" : id}</td>
-          <td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="${id}" aria-pressed="false" title="Mute ${id}" ${dis}>M</button></td>
-          <td class="py-1 pr-2"><input id="upmix71Gain_${id}" type="number" step="0.5" min="-100" max="20" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]" ${dis}${title} /></td>
-          <td class="py-1 pr-2"><select id="upmix71El_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" ${dis}>${elOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
-          <td class="py-1"><select id="upmix71Az_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" ${dis}>${azOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
+          <td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="${id}" aria-pressed="false" title="Mute ${id}">M</button></td>
+          <td class="py-1 pr-2"><input id="upmix71Gain_${id}" type="number" step="0.5" min="-100" max="20" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]"${title} /></td>
+          <td class="py-1 pr-2"><select id="upmix71El_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" ${disPos}>${elOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
+          <td class="py-1"><select id="upmix71Az_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" ${disPos}>${azOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
         </tr>`;
       };
       // Symmetric split: left/center speakers left of the diagram, right beside it.
@@ -1821,7 +1897,8 @@
         const rr = id === "LFE" ? r - 30 : r;
         const x = cx + rr * Math.sin(az), y = cy - rr * Math.cos(az);
         const label = id === "FL" ? "L" : id === "FR" ? "R" : id;
-        const muted = ch.muted || (cfg.layout === "5.1" && (id === "RL" || id === "RR"));
+        const lfeActive = cfg.profile !== "exact" && ["upmix71", "upmix51", "true51", "true71"].includes(upmix71ModeOf(cfg));
+        const muted = ch.muted || (id === "LFE" && !lfeActive) || (cfg.layout === "5.1" && (id === "RL" || id === "RR"));
         svg += `<g opacity="${muted ? 0.35 : 1}"><rect x="${(x - 14).toFixed(1)}" y="${(y - 10).toFixed(1)}" width="28" height="20" rx="4" fill="#1e293b" stroke="#64748b"/><text x="${x.toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="middle" font-size="10" fill="#e2e8f0" font-family="monospace">${label}</text></g>`;
       }
       svg += `</svg>`;
@@ -1904,6 +1981,14 @@
           btn.classList.toggle("lg-btn-rose", !!ch.muted);
         }
       }
+      // LFE controls: enabled only in Enhanced + eligible modes.
+      const lfeActive = cfg.profile !== "exact" && ["upmix71", "upmix51", "true51", "true71"].includes(upmix71ModeOf(cfg));
+      const lfeGainEl = document.getElementById("upmix71Gain_LFE");
+      if (lfeGainEl) lfeGainEl.disabled = !lfeActive;
+      const lfeMuteBtn = document.querySelector('.upmix71MuteBtn[data-spk="LFE"]');
+      if (lfeMuteBtn) lfeMuteBtn.disabled = !lfeActive;
+      const lfeRow = document.querySelector('[data-upmix71-row="LFE"]');
+      if (lfeRow) lfeRow.classList.toggle("opacity-50", !lfeActive);
       upmix71SyncEnableButtons();
       upmix71RefreshPeaksAndMs();
       upmix71BuildDiagram();

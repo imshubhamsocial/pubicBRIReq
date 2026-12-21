@@ -38,13 +38,19 @@ function regenIrs(taps, decay) {
   mem.set(upload, ex.irbuf_ptr() / 4);
 }
 
-// ABI3 params: 0..63 matrix [spk][slot], 64..71 gains, 72..79 delays,
-// 80 preamp, 81 exact flag, 82 taps.
-function makeParams(matrix64, { exact = 0, preamp = 0.50119, delays = [0, 0, 0, 0, 0, 0, 10, 10], fracs = [0, 0, 0, 0, 0, 0, 0, 0] } = {}) {
+// ABI4 params: 0..63 matrix [spk][slot], 64..71 gains, 72..79 delays,
+// 80 preamp, 81 exact flag, 82 taps, 83..90 frac delays, 91..95 LFE LP.
+function lpCoeffs120(fs) {
+  const w0 = 2 * Math.PI * 120 / fs, cosW = Math.cos(w0), alpha = Math.sin(w0) / (2 * 0.7071);
+  const a0 = 1 + alpha;
+  return [(1 - cosW) / 2 / a0, (1 - cosW) / a0, (1 - cosW) / 2 / a0, -2 * cosW / a0, (1 - alpha) / a0];
+}
+function makeParams(matrix64, { exact = 0, preamp = 0.50119, delays = [0, 0, 0, 0, 0, 0, 10, 10], fracs = [0, 0, 0, 0, 0, 0, 0, 0], lp = false } = {}) {
   const p = new Float32Array(128);
   p.set(matrix64.subarray(0, 64), 0);
   for (let s = 0; s < 8; s++) { p[64 + s] = 1; p[72 + s] = delays[s]; p[83 + s] = fracs[s]; }
   p[80] = preamp; p[81] = exact; p[82] = TAPS;
+  if (lp) lpCoeffs120(SR).forEach((c, i) => { p[91 + i] = c; });
   return p;
 }
 function stereoMatrix(coeffs16) {
@@ -62,6 +68,8 @@ function makeOracle(params) {
   const cur = Float64Array.from(params.subarray(64, 72));
   let curPre = params[80];
   let t = 0;
+  let lpx1 = 0, lpx2 = 0, lpy1 = 0, lpy2 = 0;
+  const [lb0, lb1, lb2, la1, la2] = params.subarray(91, 96);
   return function block(inSlots) { // inSlots: 8 Float32Arrays (len = block)
     const len = inSlots[0].length;
     const outL = [], outR = [];
@@ -73,6 +81,11 @@ function makeOracle(params) {
         else cur[s] += dz * (params[64 + s] - cur[s]);
         let sig = 0;
         for (let c = 0; c < SLOTS; c++) sig += inSlots[c][i] * params[s * 8 + c];
+        if (s === 3) {
+          const lp = lb0 * sig + lb1 * lpx1 + lb2 * lpx2 - la1 * lpy1 - la2 * lpy2;
+          lpx2 = lpx1; lpx1 = sig; lpy2 = lpy1; lpy1 = lp;
+          sig = lp;
+        }
         hist[s].push(f32(sig * cur[s]));
       }
       let accL = 0, accR = 0;
@@ -201,6 +214,11 @@ const COEFFS_A = [[0.41,0],[0,0.41],[0.16,0.16],[0,0],[0.24,0],[0,0.24],[0.24,0]
 const TRUE71 = new Float32Array(64);
 for (const s of [0, 1, 4, 5, 6, 7]) TRUE71[s * 8 + s] = 1;
 TRUE71[2 * 8 + 2] = 1; TRUE71[2 * 8 + 3] = 1;
+// Enhanced LFE variants: upmix mono row [0.5,0.5]; true71 SUB->LFE row.
+const COEFFS_B_LFE = COEFFS_B.map((c) => [...c]); COEFFS_B_LFE[3] = [0.5, 0.5];
+const TRUE71_LFE = new Float32Array(64);
+for (const s of [0, 1, 4, 5, 6, 7]) TRUE71_LFE[s * 8 + s] = 1;
+TRUE71_LFE[2 * 8 + 2] = 1; TRUE71_LFE[3 * 8 + 3] = 1;
 // Downmix: FL row slots 0,2,3,4,6 ; FR row slots 1,2,3,5,7 (0.707).
 const DOWNMIX = new Float32Array(64);
 for (const c of [2, 3, 4, 6]) DOWNMIX[0 * 8 + c] = 0.707;
@@ -215,6 +233,8 @@ const cases = [
   ["True7.1 C+SUB (exact)", makeParams(TRUE71, { exact: 1, delays: [0, 0, 0, 0, 0, 0, 0, 0] }), mcBlocks()],
   ["Downmix71 (exact)", makeParams(DOWNMIX, { exact: 1, delays: [0, 0, 0, 0, 0, 0, 0, 0] }), mcBlocks()],
   ["Method B frac-delay (exact)", makeParams(stereoMatrix(COEFFS_B), { exact: 1, delays: [0, 0, 0, 0, 3, 3, 10, 10], fracs: [0, 0, 0, 0, 0.5, 0.5, 0.25, 0.75] }), stereoBlocks()],
+  ["Enhanced LFE upmix LP (exact-flag)", makeParams(stereoMatrix(COEFFS_B_LFE), { exact: 1, lp: true }), stereoBlocks()],
+  ["True7.1 SUB->LFE LP (exact-flag)", makeParams(TRUE71_LFE, { exact: 1, delays: [0, 0, 0, 0, 0, 0, 0, 0], lp: true }), mcBlocks()],
 ];
 for (const [label, params, blocks] of cases) {
   const { maxAbs, relDb } = runWasm(params, blocks);

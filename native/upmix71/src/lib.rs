@@ -51,6 +51,7 @@ const PARAM_PREAMP: usize = 80; // 1: linear target
 const PARAM_EXACT: usize = 81; // 1: 1 = snap gains + no dither (E-APO exact)
 const PARAM_TAPS: usize = 82; // 1: active IR tap count (1..=MAXTAPS)
 const PARAM_FRAC: usize = 83; // 8: fractional delay 0..1 per speaker (linear interp)
+const PARAM_LFE: usize = 91; // 5: RBJ LP b0 b1 b2 a1 a2 for speaker 3 (Enhanced LFE row)
 
 static mut IRBUF: [f32; PATHS * MAXTAPS] = [0.0; PATHS * MAXTAPS];
 static mut HBUF: [f32; PATHS * MAXPART * BINS * 2] = [0.0; PATHS * MAXPART * BINS * 2];
@@ -72,6 +73,10 @@ static mut OUTQ_L: [f32; OUTQ] = [0.0; OUTQ];
 static mut OUTQ_R: [f32; OUTQ] = [0.0; OUTQ];
 static mut OUT_W: usize = 0; // total samples ever written
 static mut OUT_COUNT: usize = 0; // samples available to drain
+static mut LPX1: f32 = 0.0;
+static mut LPX2: f32 = 0.0;
+static mut LPY1: f32 = 0.0;
+static mut LPY2: f32 = 0.0;
 
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
@@ -157,6 +162,10 @@ pub extern "C" fn reset() {
         BLOCK_CTR = 0;
         OUT_W = 0;
         OUT_COUNT = 0;
+        LPX1 = 0.0;
+        LPX2 = 0.0;
+        LPY1 = 0.0;
+        LPY2 = 0.0;
         LCG = 0x1234_5678;
     }
 }
@@ -332,6 +341,13 @@ pub extern "C" fn process(in_base: usize, out_l: usize, out_r: usize, frames: i3
 unsafe fn process_partial(in_ptr: *const f32, off: usize, take: usize) {
     let dz = DEZIP;
     let exact = PARAMS[PARAM_EXACT] > 0.5;
+    let (lb0, lb1, lb2, la1, la2) = (
+        PARAMS[PARAM_LFE],
+        PARAMS[PARAM_LFE + 1],
+        PARAMS[PARAM_LFE + 2],
+        PARAMS[PARAM_LFE + 3],
+        PARAMS[PARAM_LFE + 4],
+    );
     for i in 0..take {
         let idx = off + i;
         let mut slot = [0.0f32; SLOTS];
@@ -354,6 +370,16 @@ unsafe fn process_partial(in_ptr: *const f32, off: usize, take: usize) {
             let base = PARAM_COEF + s * SLOTS;
             for c in 0..SLOTS {
                 sig += slot[c] * PARAMS[base + c];
+            }
+            if s == 3 {
+                // Enhanced LFE row: 120 Hz lowpass on the summed row signal
+                // (gain applied after, matching the mirror IIR position).
+                let lp = lb0 * sig + lb1 * LPX1 + lb2 * LPX2 - la1 * LPY1 - la2 * LPY2;
+                LPX2 = LPX1;
+                LPX1 = sig;
+                LPY2 = LPY1;
+                LPY1 = lp;
+                sig = lp;
             }
             RINGBUF[s * RING as usize + WPOS as usize] = sig * CUR_GAIN[s];
         }

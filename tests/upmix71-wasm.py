@@ -608,6 +608,118 @@ async () => {
 }
 """
 
+LFE_JS = r"""
+async () => {
+  const fs = 48000, len = 16384, settle = 4096, TAPS = 1024;
+  const floats = new Float32Array(16 * TAPS);
+  let sd = 741852;
+  const rnd = () => { sd = (sd * 1103515245 + 12345) & 0x7fffffff; return sd / 0x40000000 - 1; };
+  for (let p = 0; p < 16; p++) {
+    const base = p * TAPS;
+    for (let k = 0; k < TAPS; k++) floats[base + k] = rnd() * Math.exp(-k / 350) * 0.3;
+    floats[base + ((p * 61) % 240)] += 0.75;
+  }
+  const cfg = state.upmix71;
+  const saved = JSON.parse(JSON.stringify({
+    mode: cfg.mode, layout: cfg.layout, profile: cfg.profile, sym: cfg.centerSymmetrize,
+    fd: cfg.frontDirectDb, cd: cfg.centerDirectDb, dec: cfg.decorrelateTail, eff: cfg.efficientCore,
+    coll: cfg.collapsePaths, auto: cfg.autoPreampMode, pre: cfg.preampDb, calib: cfg.calibDelays,
+    channels: cfg.channels, side: cfg.sideDelaySamples, rear: cfg.rearDelaySamples, method: cfg.method
+  }));
+  const restore = () => {
+    cfg.mode = saved.mode; cfg.layout = saved.layout; cfg.profile = saved.profile;
+    cfg.centerSymmetrize = saved.sym; cfg.frontDirectDb = saved.fd; cfg.centerDirectDb = saved.cd;
+    cfg.decorrelateTail = saved.dec; cfg.efficientCore = saved.eff; cfg.collapsePaths = saved.coll;
+    cfg.autoPreampMode = saved.auto; cfg.preampDb = saved.pre; cfg.calibDelays = saved.calib;
+    cfg.channels = JSON.parse(JSON.stringify(saved.channels));
+    cfg.sideDelaySamples = saved.side; cfg.rearDelaySamples = saved.rear; cfg.method = saved.method;
+  };
+  const resetCh = () => {
+    for (const id of ["FL","FR","C","LFE","SL","SR","RL","RR"]) {
+      cfg.channels[id].gainDb = 0; cfg.channels[id].muted = false; cfg.channels[id].elevationDeg = 0;
+    }
+    cfg.channels.FL.azimuthDeg = -30; cfg.channels.FR.azimuthDeg = 30;
+    cfg.channels.SL.azimuthDeg = -90; cfg.channels.SR.azimuthDeg = 90;
+    cfg.channels.RL.azimuthDeg = -135; cfg.channels.RR.azimuthDeg = 135;
+    cfg.channels.C.azimuthDeg = 0; cfg.channels.LFE.azimuthDeg = 0;
+    cfg.calibDelays = [0,0,0,0,0,0,0,0];
+  };
+  cfg.mode = "upmix71"; cfg.method = "B"; cfg.profile = "enhanced"; cfg.centerSymmetrize = true;
+  cfg.frontDirectDb = 0; cfg.centerDirectDb = 0; cfg.decorrelateTail = false;
+  cfg.autoPreampMode = "off"; cfg.preampDb = -3.0;
+  resetCh();
+  const rEnhUpmix = window.__upmix71.routingInfo();
+  cfg.profile = "exact";
+  const rExactUpmix = window.__upmix71.routingInfo();
+  cfg.profile = "enhanced"; cfg.mode = "true71";
+  const rTrueOn = window.__upmix71.routingInfo();
+  cfg.channels.LFE.muted = true;
+  const rTrueMuted = window.__upmix71.routingInfo();
+  cfg.channels.LFE.muted = false; cfg.mode = "upmix71";
+  // Panel enablement by profile.
+  cfg.profile = "enhanced"; syncUpmix71PanelFromState();
+  const panelEnh = { gainDis: document.getElementById("upmix71Gain_LFE").disabled, muteDis: document.querySelector('.upmix71MuteBtn[data-spk="LFE"]').disabled };
+  cfg.profile = "exact"; syncUpmix71PanelFromState();
+  const panelExact = { gainDis: document.getElementById("upmix71Gain_LFE").disabled, muteDis: document.querySelector('.upmix71MuteBtn[data-spk="LFE"]').disabled };
+  cfg.profile = "enhanced";
+  const params = window.__upmix71.computeParams(fs, TAPS);
+  const mkIns = () => {
+    const ins = [];
+    for (let c = 0; c < 2; c++) {
+      const arr = new Float32Array(len);
+      let s2 = 9000 + c * 173;
+      for (let i = 0; i < len; i++) { s2 = (s2 * 1103515245 + 12345) & 0x7fffffff; arr[i] = (s2 / 0x40000000 - 1) * 0.35; }
+      ins.push(arr);
+    }
+    return ins;
+  };
+  const relDbOf = (a, b) => {
+    let se = 0, sr = 0;
+    for (let c = 0; c < 2; c++) {
+      const A = a.getChannelData(c), B = b.getChannelData(c);
+      for (let i = settle; i < len; i++) { const d = A[i] - B[i]; se += d * d; sr += B[i] * B[i]; }
+    }
+    return 10 * Math.log10(Math.max(se, 1e-30) / Math.max(sr, 1e-30));
+  };
+  const render = async (stage) => {
+    const off = stage.ctx;
+    const ins = mkIns();
+    const b = off.createBuffer(2, len, fs);
+    b.getChannelData(0).set(ins[0]); b.getChannelData(1).set(ins[1]);
+    const src = off.createBufferSource(); src.buffer = b;
+    src.connect(stage.input); stage.output.connect(off.destination); src.start(0);
+    return off.startRendering();
+  };
+  const offExp = new OfflineAudioContext(2, len, fs);
+  const expanded = await render(window.__upmix71.buildMirrorStage(offExp, window.__upmix71.buffersFromFloats(offExp, floats, TAPS), params));
+  const collapsedInfo = window.__upmix71.getStageRenderData({ floats, taps: TAPS, rate: fs, key: "test-lfe" });
+  const offCol = new OfflineAudioContext(2, len, fs);
+  const collapsed = await render(window.__upmix71.buildMirrorStage(offCol, window.__upmix71.buffersFromFloats(offCol, collapsedInfo.floats, collapsedInfo.taps), collapsedInfo.params));
+  let wasmRel = null, wasmErr = null;
+  try {
+    const offW = new OfflineAudioContext(2, len, fs);
+    const st = await window.__upmix71.buildWasmStage(offW, floats, params, { variant: "128" });
+    wasmRel = relDbOf(await render(st), expanded);
+    st.dispose();
+  } catch (e) { wasmErr = String(e && e.message || e); }
+  const out = {
+    enhUpmixRow3: [rEnhUpmix.matrix[24], rEnhUpmix.matrix[25]],
+    enhUpmixGain3: rEnhUpmix.gains[3],
+    exactUpmixRow3Zero: rExactUpmix.matrix.slice(24, 32).every((v) => v === 0),
+    exactUpmixGain3: rExactUpmix.gains[3],
+    trueOnCrowSlot3: rTrueOn.matrix[2 * 8 + 3],
+    trueOnLfeRowSlot3: rTrueOn.matrix[3 * 8 + 3],
+    trueMutedCrowSlot3: rTrueMuted.matrix[2 * 8 + 3],
+    panelEnh, panelExact,
+    collapsedRelDb: relDbOf(collapsed, expanded),
+    wasmRelDb: wasmRel, wasmErr
+  };
+  restore();
+  syncUpmix71PanelFromState();
+  return out;
+}
+"""
+
 UI_JS = r"""
 async () => {
   const floats = new Float32Array(16 * 256);
@@ -761,6 +873,8 @@ def main():
             print(f"decorrelate: {decor}")
             center_direct = page.evaluate(CENTER_DIRECT_JS)
             print(f"center-direct: {center_direct}")
+            lfe = page.evaluate(LFE_JS)
+            print(f"lfe: {lfe}")
             blend = page.evaluate(BLEND_JS)
             print(f"blend: {blend}")
             collapse_eff = page.evaluate(COLLAPSE_EFF_JS)
@@ -865,6 +979,19 @@ def main():
             fails.append(f"center pull-back broke center ILD: {cd.get('centerIldDb')}")
         if cd.get("exactMaxDiff") != 0:
             fails.append(f"Exact profile not immune to center pull-back: maxDiff={cd.get('exactMaxDiff')}")
+    lf = lfe or {}
+    if lf.get("enhUpmixRow3") != [0.5, 0.5] or not (lf.get("enhUpmixGain3", 0) > 0):
+        fails.append(f"Enhanced upmix LFE row/gain wrong: {lf}")
+    if not lf.get("exactUpmixRow3Zero") or lf.get("exactUpmixGain3") != 0:
+        fails.append(f"Exact LFE not inert: {lf}")
+    if lf.get("trueOnCrowSlot3") != 0 or lf.get("trueOnLfeRowSlot3") != 1 or lf.get("trueMutedCrowSlot3") != 1:
+        fails.append(f"True-mode SUB reroute/fallback wrong: {lf}")
+    if lf.get("panelEnh") != {"gainDis": False, "muteDis": False} or lf.get("panelExact") != {"gainDis": True, "muteDis": True}:
+        fails.append(f"LFE panel enablement wrong: {lf.get('panelEnh')} / {lf.get('panelExact')}")
+    if lf.get("collapsedRelDb") is None or lf["collapsedRelDb"] > -80:
+        fails.append(f"LFE collapsed equivalence failed: {lf.get('collapsedRelDb')}")
+    if lf.get("wasmRelDb") is None or lf["wasmRelDb"] > -80:
+        fails.append(f"LFE WASM equivalence failed ({lf.get('wasmErr')}): {lf.get('wasmRelDb')}")
     bl = blend or {}
     if not (bl.get("pkL") == 100 and bl.get("pkR") == 112):
         fails.append(f"blend peak alignment/ITD not preserved: {bl}")
