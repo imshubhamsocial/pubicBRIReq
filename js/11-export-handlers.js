@@ -40,7 +40,7 @@
 
     document.getElementById("exportApoTxtBtn").addEventListener("click", () => {
       const lines = [
-        "# Exported from B&K 5128 Compensated IEM, BRIR & EffeTune DSP Analyzer",
+        "# Exported from MyBRIR — compensated headphone response, BRIR & EffeTune DSP analysis",
         `Preamp: ${(state.apoOverlay.preampDb || 0).toFixed(2)} dB`,
         ""
       ];
@@ -84,7 +84,7 @@
       const canvas = document.getElementById("frCanvas");
       canvas.toBlob((blob) => {
         if (blob) {
-          triggerDownload(blob, "BK5128_Frequency_Response.png");
+          triggerDownload(blob, "MyBRIR_Frequency_Response.png");
           showToast("Exported graph PNG.", "success");
         }
       });
@@ -106,7 +106,7 @@
           c.targetCurve[i].toFixed(4)
         ].join(","));
       }
-      triggerDownload(new Blob([rows.join("\n")], { type: "text/csv" }), "BK5128_Calculated_FR.csv");
+      triggerDownload(new Blob([rows.join("\n")], { type: "text/csv" }), "MyBRIR_Calculated_FR.csv");
       showToast("Exported 1024-point frequency response CSV.", "success");
     });
 

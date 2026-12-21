@@ -416,7 +416,7 @@
 
     /**
      * ============================================================================
-     * 5. FILE PARSERS (COMPENSATED IEM FR, EFFETUNE PRESET JSON, EQUALIZER APO)
+     * 5. FILE PARSERS (COMPENSATED HEADPHONE FR, EFFETUNE PRESET JSON, EQUALIZER APO)
      * ============================================================================
      */
     /**
@@ -643,7 +643,7 @@
       return result;
     }
 
-    function parseCompensatedIemText(rawText, targetChannel = "BOTH", label = "Compensated IEM FR") {
+    function parseCompensatedIemText(rawText, targetChannel = "BOTH", label = "Compensated headphone FR") {
       const lines = rawText.split(/\r?\n/);
       const ptsL = [];
       const ptsR = [];

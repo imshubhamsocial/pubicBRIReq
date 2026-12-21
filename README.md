@@ -9,12 +9,12 @@
 </p>
 
 <p align="center"><strong>Measure it. Synthesize it. Blind-test it.</strong><br>
-One dependency-free browser page that calibrates your IEM against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, and runs loudness-matched MUSHRA listening tests — all with a real-time EffeTune DSP chain (upstream WASM engine, verified WebAudio mirror fallback).</p>
+One dependency-free browser page that calibrates your headphones against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, and runs loudness-matched MUSHRA listening tests — all with a real-time EffeTune DSP chain (upstream WASM engine, verified WebAudio mirror fallback).</p>
 
 <p align="center">
-  <img src="media/readme/graph.png" alt="Analyzer graph: compensated IEM response, EffeTune preset chain and 4ch BRIR paths against the Olive speaker target with ±2.5 dB bounds band, live playback FFT at the bottom" width="100%">
+  <img src="media/readme/graph.png" alt="Analyzer graph: compensated headphone response, EffeTune preset chain and 4ch BRIR paths against the Olive speaker target with ±2.5 dB bounds band, live playback FFT at the bottom" width="100%">
 </p>
-<p align="center"><em>Live at <a href="https://dsp.kamikami.eu">dsp.kamikami.eu</a> — the analyzer above: IEM + preset + BRIR in one graph, target bounds band shaded, playback FFT running.</em></p>
+<p align="center"><em>Live at <a href="https://dsp.kamikami.eu">dsp.kamikami.eu</a> — the analyzer above: headphones + preset + BRIR in one graph, target bounds band shaded, playback FFT running.</em></p>
 
 <p align="center"><strong>1.0.0 — first stable release.</strong> The ASH binaural synthesizer now runs on a Rust/WASM core (<code>native/ash-core</code>): BRIR generation is ~2× faster than the previous JavaScript worker engine at identical output (golden fixtures verify ≤ −89 dB rel. RMS vs upstream), with parallel DF calibration, sharded SOFA uploads, and spectrum/parametric/LUFS/analyzer kernels in WASM. Playback remains the upstream EffeTune SIMD engine.</p>
 
@@ -33,12 +33,12 @@ Press play — the template track auto-loads. First visit needs internet (Tailwi
 
 ## Analyze & calibrate
 
-Everything on one graph: compensated IEM response, EffeTune preset / Equalizer APO overlay, and 4ch true-stereo BRIR paths — played back live through the DSP chain.
+Everything on one graph: compensated headphone response, EffeTune preset / Equalizer APO overlay, and 4ch true-stereo BRIR paths — played back live through the DSP chain.
 
 - **Speaker targets** — Olive et al. (default), Olive trained/untrained, Floyd Toole, Harman, Toole Fig. 13(a), Raw flat, −1 dB/oct tilt — drawn dashed with a shaded **±2.5 dB bounds band**
 - **Draw your EQ** right on the canvas (drag · right-click dot = filter type · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
 - **15-band PEQ workbench** + pipeline utilities (Volume, Tilt, Crossfeed, Stereo Blend, Balance), SUM Config for BRIR channel summing
-- Four independent slots: compensated IEM FR · `.effetune_preset` · 4ch BRIR `.wav` · Equalizer APO `.txt`
+- Four independent slots: compensated headphone FR · `.effetune_preset` · 4ch BRIR `.wav` · Equalizer APO `.txt`
 - **Upstream EffeTune WASM worklet engine** (pinned `@effetune/dsp@0.23.0`) does realtime playback and MUSHRA renders; any failure falls back to the bit-verified WebAudio mirror — residual gates in `tests/` prove the two agree to ≈ −127 dB
 - Export: EffeTune preset, APO `.txt`, synthesized 4ch IR WAV, graph PNG, CSV
 
@@ -92,7 +92,7 @@ Route any app through the same DSP chain in real time (macOS: point the source a
 |---|---|
 | `BRIR_AS-043 … Flat….wav` | Reference 4ch BRIR (AS-043, +3.0 dB, Flat) validating synthesis/playback |
 | `RED Olive et al.effetune_preset` | Reference EffeTune preset (Volume −5 dB → IR Reverb → PEQs → Balance) |
-| `Truthear Zero_ RED Target - Headphones.com IEM DF.txt` | Example compensated-IEM DF measurement (480 pts) |
+| `Truthear Zero_ RED Target - Headphones.com IEM DF.txt` | Example compensated DF measurement (480 pts) |
 | `20 - 看花.flac` | Default playback template track (auto-loaded) |
 
 <details>

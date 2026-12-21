@@ -273,7 +273,7 @@
         drawPolyline(comp.surroundDf.avg, P.surrAvg, 2.4);
       }
 
-      // 4. Base Compensated IEM FR
+      // 4. Base compensated headphone FR
       if (state.visibleCurves.baseIem && state.iemLoaded) {
         drawPolyline(comp.baseR, P.base, 1.5, [3, 3]);
       }

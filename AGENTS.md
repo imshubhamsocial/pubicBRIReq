@@ -125,7 +125,7 @@ fetch paths, assert zero `pageerror`s, and screenshot-verify visual changes).
 Notes from experience:
 
 - The template track (`test_suite/20 - 看花.flac`) auto-loads, so playback
-  tests need no file upload; reference preset/BRIR/IEM files can be fed via
+  tests need no file upload; reference preset/BRIR/headphone files can be fed via
   the real file inputs.
 - Canvas assertions are most reliable via `getImageData` sampling (recompute
   plot geometry from `state.fMin/fMax/yMin/yMax`) plus a screenshot you

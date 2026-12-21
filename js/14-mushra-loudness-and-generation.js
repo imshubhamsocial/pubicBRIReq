@@ -321,7 +321,7 @@
     }
 
     /**
-     * Evaluates a candidate MUSHRA preset analytically against the current IEM + BRIR + APO chain
+     * Evaluates a candidate MUSHRA preset analytically against the current headphone + BRIR + APO chain
      * across 5 perceptual bands: Bass (20-200), Mids (200-2k), EarGain (2-3.5k), Presence (3.5-6.5k), Air (6.5-16k).
      */
     function analyzePresetMetrics(candidatePreset) {
@@ -705,7 +705,7 @@
 
       if (!ok) {
         emptyTitle.textContent = "Ready to generate";
-        emptySub.textContent = "Load a track (preset, IEM FR and BRIR are optional), then press Generate. Stimuli are loudness-matched (ITU-R BS.1770).";
+        emptySub.textContent = "Load a track (preset, headphone FR and BRIR are optional), then press Generate. Stimuli are loudness-matched (ITU-R BS.1770).";
         return;
       }
 

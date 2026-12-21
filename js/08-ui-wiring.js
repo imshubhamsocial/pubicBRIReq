@@ -44,7 +44,7 @@
       recalculateAll();
     }
 
-    // Slot 1 Handlers: Compensated IEM FR
+    // Slot 1 Handlers: Compensated headphone FR
     async function handleIemFiles(files) {
       if (typeof persistSlotFiles === "function") persistSlotFiles("iem", files);
       try {
@@ -55,14 +55,14 @@
           const isFirstRight = /\br\b|_r\.|-r\.|right/.test(f1Lower);
           parseCompensatedIemText(t1, isFirstRight ? "R" : "L", files[0].name);
           parseCompensatedIemText(t2, isFirstRight ? "L" : "R", `${files[0].name} + ${files[1].name}`);
-          showToast(`Loaded stereo IEM pair: ${files[0].name} & ${files[1].name}`, "success");
+          showToast(`Loaded stereo headphone pair: ${files[0].name} & ${files[1].name}`, "success");
         } else if (files.length === 1) {
           const text = await files[0].text();
           parseCompensatedIemText(text, "BOTH", files[0].name);
-          showToast(`Loaded compensated IEM FR: ${files[0].name}`, "success");
+          showToast(`Loaded compensated headphone FR: ${files[0].name}`, "success");
         }
       } catch (err) {
-        showToast(`IEM FR parse error: ${err.message}`, "error");
+        showToast(`Headphone FR parse error: ${err.message}`, "error");
       }
     }
 
@@ -79,7 +79,7 @@
       state.iemLabel = "None loaded";
       syncSlotCardVisuals();
       recalculateAll();
-      showToast("Unloaded IEM FR (reset to 0.0 dB unity).", "info");
+      showToast("Unloaded headphone FR (reset to 0.0 dB unity).", "info");
     });
 
     // Slot 2 Handlers: EffeTune Preset JSON
@@ -221,7 +221,7 @@
       ta.value = "";
 
       if (mode === "iem") {
-        title.textContent = "Paste IEM response";
+        title.textContent = "Paste headphone response";
         sub.textContent = "2 columns (freq, dB) or 3 columns (freq, L, R) — e.g. Squiglink, AutoEQ, REW.";
         chRow.classList.remove("hidden");
       } else if (mode === "preset") {
@@ -249,9 +249,9 @@
       try {
         if (currentPasteMode === "iem") {
           const ch = document.getElementById("pasteChannelTarget").value;
-          parseCompensatedIemText(text, ch, "Pasted 5128 IEM FR");
-          if (typeof persistSlotFiles === "function") persistSlotFiles("iem", [new File([text], "Pasted 5128 IEM FR.txt", { type: "text/plain" })], { pasteChannel: ch });
-          showToast("Applied pasted compensated IEM FR.", "success");
+          parseCompensatedIemText(text, ch, "Pasted headphone FR");
+          if (typeof persistSlotFiles === "function") persistSlotFiles("iem", [new File([text], "Pasted headphone FR.txt", { type: "text/plain" })], { pasteChannel: ch });
+          showToast("Applied pasted compensated headphone FR.", "success");
         } else if (currentPasteMode === "preset") {
           loadEffeTunePresetObject(JSON.parse(text), "Pasted Preset");
           if (typeof persistSlotFiles === "function") persistSlotFiles("preset", [new File([text], "Pasted Preset.effetune_preset", { type: "application/json" })]);

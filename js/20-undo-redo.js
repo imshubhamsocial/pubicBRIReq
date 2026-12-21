@@ -1,7 +1,7 @@
     /**
      * ============================================================================
      * 20. UNDO / REDO (Ctrl/Cmd+Z) — snapshot-based history over the analyzer
-     * state slices (IEM, EffeTune preset incl. PEQ/pipeline utilities, BRIR,
+     * state slices (headphone response, EffeTune preset incl. PEQ/pipeline utilities, BRIR,
      * APO overlay, and display/target settings). A 300 ms poll diffs the
      * current slices against the last captured snapshot; every distinct
      * change pushes the previous snapshot onto the undo stack, so EQ edits,
@@ -67,10 +67,10 @@
       const pj = prev.j, cj = cur.j;
       if (pj.presetFileName !== cj.presetFileName) return "preset load";
       if (JSON.stringify(pj.preset) !== JSON.stringify(cj.preset)) return "EQ / pipeline change";
-      if (pj.iemLoaded !== cj.iemLoaded || pj.iemLabel !== cj.iemLabel) return "IEM load";
+      if (pj.iemLoaded !== cj.iemLoaded || pj.iemLabel !== cj.iemLabel) return "Headphone load";
       if (JSON.stringify(pj.apoOverlay) !== JSON.stringify(cj.apoOverlay)) return "APO overlay change";
       if (JSON.stringify(pj.upmix71) !== JSON.stringify(cj.upmix71)) return "Virtual 7.1 change";
-      if (JSON.stringify(pj.iemPointsL) !== JSON.stringify(cj.iemPointsL) || JSON.stringify(pj.iemPointsR) !== JSON.stringify(cj.iemPointsR)) return "IEM change";
+      if (JSON.stringify(pj.iemPointsL) !== JSON.stringify(cj.iemPointsL) || JSON.stringify(pj.iemPointsR) !== JSON.stringify(cj.iemPointsR)) return "Headphone change";
       return "settings change";
     }
 

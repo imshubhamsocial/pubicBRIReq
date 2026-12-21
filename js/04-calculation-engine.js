@@ -58,7 +58,7 @@
     const INV_LN10 = 1.0 / Math.LN10;
     const fastLog10 = (x) => Math.log(x) * INV_LN10;
 
-    // Cached base IEM, smoothing & reference bounds so live EQ/BRIR drags run in < 1 ms
+    // Cached base headphone response, smoothing & reference bounds so live EQ/BRIR drags run in < 1 ms
     const calcCache = {
       baseKey: "",
       rawIemL: null,
@@ -95,7 +95,7 @@
     function recalculateAll(opts = null) {
       const fs = state.sampleRate || 48000;
 
-      // 1. Evaluate & Cache Compensated IEM Base Curves + Base Smoothing
+      // 1. Evaluate & Cache Compensated headphone base curves + base smoothing
       const baseKey = `${state.iemLoaded ? state.iemLabel : "UNITY"}|${state.iemPointsL.length}|${state.iemPointsR.length}|${state.smoothOctaves.toFixed(5)}|${state.smoothDomain}`;
       if (calcCache.baseKey !== baseKey) {
         const evalIemL = createLogPchipInterpolator(state.iemPointsL);

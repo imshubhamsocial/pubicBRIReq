@@ -277,7 +277,7 @@
         const chipState = {
           iem: {
             on: Boolean(state.iemLoaded),
-            text: state.iemLoaded ? `1 · IEM FR: ${shortLabel(state.iemLabel)}` : "1 · IEM FR: none"
+            text: state.iemLoaded ? `1 · Headphone FR: ${shortLabel(state.iemLabel)}` : "1 · Headphone FR: none"
           },
           preset: {
             on: Boolean(state.preset),

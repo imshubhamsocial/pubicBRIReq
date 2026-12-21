@@ -203,7 +203,7 @@
 
     const state = {
       sampleRate: 48000,
-      // Slot 1: Compensated IEM FR (Empty -> 0.0 dB unity)
+      // Slot 1: Compensated headphone FR (Empty -> 0.0 dB unity)
       iemPointsL: [...UNITY_PASS_THROUGH_BASELINE],
       iemPointsR: [...UNITY_PASS_THROUGH_BASELINE],
       iemLoaded: false,
