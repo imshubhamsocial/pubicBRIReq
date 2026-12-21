@@ -4,19 +4,35 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
   <img src="https://img.shields.io/badge/version-1.0.0-blue.svg" alt="Version 1.0.0">
   <img src="https://img.shields.io/badge/build-none-brightgreen.svg" alt="No build step">
+  <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-EffeTune%20WASM%200.23.0-purple.svg" alt="EffeTune WASM DSP">
   <img src="https://img.shields.io/badge/data-ASH%20Toolset-orange.svg" alt="ASH-Toolset data">
 </p>
 
 <p align="center"><strong>Measure it. Synthesize it. Blind-test it.</strong><br>
-One dependency-free browser page that calibrates your headphones against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, and runs loudness-matched MUSHRA listening tests — all with a real-time EffeTune DSP chain (upstream WASM engine, verified WebAudio mirror fallback).</p>
+One dependency-free browser page that calibrates your headphones against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, and runs loudness-matched MUSHRA listening tests — all with a real-time EffeTune DSP chain (upstream WASM engine, verified WebAudio mirror fallback).<br>
+<strong>Powered by a Rust → WebAssembly engine core</strong> (<code>native/ash-core</code>): packed real FFT, planned convolution, diffuse-field calibration, parametric EQ fitting, BS.1770 loudness and analyzer smoothing run as native-speed WASM across a worker pool.</p>
 
 <p align="center">
   <img src="media/readme/graph.png" alt="Analyzer graph: compensated headphone response, EffeTune preset chain and 4ch BRIR paths against the Olive speaker target with ±2.5 dB bounds band, live playback FFT at the bottom" width="100%">
 </p>
 <p align="center"><em>Live at <a href="https://dsp.kamikami.eu">dsp.kamikami.eu</a> — the analyzer above: headphones + preset + BRIR in one graph, target bounds band shaded, playback FFT running.</em></p>
 
-<p align="center"><strong>1.0.0 — first stable release.</strong> The ASH binaural synthesizer now runs on a Rust/WASM core (<code>native/ash-core</code>): BRIR generation is ~2× faster than the previous JavaScript worker engine at identical output (golden fixtures verify ≤ −89 dB rel. RMS vs upstream), with parallel DF calibration, sharded SOFA uploads, and spectrum/parametric/LUFS/analyzer kernels in WASM. Playback remains the upstream EffeTune SIMD engine.</p>
+<p align="center"><strong>1.0.0 — first stable release.</strong> The ASH binaural synthesizer now runs on a Rust/WASM core: BRIR generation is ~2× faster than the previous JavaScript worker engine at identical output, with parallel DF calibration, sharded SOFA uploads and spectrum/parametric/LUFS/analyzer kernels in WASM. See <a href="#performance">Performance</a>.</p>
+
+<h2 id="performance">Performance</h2>
+
+<p align="center">
+  <img src="media/readme/perf-brir-generation.png" alt="Bar chart: BRIR generation wall time, Rust/WASM ash-core vs the old JS worker engine — 2.2× faster on G1, 2.1× on high-res, long-room and 5-sector configs, 1.8× on parametric EQ" width="100%">
+</p>
+<p align="center">
+  <img src="media/readme/perf-kernels.png" alt="Bar chart: kernel micro-benchmarks on a log scale — packed rFFT 5×, FFT-based Gaussian smoothing 19×, FFT 1.7×, octave smoothing 1.8× faster than the JS kernels" width="100%">
+</p>
+
+- **~2× faster BRIR generation** end-to-end (G1 2.76s → 1.25s, res-high 10.11s → 4.72s, long room 4.07s → 1.97s, 5-sector 2.61s → 1.23s, parametric 4.37s → 2.41s), measured headless with warm caches, median of 3, identical outputs.
+- **Parallel by design:** elevation-partitioned worker sessions; DF calibration tiled by direction across every worker; SOFA IRs sharded per worker; independent spectrum-shaping tasks round-robin so they overlap.
+- **Accuracy is gated, not hand-waved:** the WASM core targets the upstream ASH-Toolset pipeline and is verified against the golden fixtures in `golden/` (−89 … −112 dB rel. RMS across spaces, resolutions and export rates; exact frame counts, crop and peaks).
+- **Real-time playback** stays on the upstream EffeTune SIMD WASM engine, so live monitoring and MUSHRA renders keep upstream semantics and latency.
 
 ## Quick start
 
@@ -71,18 +87,18 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 - Hidden reference + ITU anchor in every deck; stimuli are shuffled, loudness-matched, rating-only (0–100)
 - **Reveal & Analyze** ranks your scores, sanity-checks anchor/reference, and applies the winner to the analyzer in one click; export results as JSON
 
-## Live tab
+## Live audio routing
 
-Route any app through the same DSP chain in real time (macOS: point the source app at **BlackHole 2ch**, pick it as input here, choose your DAC as output):
+**Route any app's audio through the full DSP chain in real time** and monitor the processed result on your DAC or headphones. macOS example: point the source app at **BlackHole 2ch**, pick it as input here, choose your DAC as output.
 
 <p align="center">
   <img src="media/readme/live-tab.png" alt="Live tab: input routing, output device selection, WASM engine readout with latency, details and power settings" width="100%">
 </p>
 
-- Input/output device selection (Chromium `setSinkId`), gain, safety limiter, live meters
-- Engine readout shows the active engine + total latency; **IR latency** override (0–1024 samples) with live `setParam` patching — preset tweaks no longer rebuild the graph
-- **Unplug/replug self-healing:** verified sink-rebind/resume ladder recovers output automatically, plus a manual **Reset audio output** button if the OS stream wedges anyway
-- Power options: meter fps, power saver, keep-awake, idle auto-suspend
+- **Arbitrary input → processed output:** any input device (virtual loopback, interface, mic) through your headphone preset, BRIR and surround stage, out to any output device (Chromium `setSinkId`), with gain, safety limiter and live meters.
+- **Runs on the WASM DSP engine** (upstream EffeTune SIMD core, in an AudioWorklet): engine + total latency readout, **IR latency** override (0–1024 samples), and live `setParam` patching so preset tweaks never rebuild the graph.
+- **Self-healing routing:** verified sink-rebind/resume ladder recovers automatically after unplug/replug or device changes, plus a manual **Reset audio output** for wedged OS streams.
+- **Power-aware:** meter fps, power saver, keep-awake and idle auto-suspend keep the always-on processing light.
 
 ---
 
