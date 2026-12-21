@@ -26,7 +26,7 @@
       "brirFftSize", "brirPreparedFromPreset", "sampleRate",
       "brirExportScale", "brirMaxAmpEst", "brirAvgMagBLf", "brirCropSamples", "brirProvenance"
     ];
-    const UNDO_STACK_MAX = 60;
+    const UNDO_STACK_MAX = 30;
     const UNDO_COALESCE_MS = 1200;
 
     const undoStack = [];
@@ -96,6 +96,7 @@
     let undoPollTick = 0;
     function pollUndoState() {
       if (undoApplying || undoSuppressPoll || !undoLastSnap) return;
+      if (document.hidden) return; // no editing happens in a hidden tab
       // Off the Analyze tab the graph/settings are not being edited by hand
       // (live param patches still land), so poll at ~1.8 s instead of 300 ms to
       // cut the constant snapshot/hash + settings-build churn.
@@ -169,6 +170,18 @@
         renderPeqWorkbench();
         analyzeBrirSpectraAndTelemetry();
         recalculateAll();
+        // The restored snapshot may reference a surround BRIR set that is
+        // not in memory yet (boot/undo race): load it from IDB, then
+        // redraw so the surround-DF graph curve appears.
+        try {
+          if (state.upmix71?.brirSetMeta && typeof getUpmix71BrirSet === "function" && !getUpmix71BrirSet()
+              && typeof restoreUpmix71BrirSet === "function") {
+            restoreUpmix71BrirSet().then((ok) => {
+              if (ok && typeof refreshUpmix71SurroundGraph === "function") refreshUpmix71SurroundGraph();
+              if (typeof ensureUpmix71StageAndWire === "function") ensureUpmix71StageAndWire();
+            }).catch(() => {});
+          }
+        } catch (_) {}
       } finally {
         undoApplying = false;
       }

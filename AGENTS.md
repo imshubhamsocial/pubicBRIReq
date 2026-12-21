@@ -46,7 +46,8 @@ respectfully if a request rests on a wrong premise.
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
 | ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
 | ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/23-ash-worker-pool.js` (loaded after 17; `22` is the worker script, **not** a page `<script>`) |
-| ASH worker tasks — must call the imported page kernels (`importScripts` of 02/03/14/16a/16), never copy DSP code (grid/DF/post stages, Gaussian smoothing chunks, BRIR spectra compute, BS.1770 LUFS) | `js/22-ash-worker.js` |
+| ASH worker glue — instantiates the ash-core WASM core (mandatory; no JS DSP kernels in the worker), imports page scripts (02/03/14/16a/16) only for staging/design helpers | `js/22-ash-worker.js` |
+| ASH WASM core (Rust, ABI 2: packed rFFT/convolution, DF stages, SOS/filtfilt, Gaussian + octave spectrum shaping, min-phase/parametric EQ design, room-band normalization, sub-BRIR alignment, spectra mapping, LUFS, analyzer octave smoothing; rebuild via `native/ash-core/build.sh` → `vendor/ash-core/`) | `native/ash-core/src/`, glue in `js/22-ash-worker.js`, session + main-thread instance in `js/23-ash-worker-pool.js` |
 | Advanced-settings controls (`adv*` IDs read in 17) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/18-ui-tabs.js` |
 | Tabs (`analyze`/`mushra`), Display/SUM/Effetune popovers (portaled to `<body>`, fixed positioning in `wireDropdown`) | `js/18-ui-tabs.js` |
 | Theme logic | `js/19-theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync |
@@ -62,10 +63,24 @@ respectfully if a request rests on a wrong premise.
    flattening, or arbitrary peak normalizations. Helpers in `16` were
    validated against upstream/SciPy — change them only with a numeric check.
    The worker pool (`23`/`22`) partitions work by elevation to preserve
-   reduction order and must stay bit-identical to the main-thread path
-   (golden-verified); any worker failure falls back to that path unchanged.
-   Performance changes must remain bit-identical (hash-gated) unless the
-   owner explicitly relaxes to the ≤1 PCM24 LSB golden tolerance.
+   reduction order; the JS worker path must stay bit-identical to the
+   main-thread path (golden-verified), and any worker failure falls back
+   to that path unchanged. Performance changes must remain bit-identical
+   (hash-gated) unless the owner explicitly relaxes to the ≤1 PCM24 LSB
+   golden tolerance. **Ash-core exception (owner decision 2026-12-21):**
+   the Rust WASM kernels in `js/22` (f32 storage, f64 accumulators) are
+   gated at ≤ −80 dB rel. RMS vs golden (`tests/ash-core.mjs`,
+   `tests/ash-wasm.py`) instead of bit-identical; G10 parametric LM is
+   trajectory-sensitive and reported against golden only (Rust LM cost
+   must track the JS LM cost; gate in `tests/ash-core.mjs`). **No JS
+   fallback (2026-12-21):** ash-core is mandatory in workers and for
+   grid/DF/post/capture/spectra/LUFS generation stages — the duplicate
+   JS kernels and main-thread fallback loops were removed; load/task
+   failure aborts generation with an error. (Main-thread JS remains only
+   as primary orchestration/design, for non-generation spectra refreshes
+   via `analyzeBrirSpectraAndTelemetry`, and as bootstrap for the
+   synchronous analyzer octave smoothing in `js/04` until the async
+   main-thread ash-core instance is ready.)
 2. **EffeTune playback semantics (dual engine):** IR preparation
    (`prepareBrirEffeTune`, `js/03`) mirrors upstream `prepareIr`
    (leading-silence slice, energy normalization, preset `dw/de/dl/pd/dc/co/dt/tr`).

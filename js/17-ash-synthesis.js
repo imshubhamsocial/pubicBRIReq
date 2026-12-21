@@ -128,19 +128,17 @@
         const lfBrirPrefetch = lfXover >= 8 && lfExt !== "none" ? fetchAshLfBrir(lfExt) : null;
         if (lfBrirPrefetch) lfBrirPrefetch.catch(() => {});
 
-        if (typeof createAshWorkerSession === "function") {
-          try { workerSession = createAshWorkerSession(); } catch (_) { workerSession = null; }
-        }
+        workerSession = typeof createAshWorkerSession === "function" ? createAshWorkerSession() : null;
+        if (!workerSession || workerSession.failed) throw new Error("ASH WASM worker session unavailable (ash-core required)");
         const built = await buildAshHrirGridDataset(sofa, {
           dirFixUi: document.getElementById("ashDirCorrectionSelect").value,
           lfSuppression,
           suppCutoffHz,
           suppZeroPhase: zeroPhaseSupp,
           preprocessed: hrirPreprocessed,
-          workerSession: workerSession && !workerSession.failed ? workerSession : null,
+          workerSession,
           onProgress: async (frac, label) => { await updateProg(8 + frac * 16, label); }
         });
-        if (built.workerSession) workerSession = built.workerSession;
         const grid = built.grid; // [25 elev][72 azim] {L,R} 256 smp @44100
 
         // Direct gain (GUI %.1f rounding, then generation round 2dp, clamp +-10 dB)
@@ -176,14 +174,8 @@
           }
         }
         // Mirror the same grid transforms into the workers' resident rows.
-        if (workerSession && !workerSession.failed) {
-          try {
-            if (gridScale !== 1) await workerSession.scaleRows(gridScale);
-            if (forceSym === "Mirror Left" || forceSym === "Mirror Right") await workerSession.forceSymmetry(forceSym);
-          } catch (err) {
-            workerSession.fail(err);
-          }
-        }
+        if (gridScale !== 1) await workerSession.scaleRows(gridScale);
+        if (forceSym === "Mirror Left" || forceSym === "Mirror Right") await workerSession.forceSymmetry(forceSym);
 
         // ---- Room preparation: zero-pad to n_fft, normalize_brir_band,
         // fade window, early-reflection delay (upstream order).
@@ -205,7 +197,7 @@
               a.set(srcArr.subarray(0, Math.min(srcArr.length, nFft)));
               return a;
             }));
-            normalizeBrirBandAsh(sectorChs.flat(), fs, nFft, 600, 1400, 10000);
+            await workerSession.normalizeBrirBand(sectorChs.flat(), fs, nFft, 600, 1400, 10000);
             sectorChs = sectorChs.map((pair) => pair.map(applyFadeDelay));
           } else if (room.channels) {
             customRoomChs = [0, 1, 2, 3].map((c) => {
@@ -215,7 +207,7 @@
               a.set(srcArr.subarray(0, Math.min(srcArr.length, nFft)));
               return a;
             });
-            normalizeBrirBandAsh(customRoomChs, fs, nFft, 600, 1400, 10000);
+            await workerSession.normalizeBrirBand(customRoomChs, fs, nFft, 600, 1400, 10000);
             customRoomChs = customRoomChs.map(applyFadeDelay);
           } else if (room.sofa) {
             const rs = room.sofa;
@@ -237,7 +229,7 @@
               a.set(ch.subarray(0, Math.min(ch.length, nFft)));
               return a;
             });
-            normalizeBrirBandAsh(customRoomChs, fs, nFft, 600, 1400, 10000);
+            await workerSession.normalizeBrirBand(customRoomChs, fs, nFft, 600, 1400, 10000);
             customRoomChs = customRoomChs.map(applyFadeDelay);
           }
         }
@@ -254,13 +246,7 @@
             : [customRoomChs[2], customRoomChs[3]];
         };
 
-        if (workerSession && !workerSession.failed) {
-          try {
-            await workerSession.setRoom({ sectorChs, customRoomChs, flAzDeg: spkFl.azDeg, frAzDeg: spkFr.azDeg, nFft });
-          } catch (err) {
-            workerSession.fail(err);
-          }
-        }
+        await workerSession.setRoom({ sectorChs, customRoomChs, flAzDeg: spkFl.azDeg, frAzDeg: spkFr.azDeg, nFft });
 
         // Raw (pre-LF-division) BRIR pair for one grid direction. Callers
         // that consume the pair immediately may pass reusePair=[bufL,bufR]
@@ -296,7 +282,7 @@
         const lfSamplePre = new Float64Array(rawDirBrir(0, 30)[0]);
         let avgMagB = 1.0;
         {
-          const magB = rfftMagnitudeAsh(lfSamplePre, nFft);
+          const magB = await workerSession.rfftMagnitude(lfSamplePre, nFft);
           const fb0 = Math.trunc((50 * nFft) / fs), fb1 = Math.trunc((180 * nFft) / fs);
           let sumB = 0, cntB = 0;
           for (let b = fb0; b < fb1 && b < magB.length; b++) { sumB += magB[b]; cntB++; }
@@ -317,7 +303,7 @@
             subIr[0].set(subChs[0].subarray(0, avail));
             subIr[1].set(subChs[1].subarray(0, avail));
             await updateProg(46, "Stage 5/6: Aligning LF-extension BRIR...");
-            subBrirAlignAsh(subIr, lfSamplePre, lfXover, orderCrossover, nFft);
+            subIr = await workerSession.alignSubBrir(subIr, lfSamplePre, lfXover, orderCrossover, nFft);
             const lpSos = designButterworthSosAsh(lfXover, fs, fbFiltering ? Math.max(1, Math.trunc(orderCrossover / 2)) : orderCrossover, "lp");
             for (let c = 0; c < 2; c++) {
               subIr[c] = fbFiltering ? sosFiltfiltAsh(subIr[c], lpSos) : sosFilterAsh(subIr[c], lpSos);
@@ -361,44 +347,22 @@
         await updateProg(58, "Stage 5/6: Integrated DF calibration (648-dir grid)...");
         const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
         const processElevs = ashProcessElevs(spatialRes);
+        await workerSession.setLf({ subIr, hpSos, fbFiltering, invAvgB, subActive });
+        const dfProgress = (frac, label) => {
+          updateProg(58 + Math.round(14 * frac), label || "Stage 5/6: Integrated DF calibration (648-dir grid)...").catch(() => {});
+        };
+        // Direction-tiled DF calibration over the replicated grid (all
+        // workers busy even at res0); elevation-owner partition if the
+        // tiled path is unavailable. Both paths are ash-core WASM.
         let elevResults = null;
-        if (workerSession && !workerSession.failed) {
-          try {
-            await workerSession.setLf({ subIr, hpSos, fbFiltering, invAvgB, subActive });
-            elevResults = await workerSession.dfCalib(processElevs, (frac, label) => {
-              updateProg(58 + Math.round(14 * frac), label || "Stage 5/6: Integrated DF calibration (648-dir grid)...").catch(() => {});
-            });
-            if (!elevResults || elevResults.some((r) => !r)) elevResults = null;
-          } catch (err) {
-            workerSession.fail(err);
-            elevResults = null;
-          }
-        }
+        try {
+          await workerSession.setGrid(grid);
+          const tiled = await workerSession.dfCalibTiles(processElevs, dfProgress);
+          if (tiled && !tiled.some((r) => !r)) elevResults = tiled;
+        } catch (_) { elevResults = null; }
         if (!elevResults) {
-        elevResults = [];
-        const dfYieldTimer = makeUiYieldTimer(12);
-        const dfReusePair = [new Float64Array(nFft), new Float64Array(nFft)];
-        const dfMagBuf = new Float64Array(dfHalf);
-        for (let ei = 0; ei < processElevs.length; ei++) {
-          const sumDb = new Float64Array(dfHalf);
-          let count = 0;
-          for (let az = 0; az < 360; az += 5) {
-            const pair = rawDirBrir(processElevs[ei], az, dfReusePair);
-            for (let ear = 0; ear < 2; ear++) {
-              let sig = pair[ear];
-              if (invAvgB !== 1) for (let i = 0; i < nFft; i++) sig[i] *= invAvgB;
-              if (subActive) sig = applyLfStage(sig, ear);
-              const mag = rfftMagnitudeIntoAsh(sig.subarray(0, Math.min(dfNf, sig.length)), dfNf, dfMagBuf);
-              for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
-              count++;
-            }
-            if (az % 90 === 85 || dfYieldTimer()) await yieldUi();
-          }
-          const elevAvg = new Float64Array(dfHalf);
-          if (count > 0) for (let b = 0; b < dfHalf; b++) elevAvg[b] = sumDb[b] / count;
-          elevResults.push(elevAvg);
-          await updateProg(58 + Math.round(14 * (ei / processElevs.length)), `Stage 5/6: DF calibration elevation ${processElevs[ei]}°...`);
-        }
+          elevResults = await workerSession.dfCalib(processElevs, dfProgress);
+          if (!elevResults || elevResults.some((r) => !r)) throw new Error("ASH DF calibration failed in worker");
         }
         const avgDbAll = new Float64Array(dfHalf);
         let numResultsAvg = 0;
@@ -413,21 +377,9 @@
         for (let b = 0; b < dfHalf; b++) avgDbAll[b] = Math.min(medianDb + 40.0, Math.max(medianDb - 20.0, avgDbAll[b]));
         const avgMagDf = new Float64Array(dfHalf);
         for (let b = 0; b < dfHalf; b++) avgMagDf[b] = db2mag(avgDbAll[b]);
-        let smDf = null;
-        if (workerSession && !workerSession.failed) {
-          try {
-            const flattenedDf = levelSpectrumEndsAsh(avgMagDf, calibLowHz, calibHighHz, dfNf, fs, 0);
-            const lvlDfW = await workerSession.smoothGaussianOctave(flattenedDf, 12);
-            smDf = await workerSession.smoothGaussianOctave(lvlDfW, calibSmoothN);
-          } catch (err) {
-            workerSession.fail(err);
-            smDf = null;
-          }
-        }
-        if (!smDf) {
-          const lvlDf = levelSpectrumEndsAsh(avgMagDf, calibLowHz, calibHighHz, dfNf, fs, calibSmoothN);
-          smDf = smoothGaussianOctaveAsh(lvlDf, dfNf, calibSmoothN);
-        }
+        const flattenedDf = await workerSession.levelSpectrumEnds(avgMagDf, calibLowHz, calibHighHz, dfNf, fs, 0);
+        const lvlDfW = await workerSession.smoothGaussianOctave(flattenedDf, 12);
+        const smDf = await workerSession.smoothGaussianOctave(lvlDfW, calibSmoothN);
         const ctf = built.ctf;
         if (ctf && ctf.adjDb) {
           for (let b = 0; b < dfHalf; b++) smDf[b] = db2mag(mag2db(smDf[b]) + ctf.adjDb[b] * 0.8);
@@ -447,8 +399,8 @@
         const isParametricCalib = calibMethod.includes("Parametric");
         const calibModeUp = calibMethod.includes("Simple") ? "simple" : "enhanced";
         let eqFilter = isParametricCalib
-          ? buildParametricEqAsh(invDf, calibLowHz, calibHighHz)
-          : buildMinPhaseFilterAsh(invDf, dfNf, firLen, calibModeUp);
+          ? await workerSession.buildParametricEq(invDf, calibLowHz, calibHighHz)
+          : await workerSession.buildMinPhaseFilter(invDf, dfNf, firLen, calibModeUp);
         const roomTargetFir = await eqFirPrefetch.room;
         const pinnaFir = await eqFirPrefetch.pinna;
         const elfFir = await eqFirPrefetch.elf;
@@ -509,44 +461,11 @@
           const a = Math.abs(tsEq[c][i]);
           if (a > peakGlobal) peakGlobal = a;
         }
-        let postPeakWorker = null;
-        if (workerSession && !workerSession.failed) {
-          try {
-            await workerSession.setEq({ eqFilter, cropSamples, legacyBiquads: legacyEqBiquads });
-            postPeakWorker = await workerSession.postPeak(postGrid, grid, (frac, label) => {
-              updateProg(84 + Math.round(12 * frac), label || "Stage 6/6: Computing export peak over post grid...").catch(() => {});
-            });
-          } catch (err) {
-            workerSession.fail(err);
-            postPeakWorker = null;
-          }
-        }
-        if (postPeakWorker !== null) {
-          if (postPeakWorker > peakGlobal) peakGlobal = postPeakWorker;
-        } else {
-          let dirCount = 0;
-          const postYieldTimer = makeUiYieldTimer(12);
-          const postReusePair = [new Float64Array(nFft), new Float64Array(nFft)];
-          for (const elevDeg of postGrid.elevs) {
-            for (const azDeg of postGrid.azims) {
-              const pair = rawDirBrir(elevDeg, azDeg, postReusePair);
-              for (let ear = 0; ear < 2; ear++) {
-                let sig = pair[ear];
-                if (invAvgB !== 1) for (let i = 0; i < nFft; i++) sig[i] *= invAvgB;
-                if (subActive) sig = applyLfStage(sig, ear);
-                const conv = convolveFftPlanned(sig.subarray(0, cropSamples), eqPlan);
-                const lim = Math.min(cropSamples, conv.length);
-                const seg = applyLegacyEq(Float64Array.from(conv.subarray(0, lim)));
-                for (let i = 0; i < seg.length; i++) {
-                  const a = Math.abs(seg[i]);
-                  if (a > peakGlobal) peakGlobal = a;
-                }
-              }
-              dirCount++;
-              if (dirCount % 24 === 0 || postYieldTimer()) await yieldUi();
-            }
-          }
-        }
+        await workerSession.setEq({ eqFilter, cropSamples, legacyBiquads: legacyEqBiquads });
+        const postPeakWorker = await workerSession.postPeak(postGrid, grid, (frac, label) => {
+          updateProg(84 + Math.round(12 * frac), label || "Stage 6/6: Computing export peak over post grid...").catch(() => {});
+        });
+        if (postPeakWorker > peakGlobal) peakGlobal = postPeakWorker;
         if (!(peakGlobal > 0)) peakGlobal = 1e-12;
 
         // ---- Export scaling (upstream brir_export), float32, resample to UI rate.
@@ -576,42 +495,20 @@
         // stages (grid, DF calibration, EQ FIR, crop, max_amp) ran once.
         // The no-opts path below is unchanged (golden-gated).
         if (captureDirs) {
-          const pairs = [];
           const pairGainsDb = Array.isArray(opts?.capturePairGainsDb) ? opts.capturePairGainsDb : null;
-          let dirIdx = 0;
-          for (const dir of captureDirs) {
+          const items = captureDirs.map((dir, idx) => {
             const elevDeg = clampNum(Number(dir.elevDeg), -60, 60, 0);
             const azDeg = clampNum(Number(dir.azimDeg), 0, 355, 0);
             const azIdx = Math.trunc(azDeg / 5) * 5;
-            // Per-pair gain (js/29 passes the ASH-studio fde FL/FR gains so the
-            // captured fronts match the baked 4ch channels; default 0 dB).
-            const pairGain = pairGainsDb ? db2mag(Number(pairGainsDb[dirIdx]) || 0) : 1.0;
-            dirIdx++;
-            const rawPair = rawDirBrir(elevDeg, azIdx);
-            const earChs = [];
-            for (let ear = 0; ear < 2; ear++) {
-              let sig = rawPair[ear];
-              if (invAvgB !== 1) for (let i = 0; i < sig.length; i++) sig[i] *= invAvgB;
-              if (subActive) sig = applyLfStage(sig, ear);
-              const conv = convolveFftPlanned(sig.subarray(0, cropSamples), eqPlan);
-              let out = new Float64Array(cropSamples);
-              out.set(conv.subarray(0, Math.min(cropSamples, conv.length)));
-              // Same order as the TS path: legacy EQ, then post-grid zeroing.
-              out = applyLegacyEq(out);
-              if (!inPostGrid(elevDeg, azIdx)) out.fill(0);
-              const scaled = new Float32Array(cropSamples);
-              for (let i = 0; i < cropSamples; i++) scaled[i] = out[i] * exportScale * pairGain;
-              if (exportFs !== fs) {
-                const rs = resampleSignalExactLenAsh(Float64Array.from(scaled), fs, exportFs);
-                const o = new Float32Array(rs.length);
-                o.set(rs);
-                earChs.push(o);
-              } else {
-                earChs.push(scaled);
-              }
-            }
-            pairs.push(earChs);
-          }
+            return {
+              ei: Math.trunc((elevDeg + 60) / 5),
+              azDeg: azIdx,
+              inPost: inPostGrid(elevDeg, azIdx),
+              pairGain: pairGainsDb ? db2mag(Number(pairGainsDb[idx]) || 0) : 1.0,
+            };
+          });
+          const pairs = await workerSession.capturePairs(items, exportScale, exportFs, cropSamples);
+          if (!pairs || pairs.length !== captureDirs.length) throw new Error("ASH capture failed in worker");
           captureResult = { fs: exportFs, taps: pairs[0][0].length, pairs, exportScale, peakGlobal, cropSamples };
         }
 
@@ -649,11 +546,7 @@
         state.brirFileName = `ASH_${room.name.replace(/[^a-z0-9]+/gi, "_")}_${lName.replace(/[^a-z0-9]+/gi, "_")}.wav`;
         audioEngine.brirBufferCacheKey = "";
 
-        let analyzedByWorker = false;
-        if (workerSession && !workerSession.failed && typeof applyWorkerBrirSpectra === "function") {
-          try { analyzedByWorker = await applyWorkerBrirSpectra(workerSession); } catch (err) { workerSession.fail(err); }
-        }
-        if (!analyzedByWorker) analyzeBrirSpectraAndTelemetry();
+        await applyWorkerBrirSpectra(workerSession);
         syncSlotCardVisuals();
         recalculateAll();
 
@@ -760,6 +653,13 @@
     document.getElementById("ashSyncCatalogBtn").addEventListener("click", () => fetchAshCatalog(true));
     document.getElementById("ashSpaceCategorySelect").addEventListener("change", populateAshSpaceSelect);
     document.getElementById("ashSpaceSelect").addEventListener("change", fetchSelectedRoomFile);
+    // Warm EQ-FIR/sub caches for the current selections while the user is
+    // still choosing settings (js/23 prefetchAshEqSub), so Generate does
+    // not stall on fetches with all workers idle at a stage barrier.
+    ["ashRoomTargetSelect", "ashDriverEarSelect", "ashLoudnessSelect", "ashLfExtSelect", "ashHpRolloffCheck"].forEach((id) => {
+      document.getElementById(id)?.addEventListener("change", () => { try { if (typeof prefetchAshEqSub === "function") prefetchAshEqSub(); } catch (_) {} });
+    });
+    document.getElementById("ashLfXoverSlider")?.addEventListener("change", () => { try { if (typeof prefetchAshEqSub === "function") prefetchAshEqSub(); } catch (_) {} });
     document.getElementById("ashListenerTypeSelect").addEventListener("change", populateAshDatasetSelect);
     document.getElementById("ashDatasetSelect").addEventListener("change", populateAshListenerSelect);
     document.getElementById("ashListenerSelect").addEventListener("change", fetchSelectedListenerSofa);

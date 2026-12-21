@@ -25,6 +25,8 @@
     };
     let upmix71Stage = null;
     let upmix71Wired = false;
+    let upmix71EnsurePromise = null; // in-flight guard for ensureUpmix71StageAndWire
+    let upmix71EnsureLastFailAt = 0; // throttle: failed activation attempts (expensive IR prep) retry at most every 30 s
     let upmix71WasmFailed = false;
     let upmix71ProcessorOkCtx = null;
     let upmix71TestHrirs = null; // Float32Array(16*256) @44100, tests only
@@ -35,6 +37,9 @@
     let upmix71CollapsedRebuildTimer = null;
     let upmix71IrCache = null; // { key, floats (16*taps contiguous), taps }
     let upmix71GridBuildPromise = null;
+    let upmix71GridFailKey = null;
+    let upmix71GridFailCount = 0;
+    let upmix71GridNextRetryAt = 0;
     let upmix71PrepBlocked = false; // test hook: toggle must never build
     let upmix71PathSpectra = null; // { key, spectra[16] } log-grid spectra of the BRIR set
     let upmix71AggCache = null; // { key, magSqL, magSqR, normSq } DF aggregate for the graph
@@ -853,14 +858,23 @@
     function buildUpmix71GridBackground() {
       if (upmix71GridBuildPromise) return upmix71GridBuildPromise;
       const flight = (async () => {
+        let session = null;
         try {
           if (upmix71PrepBlocked) return null;
           const sofa = ashState.loadedListenerSofa;
           if (!sofa || upmix71StudioSynthRunning()) return null;
           const key = upmix71GridCacheKey(sofa);
           if (upmix71GridCache && upmix71GridCache.key === key) return upmix71GridCache.grid;
-          let session = null;
-          try { session = typeof createAshWorkerSession === "function" ? createAshWorkerSession() : null; } catch (_) { session = null; }
+          // Failure backoff: a persistently failing build (e.g. stale
+          // cached worker script) must not retry every interval tick
+          // forever — that pins the pool resident and burns CPU/memory.
+          if (key !== upmix71GridFailKey) {
+            upmix71GridFailKey = key;
+            upmix71GridFailCount = 0;
+            upmix71GridNextRetryAt = 0;
+          }
+          if (Date.now() < upmix71GridNextRetryAt) return null;
+          try { session = typeof createAshWorkerSession === "function" ? createAshWorkerSession(3) : null; } catch (_) { session = null; }
           const built = await buildAshHrirGridDataset(sofa, {
             dirFixUi: document.getElementById("ashDirCorrectionSelect")?.value || "none",
             lfSuppression: false,
@@ -875,9 +889,14 @@
           const usedSession = built.workerSession || session;
           try { usedSession?.release?.(); } catch (_) {}
           if (ashState.loadedListenerSofa === sofa) upmix71GridCache = { key, grid: built.grid };
+          upmix71GridFailCount = 0;
+          upmix71GridNextRetryAt = 0;
           return built.grid;
         } catch (err) {
           console.warn("upmix71 background HRTF grid build failed:", err);
+          try { session?.release?.(); } catch (_) {}
+          upmix71GridFailCount++;
+          upmix71GridNextRetryAt = Date.now() + Math.min(60000, 2000 * Math.pow(2, upmix71GridFailCount));
           return null;
         }
       })();
@@ -992,6 +1011,18 @@
         bufs.push(b);
       }
       return bufs;
+    }
+
+    // A restored/replaced BRIR set arrives asynchronously (boot restore,
+    // js/20 history restore, generation), independently of the usual
+    // recalculateAll triggers: invalidate the cached spectra/IR and
+    // redraw so the surround-DF graph curve appears reliably (it used to
+    // stay missing after a page refresh until the next unrelated edit).
+    function refreshUpmix71SurroundGraph() {
+      upmix71PathSpectra = null;
+      upmix71AggCache = null;
+      upmix71IrCache = null;
+      if (typeof recalculateAll === "function") recalculateAll();
     }
 
     // ------------------------------------------------------------------
@@ -1463,6 +1494,42 @@
       upmix71Wired = false;
       if (old && old !== stage) { try { old.dispose(); } catch (_) {} }
       return stage;
+    }
+
+    // Build (if needed) + wire the stage for a restored `enabled` state.
+    // After a page refresh / undo restore, persisted enabled=true reaches
+    // here without any toggle: js/12's rebuild only calls
+    // syncUpmix71Wiring(), which is a no-op until a stage exists, so
+    // playback stayed dry (no room effect). Retries are cheap no-ops once
+    // wired; IR-not-prepared-yet failures are swallowed for the next retry
+    // (interval reconciler / next rebuild). In-flight guarded.
+    function ensureUpmix71StageAndWire() {
+      if (!state.upmix71?.enabled || !audioEngine.ctx) return null;
+      if (upmix71Stage && upmix71Stage.ctx === audioEngine.ctx && upmix71Wired) {
+        syncUpmix71Wiring();
+        return Promise.resolve(upmix71Stage);
+      }
+      if (upmix71EnsurePromise) return upmix71EnsurePromise;
+      if (Date.now() - upmix71EnsureLastFailAt < 30000) return null;
+      upmix71EnsurePromise = (async () => {
+        try {
+          const stage = await ensureUpmix71Stage();
+          if (stage) {
+            upmix71EnsureLastFailAt = 0;
+            syncUpmix71Wiring();
+            upmix71RefreshStatus();
+          } else {
+            upmix71EnsureLastFailAt = Date.now();
+          }
+          return stage;
+        } catch (_) {
+          upmix71EnsureLastFailAt = Date.now();
+          return null; // IR set not prepared yet — throttled retry completes it
+        } finally {
+          upmix71EnsurePromise = null;
+        }
+      })();
+      return upmix71EnsurePromise;
     }
 
     // ------------------------------------------------------------------
@@ -2204,6 +2271,7 @@
         if (state.upmix71.source === "brir" && typeof getUpmix71BrirSet === "function" && !getUpmix71BrirSet()) {
           const ok = typeof restoreUpmix71BrirSet === "function" ? await restoreUpmix71BrirSet() : false;
           if (!ok) showToast("No room BRIR set available — generate one below or switch back to HRIR.", "warn");
+          else if (typeof refreshUpmix71SurroundGraph === "function") refreshUpmix71SurroundGraph();
         }
         if (state.upmix71.enabled) {
           const built = await ensureUpmix71Stage().catch(() => null);
@@ -2307,6 +2375,7 @@
       // restore runs before js/20's async history restore sets brirSetMeta.
       setInterval(async () => {
         if (!document.getElementById("upmix71Panel")) return;
+        if (document.hidden) return; // status/retry/reconciler work is pointless off-screen
         upmix71RefreshStatus();
         const cfg = state.upmix71;
         // Background-prep the HRIR grid once a listener is loaded and the
@@ -2322,13 +2391,17 @@
           && typeof restoreUpmix71BrirSet === "function") {
           const ok = await restoreUpmix71BrirSet();
           if (ok) {
-            upmix71IrCache = null;
             syncUpmix71PanelFromState();
-            if (cfg.enabled && audioEngine.ctx) {
-              await ensureUpmix71Stage().catch(() => null);
-              syncUpmix71Wiring();
-            }
+            refreshUpmix71SurroundGraph();
           }
+        }
+        // Activation reconciler: restored enabled=true (refresh/undo) must
+        // build + wire the audio stage without a manual toggle — covers
+        // the cases where the set was already present at boot (branch
+        // above skipped) or the ctx appeared after the restore tick.
+        if (cfg.enabled && audioEngine.ctx
+            && (!upmix71Stage || upmix71Stage.ctx !== audioEngine.ctx || !upmix71Wired)) {
+          ensureUpmix71StageAndWire();
         }
       }, 2000);
     }

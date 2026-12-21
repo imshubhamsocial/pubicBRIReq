@@ -1,0 +1,936 @@
+#!/usr/bin/env node
+// ash-core WASM unit gates: kernel-level equivalence vs the JS reference
+// kernels (js/02,03,14,16 algorithms copied here as oracles), plus a
+// resident-session smoke test. Run: node tests/ash-core.mjs [--simd]
+// Gate: rel. RMS <= -80 dB (target -90) unless a case is exact by design.
+import { readFileSync } from "fs";
+import { fileURLToPath } from "url";
+import path from "path";
+
+const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const useSimd = process.argv.includes("--simd");
+const wasmPath = path.join(root, "vendor/ash-core", useSimd ? "ash-core-simd.wasm" : "ash-core.wasm");
+const bytes = readFileSync(wasmPath);
+const { instance } = await WebAssembly.instantiate(bytes, {});
+const ex = instance.exports;
+if (ex.abi_version() !== 2) { console.error("ABI mismatch (want 2)"); process.exit(1); }
+
+// ---------- deterministic rng ----------
+let seed = 123456789;
+const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x40000000 - 1; };
+
+// ---------- allocation helpers ----------
+function allocWrite(Type, arr) {
+  const ptr = ex.alloc_bytes(arr.byteLength);
+  new Type(ex.memory.buffer, ptr, arr.length).set(arr);
+  return { ptr, bytes: arr.byteLength, view: (T = Type, n = arr.length) => new T(ex.memory.buffer, ptr, n) };
+}
+function allocOut(Type, n) {
+  const ptr = ex.alloc_bytes(n * Type.BYTES_PER_ELEMENT);
+  return { ptr, bytes: n * Type.BYTES_PER_ELEMENT, read: (T = Type) => new T(ex.memory.buffer, ptr, n) };
+}
+const free = (a) => ex.free_bytes(a.ptr, a.bytes);
+
+// ---------- JS oracle kernels (copied algorithms from js/03, js/16, js/14) ----------
+function nextPowerOf2(n) { let p = 1; while (p < n) p <<= 1; return p; }
+function computeRadix2FFT(re, im) {
+  const n = re.length; let j = 0;
+  for (let i = 0; i < n; i++) {
+    if (i < j) { const tr = re[i]; re[i] = re[j]; re[j] = tr; const ti = im[i]; im[i] = im[j]; im[j] = ti; }
+    let m = n >> 1; while (m >= 1 && j >= m) { j -= m; m >>= 1; } j += m;
+  }
+  for (let size = 2; size <= n; size <<= 1) {
+    const half = size >> 1; const theta = (-2.0 * Math.PI) / size;
+    const wStepRe = Math.cos(theta); const wStepIm = Math.sin(theta);
+    for (let start = 0; start < n; start += size) {
+      let wRe = 1.0; let wIm = 0.0;
+      for (let k = 0; k < half; k++) {
+        const e = start + k; const o = e + half;
+        const tRe = wRe * re[o] - wIm * im[o]; const tIm = wRe * im[o] + wIm * re[o];
+        re[o] = re[e] - tRe; im[o] = im[e] - tIm; re[e] += tRe; im[e] += tIm;
+        const nRe = wRe * wStepRe - wIm * wStepIm; wIm = wRe * wStepIm + wIm * wStepRe; wRe = nRe;
+      }
+    }
+  }
+}
+function computeRadix2IFFT(re, im) {
+  const n = re.length;
+  for (let i = 0; i < n; i++) im[i] = -im[i];
+  computeRadix2FFT(re, im);
+  const invN = 1.0 / n;
+  for (let i = 0; i < n; i++) { re[i] *= invN; im[i] = -im[i] * invN; }
+}
+function convolveFftPlannedRef(a, plan) {
+  const nFft = plan.nFft;
+  const aRe = new Float64Array(nFft); const aIm = new Float64Array(nFft);
+  aRe.set(a); computeRadix2FFT(aRe, aIm);
+  for (let i = 0; i < nFft; i++) { const r = aRe[i] * plan.re[i] - aIm[i] * plan.im[i]; const imv = aRe[i] * plan.im[i] + aIm[i] * plan.re[i]; aRe[i] = r; aIm[i] = imv; }
+  computeRadix2IFFT(aRe, aIm);
+  return aRe.slice(0, a.length + plan.bLength - 1);
+}
+function convolveFftPlanRef(b, nFft) {
+  const bRe = new Float64Array(nFft); const bIm = new Float64Array(nFft);
+  bRe.set(b.subarray(0, Math.min(b.length, nFft))); computeRadix2FFT(bRe, bIm);
+  return { nFft, re: bRe, im: bIm, bLength: b.length };
+}
+function rfftMagRef(arr, nFft) {
+  const re = new Float64Array(nFft); const im = new Float64Array(nFft);
+  re.set(arr.subarray(0, Math.min(arr.length, nFft))); computeRadix2FFT(re, im);
+  const out = new Float64Array((nFft >> 1) + 1);
+  for (let b = 0; b < out.length; b++) out[b] = Math.hypot(re[b], im[b]);
+  return out;
+}
+function sosFilterRef(arr, sections, zis = null) {
+  let bufA = Float64Array.from(arr); if (!sections.length) return bufA;
+  let bufB = new Float64Array(arr.length);
+  for (let si = 0; si < sections.length; si++) {
+    const s = sections[si]; const x = bufA; const y = bufB;
+    let z1 = zis ? zis[si].z1 : 0; let z2 = zis ? zis[si].z2 : 0;
+    for (let i = 0; i < x.length; i++) { const inp = x[i]; const out = s.b0 * inp + z1; z1 = s.b1 * inp - s.a1 * out + z2; z2 = s.b2 * inp - s.a2 * out; y[i] = out; }
+    bufA = y; bufB = x;
+  }
+  return bufA;
+}
+function sosZiRef(sections, x0) {
+  const zis = []; let u = x0;
+  for (const s of sections) { const g = (s.b0 + s.b1 + s.b2) / (1.0 + s.a1 + s.a2); const out = u * g; zis.push({ z1: out - s.b0 * u, z2: s.b2 * u - s.a2 * out }); u = out; }
+  return zis;
+}
+function sosFiltfiltRef(arr, sections) {
+  const n = arr.length; if (n <= 1 || !sections.length) return Float64Array.from(arr);
+  const padlen = Math.min(20000, n - 1);
+  const xp = new Float64Array(n + 2 * padlen); xp.set(arr, padlen);
+  for (let j = 0; j < padlen; j++) xp[j] = arr[padlen - j];
+  for (let j = 0; j < padlen; j++) xp[padlen + n + j] = arr[n - 2 - j];
+  let y = sosFilterRef(xp, sections, sosZiRef(sections, xp[0])); y.reverse();
+  y = sosFilterRef(y, sections, sosZiRef(sections, y[0])); y.reverse();
+  return y.slice(padlen, padlen + n);
+}
+function gaussianKernelExtRef(data, sigma) {
+  const n = data.length; const radius = Math.max(1, Math.floor(4.0 * sigma + 0.5));
+  const kernel = new Float64Array(2 * radius + 1); let kSum = 0;
+  for (let i = -radius; i <= radius; i++) { const v = Math.exp(-0.5 * (i / sigma) * (i / sigma)); kernel[i + radius] = v; kSum += v; }
+  for (let i = 0; i < kernel.length; i++) kernel[i] /= kSum;
+  const period = 2 * n;
+  const refl = (idx) => { let m = idx % period; if (m < 0) m += period; return m < n ? m : period - 1 - m; };
+  const ext = new Float64Array(n + 2 * radius);
+  for (let i = -radius; i < n + radius; i++) ext[i + radius] = data[refl(i)];
+  return { ext, kernel, radius };
+}
+function gaussianSmoothRef(data, sigma) {
+  const n = data.length; const out = new Float64Array(data);
+  if (!(sigma > 0) || n <= 1) return out;
+  const { ext, kernel, radius } = gaussianKernelExtRef(data, sigma);
+  for (let i = 0; i < n; i++) { let acc = 0; for (let k = 0; k <= 2 * radius; k++) acc += kernel[k] * ext[i + k]; out[i] = acc; }
+  return out;
+}
+function besselI0Ref(x) { let sum = 1, term = 1; const x24 = (x * x) / 4; for (let k = 1; k < 60; k++) { term *= x24 / (k * k); sum += term; if (term < sum * 1e-16) break; } return sum; }
+function kaiserWindowRef(n, beta) { const out = new Float64Array(n); if (n <= 1) { out.fill(1); return out; } const i0b = besselI0Ref(beta); for (let k = 0; k < n; k++) { const arg = (2 * k) / (n - 1) - 1; out[k] = besselI0Ref(beta * Math.sqrt(Math.max(0, 1 - arg * arg))) / i0b; } return out; }
+function firwinKaiserRef(numTaps, cutoff, beta) { const alpha = (numTaps - 1) / 2; const win = kaiserWindowRef(numTaps, beta); const h = new Float64Array(numTaps); let sum = 0; for (let i = 0; i < numTaps; i++) { const m = i - alpha; const u = cutoff * m; const sinc = Math.abs(u) < 1e-15 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u); h[i] = cutoff * sinc * win[i]; sum += h[i]; } if (sum !== 0) for (let i = 0; i < numTaps; i++) h[i] /= sum; return h; }
+function gcdRef(a, b) { a = Math.abs(a); b = Math.abs(b); while (b !== 0) { const t = a % b; a = b; b = t; } return a || 1; }
+function resampleDesignRef(srcFs, dstFs) {
+  let up = Math.round(dstFs), down = Math.round(srcFs); const g = gcdRef(up, down);
+  up = Math.trunc(up / g); down = Math.trunc(down / g);
+  const maxRate = Math.max(up, down); const halfLen = 10 * maxRate;
+  const h = firwinKaiserRef(2 * halfLen + 1, 1 / maxRate, 5.0);
+  for (let i = 0; i < h.length; i++) h[i] *= up;
+  return { up, down, halfLen, taps: h };
+}
+function resamplePolyRef(x, srcFs, dstFs) {
+  const { up, down, halfLen, taps: h } = resampleDesignRef(srcFs, dstFs);
+  const nIn = x.length;
+  const nOut = Math.floor((nIn * up) / down) + ((nIn * up) % down !== 0 ? 1 : 0);
+  const nPrePad = down - (halfLen % down);
+  const nPreRemove = Math.trunc((halfLen + nPrePad) / down);
+  const hpLen = nPrePad + h.length;
+  const out = new Float64Array(nOut);
+  for (let j = 0; j < nOut; j++) {
+    const t = (nPreRemove + j) * down;
+    let n0 = Math.max(0, Math.floor((t - hpLen) / up) + 1);
+    let n1 = Math.min(nIn - 1, Math.floor(t / up));
+    let acc = 0;
+    for (let n = n0; n <= n1; n++) { const hi = t - n * up; if (hi >= nPrePad) acc += x[n] * h[hi - nPrePad]; }
+    out[j] = acc;
+  }
+  return out;
+}
+function computeItuRef(fs) {
+  const f0_1 = 1681.974450955533; const G_1 = 3.999843853973347; const Q_1 = 0.7071752369554196;
+  const K1 = Math.tan((Math.PI * f0_1) / fs); const Vh = Math.pow(10.0, G_1 / 20.0); const Vb = Math.pow(Vh, 0.4996667741545416);
+  const a0_1 = 1.0 + K1 / Q_1 + K1 * K1;
+  const s1 = { b0: (Vh + (Vb * K1) / Q_1 + K1 * K1) / a0_1, b1: (2.0 * (K1 * K1 - Vh)) / a0_1, b2: (Vh - (Vb * K1) / Q_1 + K1 * K1) / a0_1, a1: (2.0 * (K1 * K1 - 1.0)) / a0_1, a2: (1.0 - K1 / Q_1 + K1 * K1) / a0_1 };
+  const f0_2 = 38.13547087602444; const Q_2 = 0.5003270373238773;
+  const K2 = Math.tan((Math.PI * f0_2) / fs); const a0_2 = 1.0 + K2 / Q_2 + K2 * K2;
+  const s2 = { b0: 1.0 / a0_2, b1: -2.0 / a0_2, b2: 1.0 / a0_2, a1: (2.0 * (K2 * K2 - 1.0)) / a0_2, a2: (1.0 - K2 / Q_2 + K2 * K2) / a0_2 };
+  return { s1, s2 };
+}
+function applyBiquadRef(src, dst, c) {
+  let z1 = 0.0, z2 = 0.0; const { b0, b1, b2, a1, a2 } = c;
+  for (let i = 0; i < src.length; i++) { const x = src[i]; const y = b0 * x + z1; z1 = b1 * x - a1 * y + z2; z2 = b2 * x - a2 * y; dst[i] = y; }
+}
+function lufsRef(rawL, rawR, fs) {
+  const len = rawL.length; if (len === 0) return -Infinity;
+  const { s1, s2 } = computeItuRef(fs);
+  const tmpL = new Float32Array(len); const tmpR = new Float32Array(len);
+  const yL = new Float32Array(len); const yR = new Float32Array(len);
+  applyBiquadRef(rawL, tmpL, s1); applyBiquadRef(tmpL, yL, s2);
+  applyBiquadRef(rawR, tmpR, s1); applyBiquadRef(tmpR, yR, s2);
+  const prefL = new Float64Array(len + 1); const prefR = new Float64Array(len + 1);
+  for (let i = 0; i < len; i++) { prefL[i + 1] = prefL[i] + yL[i] * yL[i]; prefR[i + 1] = prefR[i] + yR[i] * yR[i]; }
+  const blockSize = Math.max(1, Math.round(0.400 * fs)); const hopSize = Math.max(1, Math.round(0.100 * fs));
+  if (len < blockSize) { const zL = prefL[len] / len; const zR = prefR[len] / len; return -0.691 + 10.0 * Math.log10(Math.max(1e-20, zL + zR)); }
+  const absBlocks = []; let sumZL = 0, sumZR = 0;
+  for (let start = 0; start + blockSize <= len; start += hopSize) {
+    const end = start + blockSize;
+    const zL = (prefL[end] - prefL[start]) / blockSize; const zR = (prefR[end] - prefR[start]) / blockSize;
+    const lufs = -0.691 + 10.0 * Math.log10(Math.max(1e-20, zL + zR));
+    if (lufs > -70.0) { absBlocks.push({ zL, zR, lufs }); sumZL += zL; sumZR += zr0(zR); }
+  }
+  function zr0(v) { return v; }
+  if (!absBlocks.length) return -Infinity;
+  const meanZL = sumZL / absBlocks.length; const meanZR = sumZR / absBlocks.length;
+  const relGate = -0.691 + 10.0 * Math.log10(Math.max(1e-20, meanZL + meanZR)) - 10.0;
+  let sL = 0, sR = 0, cnt = 0;
+  for (const b of absBlocks) if (b.lufs > relGate) { sL += b.zL; sR += b.zR; cnt++; }
+  if (!cnt) return -Infinity;
+  return -0.691 + 10.0 * Math.log10(Math.max(1e-20, sL / cnt + sR / cnt));
+}
+function mapToLogGridRef(re, im, nFft, fs, grid) {
+  const gridSize = grid.length; const halfBins = nFft >> 1; const binHz = fs / nFft;
+  const outRe = new Float64Array(gridSize); const outIm = new Float64Array(gridSize); const outMagSq = new Float64Array(gridSize);
+  for (let i = 0; i < gridSize; i++) {
+    const fc = grid[i];
+    const fLo = i === 0 ? fc * 0.98 : Math.sqrt(grid[i - 1] * fc);
+    const fHi = i === gridSize - 1 ? fc * 1.02 : Math.sqrt(fc * grid[i + 1]);
+    const exactBin = fc / binHz; const b0 = Math.floor(exactBin); const b1 = Math.min(halfBins, b0 + 1); const frac = exactBin - b0;
+    const cRe = re[b0] * (1 - frac) + re[b1] * frac; const cIm = im[b0] * (1 - frac) + im[b1] * frac;
+    outRe[i] = cRe; outIm[i] = cIm;
+    const loBin = Math.max(1, Math.floor(fLo / binHz)); const hiBin = Math.min(halfBins, Math.ceil(fHi / binHz));
+    if (hiBin <= loBin) outMagSq[i] = cRe * cRe + cIm * cIm;
+    else { let s = 0; for (let b = loBin; b <= hiBin; b++) s += re[b] * re[b] + im[b] * im[b]; outMagSq[i] = s / (hiBin - loBin + 1); }
+  }
+  return { re: outRe, im: outIm, magSq: outMagSq };
+}
+
+function interpLinearExtrapRef(xs, ys, xOut) {
+  const n = xs.length; const out = new Float64Array(xOut.length); let j = 0;
+  for (let i = 0; i < xOut.length; i++) {
+    const x = xOut[i];
+    if (n === 1) { out[i] = ys[0]; continue; }
+    if (x <= xs[0]) { const dx = xs[1] - xs[0]; out[i] = dx > 0 ? ys[0] + ((x - xs[0]) / dx) * (ys[1] - ys[0]) : ys[0]; continue; }
+    if (x >= xs[n - 1]) { const dx = xs[n - 1] - xs[n - 2]; out[i] = dx > 0 ? ys[n - 1] + ((x - xs[n - 1]) / dx) * (ys[n - 1] - ys[n - 2]) : ys[n - 1]; continue; }
+    while (j < n - 2 && xs[j + 1] < x) j++;
+    while (j > 0 && xs[j] > x) j--;
+    const dx = xs[j + 1] - xs[j]; const t = dx > 0 ? (x - xs[j]) / dx : 0;
+    out[i] = ys[j] + t * (ys[j + 1] - ys[j]);
+  }
+  return out;
+}
+function smoothOctavePrepareRef(halfMag, fraction = 6) {
+  const numBins = halfMag.length;
+  const db = new Float64Array(numBins);
+  for (let i = 0; i < numBins; i++) db[i] = 20.0 * Math.log10(Math.max(halfMag[i], 1e-12));
+  const xs = new Float64Array(numBins); for (let i = 0; i < numBins; i++) xs[i] = i;
+  const logIndices = new Float64Array(numBins);
+  const topLog = Math.log(Math.max(1, numBins - 1));
+  for (let j = 0; j < numBins; j++) logIndices[j] = Math.exp((topLog * j) / Math.max(1, numBins - 1));
+  const logSpectrum = interpLinearExtrapRef(xs, db, logIndices);
+  const numOctaves = Math.log2(Math.max(1, numBins - 1));
+  const pointsPerOctave = numBins / Math.max(1e-9, numOctaves);
+  const sigma = pointsPerOctave / Math.max(1e-9, fraction) / 2.5;
+  return { db, logIndices, logSpectrum, sigma, numBins };
+}
+function smoothOctaveFinishRef(prep, logSmoothed) {
+  const { db, logIndices, numBins } = prep;
+  const idxArr = new Float64Array(numBins); for (let i = 0; i < numBins; i++) idxArr[i] = i;
+  const smoothedDb = interpLinearExtrapRef(logIndices, logSmoothed, idxArr);
+  smoothedDb[0] = db[0];
+  const out = new Float64Array(numBins);
+  for (let i = 0; i < numBins; i++) out[i] = Math.pow(10.0, smoothedDb[i] / 20.0);
+  return out;
+}
+function smoothOctaveAshRef(halfMag, fraction = 6) {
+  const prep = smoothOctavePrepareRef(halfMag, fraction);
+  return smoothOctaveFinishRef(prep, gaussianSmoothRef(prep.logSpectrum, prep.sigma));
+}
+function levelEndsRef(halfMag, lowFreq, highFreq, nFft, fs, smoothWin = 1) {
+  const len = halfMag.length; const out = new Float64Array(halfMag);
+  const freqRes = fs / nFft;
+  let lowBin = Math.floor(lowFreq / freqRes);
+  let highBin = Math.min(len - 1, Math.floor(highFreq / freqRes));
+  lowBin = Math.min(lowBin, highBin);
+  if (lowBin > 0) for (let i = 0; i < lowBin; i++) out[i] = halfMag[lowBin];
+  if (highBin < len && highBin > 0) for (let i = highBin; i < len; i++) out[i] = halfMag[highBin - 1];
+  if (smoothWin >= 1) return smoothOctaveAshRef(out, 12);
+  return out;
+}
+function hannValueRef(m, k) { if (m <= 1) return 1.0; return 0.5 - 0.5 * Math.cos((2.0 * Math.PI * k) / (m - 1)); }
+function buildMinPhaseRef(halfMag, nFft, truncateLen, mode = "enhanced") {
+  const half = (nFft >> 1) + 1;
+  const logRe = new Float64Array(nFft); const logIm = new Float64Array(nFft);
+  for (let k = 0; k < half; k++) {
+    const lm = Math.log(Math.max(Math.abs(halfMag[k]), 1e-8));
+    logRe[k] = lm;
+    if (k > 0 && k < nFft - k) logRe[nFft - k] = lm;
+  }
+  computeRadix2IFFT(logRe, logIm);
+  for (let i = 1; i < (nFft >> 1); i++) logRe[i] *= 2.0;
+  for (let i = (nFft >> 1) + 1; i < nFft; i++) logRe[i] = 0.0;
+  logIm.fill(0.0);
+  computeRadix2FFT(logRe, logIm);
+  for (let i = 0; i < nFft; i++) {
+    const mag = Math.exp(Math.max(-30, Math.min(30, logRe[i])));
+    const ph = logIm[i];
+    logRe[i] = mag * Math.cos(ph); logIm[i] = mag * Math.sin(ph);
+  }
+  computeRadix2IFFT(logRe, logIm);
+  const out = logRe.slice(0, truncateLen);
+  if (mode === "simple") {
+    for (let j = 0; j < truncateLen; j++) out[j] *= hannValueRef(2 * truncateLen, truncateLen + j);
+  } else {
+    const fadeStart = Math.floor(truncateLen / 4);
+    const fadeLen = truncateLen - fadeStart;
+    if (fadeLen > 0) for (let j = 0; j < fadeLen; j++) out[fadeStart + j] *= hannValueRef(2 * fadeLen, fadeLen + j);
+  }
+  return out;
+}
+function normalizeBandOracle(channels, fs, nFft, f0, f1, analysisSamples = 10000) {
+  const fbStart = Math.floor((f0 * nFft) / fs);
+  const fbEnd = Math.floor((f1 * nFft) / fs);
+  let sumDb = 0, count = 0;
+  for (const ch of channels) {
+    const seg = ch.subarray(0, Math.min(analysisSamples, ch.length, nFft));
+    const mag = rfftMagRef(seg, nFft);
+    for (let b = fbStart; b < fbEnd && b < mag.length; b++) { sumDb += 20.0 * Math.log10(Math.max(mag[b], 1e-12)); count++; }
+  }
+  return { sumDb, count };
+}
+function subAlignRef(subIrIn, brirSample, lpSections, fCrossover, nFft) {
+  const fs = 44100;
+  const subIr = subIrIn.map((ch) => Float64Array.from(ch));
+  const shiftQuota = Math.trunc((1.05 * fs) / fCrossover / 2);
+  const minShift = Math.floor((-shiftQuota / 2) / 10) * 10;
+  const maxShift = Math.ceil((shiftQuota / 2) / 10) * 10;
+  const peakWindow = Math.trunc((fs / fCrossover) * 0.95);
+  const fb0 = Math.trunc((20 * nFft) / fs);
+  const fb1 = Math.trunc((170 * nFft) / fs);
+  const magS = rfftMagRef(subIr[0], nFft);
+  let sumS = 0, cntS = 0;
+  for (let b = fb0; b < fb1 && b < magS.length; b++) { sumS += magS[b]; cntS++; }
+  const avgMag = cntS ? sumS / cntS : 0;
+  if (avgMag) for (let c = 0; c < 2; c++) for (let i = 0; i < nFft; i++) subIr[c][i] /= avgMag;
+  const brirLp = sosFiltfiltRef(brirSample, lpSections);
+  const subLp = sosFiltfiltRef(subIr[0], lpSections);
+  const n = brirLp.length;
+  const evalAlign = (pol) => {
+    let bestOverall = -Infinity, bestShift = minShift;
+    for (let sh = minShift; sh < maxShift; sh += 10) {
+      let best = 0;
+      for (let hop = 0; hop < 48; hop++) {
+        const start = hop * 25;
+        const end = Math.min(start + peakWindow, n);
+        if (end <= start) continue;
+        let mx = -Infinity, mn = Infinity;
+        for (let i = start; i < end; i++) {
+          let si = (i - sh) % n; if (si < 0) si += n;
+          const v = brirLp[i] + pol * subLp[si];
+          if (v > mx) mx = v;
+          if (v < mn) mn = v;
+        }
+        const pp = mx - mn;
+        if (pp > best) best = pp;
+      }
+      if (best > bestOverall) { bestOverall = best; bestShift = sh; }
+    }
+    return { best: bestOverall, shift: bestShift };
+  };
+  const resP = evalAlign(1), resN = evalAlign(-1);
+  const usePos = resP.best > resN.best;
+  const chosenShift = usePos ? resP.shift : resN.shift;
+  const chosenPol = usePos ? 1 : -1;
+  for (let c = 0; c < 2; c++) {
+    const src = subIr[c];
+    const rolled = new Float64Array(nFft);
+    for (let i = 0; i < nFft; i++) {
+      let si = (i - chosenShift) % nFft; if (si < 0) si += nFft;
+      rolled[i] = src[si] * chosenPol;
+    }
+    if (chosenShift < 0) {
+      for (let i = nFft + chosenShift; i < nFft; i++) rolled[i] = 0;
+      for (let i = 0; i < Math.min(30, nFft); i++) rolled[i] *= hannValueRef(60, i);
+    }
+    subIr[c].set(rolled);
+  }
+  return subIr;
+}
+function octaveSmoothingRef(dbArr, octaves, domain, stepOct) {
+  const GRID = dbArr.length;
+  if (!octaves || octaves <= 1e-5) return new Float64Array(dbArr);
+  const sigmaBins = (octaves / (2.0 * Math.sqrt(2.0 * Math.LN2))) / stepOct;
+  if (sigmaBins < 0.25) return new Float64Array(dbArr);
+  const radius = Math.min(GRID - 1, Math.ceil(sigmaBins * 3.2));
+  const kernel = new Float64Array(2 * radius + 1);
+  let kSum = 0;
+  for (let k = -radius; k <= radius; k++) { const w = Math.exp(-0.5 * (k / sigmaBins) ** 2); kernel[k + radius] = w; kSum += w; }
+  for (let k = 0; k < kernel.length; k++) kernel[k] /= kSum;
+  const src = new Float64Array(GRID);
+  if (domain === "power") { for (let i = 0; i < GRID; i++) src[i] = Math.pow(10.0, dbArr[i] / 10.0); }
+  else src.set(dbArr);
+  const out = new Float64Array(GRID);
+  for (let i = 0; i < GRID; i++) {
+    let acc = 0.0, wAcc = 0.0;
+    const kMin = Math.max(-radius, -i);
+    const kMax = Math.min(radius, GRID - 1 - i);
+    for (let k = kMin; k <= kMax; k++) { const w = kernel[k + radius]; acc += src[i + k] * w; wAcc += w; }
+    const val = acc / Math.max(1e-30, wAcc);
+    out[i] = domain === "power" ? 10.0 * Math.log10(Math.max(1e-30, val)) : val;
+  }
+  return out;
+}
+
+// ---------- metrics ----------
+let failures = 0;
+function relDb(a, b) { let se = 0, sr = 0; const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) { const d = a[i] - b[i]; se += d * d; sr += b[i] * b[i]; } return 10 * Math.log10(Math.max(se, 1e-30) / Math.max(sr, 1e-30)); }
+function maxAbsDiff(a, b) { let m = 0; const n = Math.min(a.length, b.length); for (let i = 0; i < n; i++) m = Math.max(m, Math.abs(a[i] - b[i])); return m; }
+function check(name, got, ref, gateDb = -80) {
+  const rd = relDb(got, ref); const md = maxAbsDiff(got, ref);
+  const ok = rd <= gateDb;
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}: relRMS ${rd.toFixed(1)} dB (gate ${gateDb}), maxAbs ${md.toExponential(2)}`);
+  if (!ok) failures++;
+  return { rd, md };
+}
+function bench(name, iters, fn) {
+  fn(); const t = performance.now(); for (let i = 0; i < iters; i++) fn();
+  console.log(`  bench ${name}: ${((performance.now() - t) / iters).toFixed(3)} ms/op`);
+  return (performance.now() - t) / iters;
+}
+
+// ---------- FFT ----------
+for (const n of [256, 4096, 65536, 262144]) {
+  const x = new Float32Array(n);
+  for (let i = 0; i < n; i++) x[i] = rnd() * Math.exp(-i / (n / 8)) * 0.3;
+  const aR = allocWrite(Float32Array, x); const aI = allocWrite(Float32Array, new Float32Array(n));
+  ex.fft_forward(aR.ptr, aI.ptr, n, 0);
+  const gotRe = aR.view(Float32Array, n).slice(); const gotIm = aI.view(Float32Array, n).slice();
+  free(aR); free(aI);
+  const rRe = Float64Array.from(x); const rIm = new Float64Array(n); computeRadix2FFT(rRe, rIm);
+  check(`fft_forward n=${n} re`, gotRe, rRe, n >= 262144 ? -80 : -90);
+  check(`fft_forward n=${n} im`, gotIm, rIm, n >= 262144 ? -80 : -90);
+  if (n === 65536) {
+    bench("wasm fft 65536", 30, () => { const A = allocWrite(Float32Array, x); const I = allocWrite(Float32Array, new Float32Array(n)); ex.fft_forward(A.ptr, I.ptr, n, 0); free(A); free(I); });
+    bench("js fft 65536", 30, () => { const R = Float64Array.from(x); const I = new Float64Array(n); computeRadix2FFT(R, I); });
+  }
+  if (n === 262144) {
+    bench("wasm fft 262144", 10, () => { const A = allocWrite(Float32Array, x); const I = allocWrite(Float32Array, new Float32Array(n)); ex.fft_forward(A.ptr, I.ptr, n, 0); free(A); free(I); });
+    bench("js fft 262144", 10, () => { const R = Float64Array.from(x); const I = new Float64Array(n); computeRadix2FFT(R, I); });
+  }
+}
+
+// ---------- packed rFFT ----------
+for (const n of [512, 65536]) {
+  const x = new Float32Array(n);
+  for (let i = 0; i < n; i++) x[i] = rnd() * Math.exp(-i / (n / 6)) * 0.4;
+  const A = allocWrite(Float32Array, x);
+  const OR = allocOut(Float32Array, n / 2 + 1); const OI = allocOut(Float32Array, n / 2 + 1);
+  ex.rfft_forward(A.ptr, n, OR.ptr, OI.ptr);
+  const hre = OR.read().slice(); const him = OI.read().slice();
+  free(A); free(OR); free(OI);
+  const rRe = Float64Array.from(x); const rIm = new Float64Array(n); computeRadix2FFT(rRe, rIm);
+  check(`rfft_forward n=${n} re`, hre, rRe.subarray(0, n / 2 + 1), -90);
+  check(`rfft_forward n=${n} im`, him, rIm.subarray(0, n / 2 + 1), -90);
+  const HR = allocWrite(Float32Array, hre); const HI = allocWrite(Float32Array, him);
+  const O = allocOut(Float32Array, n);
+  ex.irfft_half(HR.ptr, HI.ptr, n, O.ptr);
+  const back = O.read().slice(); free(HR); free(HI); free(O);
+  check(`irfft_half roundtrip n=${n}`, back, x, -90);
+  if (n === 65536) {
+    bench("wasm rfft 65536", 30, () => { const A2 = allocWrite(Float32Array, x); const R2 = allocOut(Float32Array, n / 2 + 1); const I2 = allocOut(Float32Array, n / 2 + 1); ex.rfft_forward(A2.ptr, n, R2.ptr, I2.ptr); free(A2); free(R2); free(I2); });
+    bench("js rfft(mag) 65536", 30, () => { rfftMagRef(Float64Array.from(x), n); });
+  }
+}
+
+// ---------- SOS ----------
+const sosSections = [
+  { b0: 0.28, b1: 0.42, b2: 0.15, a1: -1.12, a2: 0.31 },
+  { b0: 1.05, b1: -1.7, b2: 0.72, a1: -0.85, a2: 0.24 },
+];
+const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a1, s.a2]));
+{
+  const x = new Float32Array(4096); for (let i = 0; i < x.length; i++) x[i] = rnd() * Math.exp(-i / 900);
+  const A = allocWrite(Float32Array, x); const S = allocWrite(Float64Array, sosFlat);
+  ex.sos_filter_inplace(A.ptr, x.length, S.ptr, sosSections.length);
+  const got = A.view(Float32Array, x.length).slice(); free(A); free(S);
+  check("sos_filter", got, sosFilterRef(x, sosSections), -90);
+  const A2 = allocWrite(Float32Array, x); const S2 = allocWrite(Float64Array, sosFlat);
+  ex.sos_filtfilt_inplace(A2.ptr, x.length, S2.ptr, sosSections.length);
+  const got2 = A2.view(Float32Array, x.length).slice(); free(A2); free(S2);
+  check("sos_filtfilt", got2, sosFiltfiltRef(x, sosSections), -85);
+}
+
+// ---------- Gaussian ----------
+{
+  const data = new Float32Array(8192); for (let i = 0; i < data.length; i++) data[i] = Math.sin(i * 0.01) + rnd() * 0.2;
+  const sigma = 37.5;
+  const { kernel } = gaussianKernelExtRef(Float64Array.from(data), sigma);
+  const A = allocWrite(Float32Array, data);
+  const K = allocWrite(Float32Array, Float32Array.from(kernel));
+  const O = allocOut(Float32Array, data.length);
+  ex.gaussian_smooth_full(A.ptr, data.length, K.ptr, kernel.length, O.ptr);
+  const got = O.read().slice(); free(A); free(K); free(O);
+  check("gaussian_smooth_full sigma=37.5", got, gaussianSmoothRef(Float64Array.from(data), sigma), -90);
+  bench("wasm gaussian n=32769 sigma~145 (kernel 1163)", 3, () => {
+    const d2 = new Float32Array(32769); const { kernel: k2 } = gaussianKernelExtRef(Float64Array.from(d2), 145);
+    const A2 = allocWrite(Float32Array, d2); const K2 = allocWrite(Float32Array, Float32Array.from(k2)); const O2 = allocOut(Float32Array, d2.length);
+    ex.gaussian_smooth_full(A2.ptr, d2.length, K2.ptr, k2.length, O2.ptr); free(A2); free(K2); free(O2);
+  });
+  bench("js gaussian n=32769 sigma145", 3, () => { gaussianSmoothRef(new Float64Array(32769).fill(0.1), 145); });
+}
+
+// ---------- spectrum shaping (js/16 ports) ----------
+{
+  const nB = 32769, dfNf = 65536, fsA = 44100;
+  const mag = new Float64Array(nB);
+  for (let b = 0; b < nB; b++) {
+    const f = (b * fsA) / dfNf;
+    mag[b] = Math.pow(10, (-4 * Math.exp(-Math.pow(Math.log2(Math.max(f, 1) / 300), 2) / 1.4) + 2.5 * Math.exp(-Math.pow(Math.log2(Math.max(f, 1) / 6000), 2) / 2)) / 20) * (1 + 0.05 * Math.sin(b * 0.01));
+  }
+  // smooth_gaussian_octave whole
+  for (const frac of [6, 12]) {
+    const A = allocWrite(Float64Array, mag);
+    const O = allocOut(Float32Array, nB);
+    ex.smooth_gaussian_octave(A.ptr, nB, frac, O.ptr);
+    const got = O.read().slice(); free(A); free(O);
+    check(`smooth_gaussian_octave frac=${frac}`, got, smoothOctaveAshRef(mag, frac), -80);
+  }
+  // level_spectrum_ends (flatten only, and with smoothing)
+  for (const sw of [0, 1]) {
+    const A = allocWrite(Float64Array, mag);
+    const O = allocOut(Float32Array, nB);
+    ex.level_spectrum_ends(A.ptr, nB, 600, 1400, dfNf, fsA, sw, O.ptr);
+    const got = O.read().slice(); free(A); free(O);
+    check(`level_spectrum_ends smoothWin=${sw}`, got, levelEndsRef(mag, 600, 1400, dfNf, fsA, sw), -80);
+  }
+  // build_min_phase_filter (enhanced + simple)
+  for (const [mode, simple] of [["enhanced", 0], ["simple", 1]]) {
+    const truncLen = 1024;
+    const A = allocWrite(Float64Array, mag);
+    const O = allocOut(Float32Array, truncLen);
+    ex.build_min_phase_filter(A.ptr, nB, dfNf, truncLen, simple, O.ptr, truncLen);
+    const got = O.read().slice(); free(A); free(O);
+    check(`build_min_phase_filter ${mode}`, got, buildMinPhaseRef(mag, dfNf, truncLen, mode), -80);
+  }
+  bench("wasm build_min_phase 65536", 10, () => {
+    const A = allocWrite(Float64Array, mag); const O = allocOut(Float32Array, 1024);
+    ex.build_min_phase_filter(A.ptr, nB, dfNf, 1024, 0, O.ptr, 1024); free(A); free(O);
+  });
+  bench("js build_min_phase 65536", 10, () => { buildMinPhaseRef(mag, dfNf, 1024, "enhanced"); });
+  // rfft_magnitude
+  {
+    const x = new Float32Array(4096);
+    for (let i = 0; i < x.length; i++) x[i] = rnd() * Math.exp(-i / 700);
+    const A = allocWrite(Float32Array, x);
+    const O = allocOut(Float32Array, 2049);
+    ex.rfft_magnitude(A.ptr, x.length, 4096, O.ptr);
+    const got = O.read().slice(); free(A); free(O);
+    check("rfft_magnitude n=4096", got, rfftMagRef(Float64Array.from(x), 4096), -90);
+  }
+  // normalize_band_db_sum (3 channels, packed slices of 10000)
+  {
+    const nChN = 3, segN = 10000, nfftN = 65536;
+    const chans = [];
+    const packed = new Float32Array(nChN * segN);
+    for (let c = 0; c < nChN; c++) {
+      const ch = new Float32Array(segN);
+      for (let i = 0; i < segN; i++) ch[i] = rnd() * Math.exp(-i / (2500 + c * 500)) * (c + 1);
+      chans.push(ch);
+      packed.set(ch, c * segN);
+    }
+    const P = allocWrite(Float32Array, packed);
+    const O = allocOut(Float64Array, 2);
+    ex.normalize_band_db_sum(P.ptr, nChN, segN, segN, nfftN, fsA, 600, 1400, O.ptr);
+    const vals = O.read().slice(); free(P); free(O);
+    const ref = normalizeBandOracle(chans, fsA, nfftN, 600, 1400, segN);
+    const okSum = Math.abs(vals[0] - ref.sumDb) <= Math.max(1e-6, Math.abs(ref.sumDb) * 1e-4);
+    const okCnt = vals[1] === ref.count;
+    console.log(`${okSum && okCnt ? "PASS" : "FAIL"} normalize_band_db_sum: wasm [${vals[0]}, ${vals[1]}] ref [${ref.sumDb}, ${ref.count}]`);
+    if (!(okSum && okCnt)) failures++;
+  }
+  // build_parametric_eq: smooth synthetic target must fit to low cost
+  {
+    const inv = new Float64Array(nB);
+    for (let b = 0; b < nB; b++) {
+      const f = (b * fsA) / dfNf;
+      const dbv = -3 * Math.exp(-Math.pow(Math.log2(Math.max(f, 1) / 300), 2) / 1.2) + 2 * Math.exp(-Math.pow(Math.log2(Math.max(f, 1) / 7000), 2) / 1.8);
+      inv[b] = Math.pow(10, dbv / 20);
+    }
+    const A = allocWrite(Float64Array, inv);
+    const O = allocOut(Float32Array, 8192);
+    const t0 = performance.now();
+    const cost = ex.build_parametric_eq(A.ptr, nB, 10, 19500, O.ptr, 8192);
+    const dt = performance.now() - t0;
+    const got = O.read().slice(); free(A); free(O);
+    let finite = true, rms = 0;
+    for (const v of got) { if (!isFinite(v)) finite = false; rms += v * v; }
+    rms = Math.sqrt(rms / got.length);
+    const ok = finite && got.length === 8192 && isFinite(cost) && cost < 100 && rms > 0;
+    console.log(`${ok ? "PASS" : "FAIL"} build_parametric_eq: cost=${cost.toFixed(3)} (${dt.toFixed(1)} ms) impulseRms=${rms.toExponential(2)}`);
+    if (!ok) failures++;
+    bench("wasm parametric_eq", 3, () => {
+      const A2 = allocWrite(Float64Array, inv); const O2 = allocOut(Float32Array, 8192);
+      ex.build_parametric_eq(A2.ptr, nB, 10, 19500, O2.ptr, 8192); free(A2); free(O2);
+    });
+  }
+  // align_sub_brir vs JS oracle (8192 transform, arbitrary stable LP sections)
+  {
+    const nfftA = 8192;
+    const lpSections = [
+      { b0: 0.08, b1: 0.16, b2: 0.08, a1: -1.55, a2: 0.62 },
+      { b0: 1.0, b1: -0.4, b2: 0.1, a1: -0.7, a2: 0.18 },
+    ];
+    const lpFlat = new Float64Array(lpSections.flatMap(s => [s.b0, s.b1, s.b2, s.a1, s.a2]));
+    const sub0 = new Float32Array(nfftA); const sub1 = new Float32Array(nfftA);
+    for (let i = 0; i < nfftA; i++) {
+      sub0[i] = rnd() * Math.exp(-i / 900) * 0.8;
+      sub1[i] = rnd() * Math.exp(-i / 1100) * 0.6;
+    }
+    sub0[300] += 0.9; sub1[340] += 0.7;
+    const brir = new Float32Array(nfftA);
+    for (let i = 0; i < nfftA; i++) brir[i] = rnd() * Math.exp(-i / 1400) * 0.5;
+    brir[250] += 1.0;
+    const packed = new Float32Array(2 * nfftA);
+    packed.set(sub0, 0); packed.set(sub1, nfftA);
+    const SA = allocWrite(Float32Array, packed);
+    const BA = allocWrite(Float32Array, brir);
+    const LA = allocWrite(Float64Array, lpFlat);
+    const OA = allocOut(Float32Array, 2 * nfftA);
+    ex.align_sub_brir(SA.ptr, BA.ptr, LA.ptr, lpSections.length, 105, nfftA, OA.ptr);
+    const gotA = OA.read().slice(); free(SA); free(BA); free(LA); free(OA);
+    const refA = subAlignRef([sub0, sub1], Float64Array.from(brir), lpSections, 105, nfftA);
+    const refFlat = new Float64Array(2 * nfftA);
+    refFlat.set(refA[0], 0); refFlat.set(refA[1], nfftA);
+    check("align_sub_brir", gotA, refFlat, -80);
+  }
+  // octave_smoothing (js/04 kernel) + bench
+  {
+    const stepOct = Math.log2(Math.pow(1000, 1 / 1023));
+    const arr = new Float64Array(1024);
+    for (let i = 0; i < 1024; i++) arr[i] = Math.sin(i * 0.05) * 12 + rnd() * 0.5;
+    for (const [oct, dom, pw] of [[1 / 6, "power", 1], [1, "logdb", 0], [1 / 3, "power", 1]]) {
+      const A = allocWrite(Float64Array, arr);
+      const O = allocOut(Float64Array, 1024);
+      ex.octave_smoothing(A.ptr, 1024, stepOct, oct, pw, O.ptr);
+      const got = O.read().slice(); free(A); free(O);
+      check(`octave_smoothing oct=${oct} ${dom}`, got, octaveSmoothingRef(arr, oct, dom, stepOct), -100);
+    }
+    bench("wasm octave_smoothing 1oct", 200, () => {
+      const A = allocWrite(Float64Array, arr); const O = allocOut(Float64Array, 1024);
+      ex.octave_smoothing(A.ptr, 1024, stepOct, 1, 0, O.ptr); free(A); free(O);
+    });
+    bench("js octave_smoothing 1oct", 200, () => { octaveSmoothingRef(arr, 1, "logdb", stepOct); });
+  }
+}
+
+// ---------- Resample ----------
+{
+  const x = new Float32Array(512); for (let i = 0; i < x.length; i++) x[i] = rnd() * Math.exp(-i / 120);
+  const { up, down, halfLen, taps } = resampleDesignRef(48000, 44100);
+  const A = allocWrite(Float32Array, x); const T = allocWrite(Float32Array, Float32Array.from(taps));
+  const est = Math.floor(x.length * up / down) + 2; const O = allocOut(Float32Array, est);
+  const nOut = ex.resample_poly(A.ptr, x.length, T.ptr, taps.length, up, down, halfLen, O.ptr, est);
+  const got = O.read().slice(0, nOut); free(A); free(T); free(O);
+  const ref = resamplePolyRef(Float64Array.from(x), 48000, 44100);
+  if (got.length !== ref.length) { console.log(`FAIL resample_poly length ${got.length} vs ${ref.length}`); failures++; }
+  else check("resample_poly 48k->44.1k", got, ref, -85);
+}
+
+// ---------- Spectra ----------
+{
+  const L = 20000, fs = 44100;
+  const grid = new Float64Array(1024); for (let i = 0; i < 1024; i++) grid[i] = 20 * Math.pow(1000, i / 1023);
+  const chs = [];
+  for (let c = 0; c < 4; c++) { const ch = new Float32Array(L); for (let i = 0; i < L; i++) ch[i] = rnd() * Math.exp(-i / 3000) * (c === 0 ? 1 : 0.5); chs.push(ch); }
+  const nfft = nextPowerOf2(Math.max(2 * L, 65536));
+  const allocs = chs.map(ch => allocWrite(Float32Array, ch));
+  const G = allocWrite(Float64Array, grid);
+  const O = allocOut(Float32Array, 4 * 3 * 1024);
+  ex.analyze_spectra(allocs[0].ptr, allocs[1].ptr, allocs[2].ptr, allocs[3].ptr, L, nfft, fs, G.ptr, 1024, O.ptr);
+  const got = O.read().slice();
+  allocs.forEach(free); free(G); free(O);
+  for (let c = 0; c < 4; c++) {
+    const re = Float64Array.from(chs[c]); const im = new Float64Array(nfft); const reP = new Float64Array(nfft); reP.set(re);
+    computeRadix2FFT(reP, im);
+    const ref = mapToLogGridRef(reP, im, nfft, fs, grid);
+    const base = c * 3 * 1024;
+    check(`spectra ch${c} magSq`, got.subarray(base + 2048, base + 3072), ref.magSq, -85);
+    check(`spectra ch${c} re`, got.subarray(base, base + 1024), ref.re, -85);
+  }
+}
+
+// ---------- LUFS ----------
+{
+  for (const [fs, secs] of [[44100, 3], [48000, 2], [44100, 0.2]]) {
+    const n = Math.floor(fs * secs);
+    const L = new Float32Array(n); const R = new Float32Array(n);
+    for (let i = 0; i < n; i++) { L[i] = rnd() * 0.4 * Math.exp(-i / (n * 2)); R[i] = rnd() * 0.3; }
+    const { s1, s2 } = computeItuRef(fs);
+    const cf = new Float64Array([s1.b0, s1.b1, s1.b2, s1.a1, s1.a2, s2.b0, s2.b1, s2.b2, s2.a1, s2.a2]);
+    const A = allocWrite(Float32Array, L); const B = allocWrite(Float32Array, R); const C = allocWrite(Float64Array, cf);
+    const got = ex.lufs(A.ptr, B.ptr, n, fs, C.ptr);
+    free(A); free(B); free(C);
+    const ref = lufsRef(L, R, fs);
+    const ok = Math.abs(got - ref) < 0.05;
+    console.log(`${ok ? "PASS" : "FAIL"} lufs fs=${fs} len=${n}: wasm ${got.toFixed(4)} ref ${ref.toFixed(4)} diff ${Math.abs(got - ref).toFixed(5)} LU`);
+    if (!ok) failures++;
+  }
+}
+
+// ---------- Resident session smoke ----------
+{
+  ex.init();
+  const nMeas = 300, irLen = 128, fs = 44100;
+  const positions = new Float32Array(nMeas * 3);
+  for (let i = 0; i < nMeas; i++) { positions[i * 3] = rnd() * 360 - 180; positions[i * 3 + 1] = rnd() * 140 - 70; positions[i * 3 + 2] = 1; }
+  const irFlat = new Float32Array(nMeas * 2 * irLen);
+  for (let i = 0; i < irFlat.length; i++) irFlat[i] = rnd() * Math.exp(-(i % irLen) / 25);
+  // Non-identity LP: prep must filter ONLY for peak detection (js/22),
+  // stored grid cells stay unfiltered.
+  const lpSections = [{ b0: 0.3, b1: 0.4, b2: 0.1, a1: -0.9, a2: 0.2 }];
+  const identSos = new Float64Array([0.3, 0.4, 0.1, -0.9, 0.2]);
+  const A = allocWrite(Float32Array, irFlat); const P = allocWrite(Float32Array, positions); const S = allocWrite(Float64Array, identSos);
+  ex.sofa_init(fs, nMeas, 2, irLen, A.ptr, irFlat.length, P.ptr, positions.length, Math.min(256, irLen), S.ptr, 1, 0, 0, 0);
+  free(A); free(P); free(S);
+  const eiArr = new Int32Array([12]);
+  const E = allocWrite(Int32Array, eiArr);
+  const N = allocOut(Int32Array, 72);
+  ex.build_rows(E.ptr, 1, N.ptr);
+  const nearest = N.read(Int32Array).slice(); free(N);
+  // reference grid
+  const refCells = [];
+  let nearestOk = true;
+  const refNearest = [];
+  for (let az = 0; az < 72; az++) {
+    const tAz = az * 5, tEl = 0;
+    let best = 0, bd = Infinity;
+    for (let i = 0; i < nMeas; i++) { const dAz = positions[i * 3] - tAz; const dEl = positions[i * 3 + 1] - tEl; const d = Math.sqrt(dEl * dEl + dAz * dAz); if (d < bd) { bd = d; best = i; } }
+    refNearest.push(best);
+    if (nearest[az] !== best) nearestOk = false;
+    const prep = [0, 1].map(c => {
+      const base = (best * 2 + c) * irLen; const raw = Float64Array.from(irFlat.subarray(base, base + irLen));
+      const lp = sosFilterRef(raw, lpSections);
+      let bi = 0; for (let i = 1; i < lp.length; i++) if (lp[i] > lp[bi]) bi = i;
+      return { raw, bi };
+    });
+    const earliest = Math.min(prep[0].bi, prep[1].bi);
+    const shift = Math.min(58, irLen - 1) - earliest;
+    const cell = [new Float64Array(256), new Float64Array(256)];
+    for (let c = 0; c < 2; c++) for (let i = 0; i < Math.min(irLen, 256); i++) { const s = i - shift; cell[c][i] = s >= 0 && s < irLen ? prep[c].raw[s] : 0; }
+    refCells.push(cell);
+  }
+  console.log(`${nearestOk ? "PASS" : "FAIL"} session nearest indices (72 cells)`);
+  if (!nearestOk) failures++;
+  const refFlat = new Float64Array(72 * 2 * 256);
+  refCells.forEach((cell, az) => { refFlat.set(cell[0], az * 512); refFlat.set(cell[1], az * 512 + 256); });
+  const C = allocOut(Float32Array, 72 * 512);
+  ex.collect_rows(E.ptr, 1, C.ptr);
+  const gotFlat = C.read().slice(); free(C);
+  check("session build_rows grid", gotFlat, refFlat, -120);
+
+  // df_eq_rows
+  const D = allocOut(Float32Array, 32769);
+  ex.df_eq_rows(E.ptr, 1, D.ptr);
+  const gotDf = D.read().slice(0, 32769); free(D);
+  const sumDb = new Float64Array(32769); let cnt = 0;
+  for (const cell of refCells) for (let c = 0; c < 2; c++) { const mag = rfftMagRef(cell[c], 65536); for (let b = 0; b < 32769; b++) sumDb[b] += 20 * Math.log10(Math.max(mag[b], 1e-12)); cnt++; }
+  for (let b = 0; b < 32769; b++) sumDb[b] /= cnt;
+  check("session df_eq_rows (dB)", gotDf, sumDb, -80);
+
+  // apply_fir256
+  const fir = new Float32Array(256); for (let i = 0; i < 256; i++) fir[i] = rnd() * Math.exp(-i / 40) * 0.05;
+  const F = allocWrite(Float32Array, fir);
+  ex.apply_fir256(F.ptr, fir.length, E.ptr, 1);
+  free(F);
+  const plan = convolveFftPlanRef(Float64Array.from(fir), 512);
+  const refAfterFir = new Float64Array(refFlat.length);
+  for (let k = 0; k < 72 * 2; k++) {
+    const seg = refFlat.subarray(k * 256, k * 256 + 256);
+    const conv = convolveFftPlannedRef(seg, plan);
+    refAfterFir.set(conv.subarray(0, 256), k * 256);
+  }
+  const C2 = allocOut(Float32Array, 72 * 512);
+  ex.collect_rows(E.ptr, 1, C2.ptr);
+  const gotFir = C2.read().slice(); free(C2);
+  check("session apply_fir256", gotFir, refAfterFir, -85);
+
+  // room/lf staging + df_calib (no room, inv=0.5, LF inactive)
+  ex.set_room(0, 0, 0, 30, 330, 65536);
+  ex.set_lf(0, 0, S0ptr(), 0, 1, 0.5, 0);
+  function S0ptr() { return 0; }
+  const DC = allocOut(Float32Array, 32769);
+  ex.df_calib(E.ptr, 1, DC.ptr);
+  const gotCal = DC.read().slice(0, 32769); free(DC);
+  const sumDb2 = new Float64Array(32769); cnt = 0;
+  for (let k = 0; k < 72 * 2; k++) {
+    const seg = Float64Array.from(refAfterFir.subarray(k * 256, k * 256 + 256));
+    const sig = new Float64Array(65536); sig.set(seg);
+    for (let i = 0; i < sig.length; i++) sig[i] *= 0.5;
+    const mag = rfftMagRef(sig, 65536);
+    for (let b = 0; b < 32769; b++) sumDb2[b] += 20 * Math.log10(Math.max(mag[b], 1e-12)); cnt++;
+  }
+  for (let b = 0; b < 32769; b++) sumDb2[b] /= cnt;
+  check("session df_calib (dB)", gotCal, sumDb2, -80);
+
+  // set_eq + post_peak_items + compute_pairs
+  const eq = new Float32Array(256); for (let i = 0; i < 256; i++) eq[i] = rnd() * Math.exp(-i / 60) * 0.02;
+  const crop = 512;
+  const legacy = new Float64Array([0.9, 0.1, 0.0, -0.2, 0.05]);
+  const EQa = allocWrite(Float32Array, eq); const LG = allocWrite(Float64Array, legacy);
+  ex.set_eq(EQa.ptr, eq.length, crop, LG.ptr, legacy.length);
+  free(EQa); free(LG);
+  const eqPlan = convolveFftPlanRef(Float64Array.from(eq), nextPowerOf2(crop + eq.length - 1));
+  const legacyObj = [{ b0: legacy[0], b1: legacy[1], b2: legacy[2], a1: legacy[3], a2: legacy[4] }];
+  function refPair(azIdx, cellL, cellR) {
+    const outs = [];
+    for (const cell of [cellL, cellR]) {
+      const sig = new Float64Array(65536); sig.set(cell);
+      for (let i = 0; i < sig.length; i++) sig[i] *= 0.5;
+      const conv = convolveFftPlannedRef(sig.subarray(0, crop), eqPlan);
+      const tmp = new Float32Array(crop); const seg = conv.subarray(0, crop);
+      // legacy: f64 state, f32 stored per section (single section)
+      applyBiquadRef(seg, tmp, legacyObj[0]);
+      outs.push(Float64Array.from(tmp));
+    }
+    return outs;
+  }
+  // post_peak_items: items from grid az 6 (30deg) and 18 (90deg)
+  const itemsData = new Float32Array(2 * (1 + 512));
+  const itemAzs = [30, 90]; const itemIdx = [6, 18];
+  itemIdx.forEach((azIdx, it) => {
+    const base = it * 513;
+    itemsData[base] = itemAzs[it];
+    itemsData.set(gotFir.subarray(azIdx * 512, azIdx * 512 + 256), base + 1);
+    itemsData.set(gotFir.subarray(azIdx * 512 + 256, azIdx * 512 + 512), base + 1 + 256);
+  });
+  const IA = allocWrite(Float32Array, itemsData);
+  const peak = ex.post_peak_items(IA.ptr, 2);
+  free(IA);
+  let refPeak = 0;
+  // reference must use the same (post-FIR) cells the wasm saw: gotFir
+  itemIdx.forEach(azIdx => {
+    const cl = gotFir.subarray(azIdx * 512, azIdx * 512 + 256);
+    const cr = gotFir.subarray(azIdx * 512 + 256, azIdx * 512 + 512);
+    for (const seg of refPair(azIdx, cl, cr)) for (const v of seg) refPeak = Math.max(refPeak, Math.abs(v));
+  });
+  const peakRel = Math.abs(peak - refPeak) / refPeak;
+  console.log(`${peakRel < 1e-3 ? "PASS" : "FAIL"} session post_peak_items: wasm ${peak} ref ${refPeak} relDiff ${peakRel.toExponential(2)}`);
+  if (peakRel >= 1e-3) failures++;
+
+  // compute_pairs
+  const meta = new Float32Array([12, 30, 1, 1.0, 12, 90, 1, 0.5]);
+  const MA = allocWrite(Float32Array, meta);
+  const PO = allocOut(Float32Array, 2 * 2 * crop);
+  ex.compute_pairs(MA.ptr, 2, 0.37, PO.ptr, crop);
+  const gotPairs = PO.read().slice(); free(MA); free(PO);
+  const refPairs = [];
+  itemIdx.forEach((azIdx, it) => {
+    const cl = gotFir.subarray(azIdx * 512, azIdx * 512 + 256);
+    const cr = gotFir.subarray(azIdx * 512 + 256, azIdx * 512 + 512);
+    const pair = refPair(azIdx, cl, cr);
+    const g = 0.37 * [1.0, 0.5][it];
+    refPairs.push(...pair.map(seg => seg.map(v => v * g)));
+  });
+  const refPairsFlat = new Float64Array(refPairs.flatMap(a => [...a]));
+  check("session compute_pairs", gotPairs, refPairsFlat, -85);
+
+  // gaussian chunk via resident smooth
+  const smData = new Float32Array(4096); for (let i = 0; i < smData.length; i++) smData[i] = Math.sin(i * 0.02) + rnd() * 0.1;
+  const SMA = allocWrite(Float32Array, smData);
+  ex.set_smooth(SMA.ptr, smData.length); free(SMA);
+  const sigmaS = 11.3;
+  const { kernel: kernS } = gaussianKernelExtRef(Float64Array.from(smData), sigmaS);
+  const KS = allocWrite(Float32Array, Float32Array.from(kernS));
+  const GO = allocOut(Float32Array, 512);
+  ex.gaussian_chunk(KS.ptr, kernS.length, 1000, 1512, GO.ptr);
+  const gotSm = GO.read().slice(); free(KS); free(GO);
+  const refSm = gaussianSmoothRef(Float64Array.from(smData), sigmaS).subarray(1000, 1512);
+  check("session gaussian_chunk", gotSm, refSm, -90);
+
+  // CTF reference dB sums (sparse-adjustment reference matrix)
+  {
+    const nDirs = 12, nChC = 2, nSampC = 256;
+    const refData = new Float32Array(nDirs * nChC * nSampC);
+    for (let i = 0; i < refData.length; i++) refData[i] = rnd() * Math.exp(-(i % nSampC) / 40);
+    const RA = allocWrite(Float32Array, refData);
+    ex.set_ctf_ref(RA.ptr, refData.length, nChC, nSampC);
+    free(RA);
+    const dirsC = new Int32Array([1, 5, 9]);
+    const DA = allocWrite(Int32Array, dirsC);
+    const CO = allocOut(Float32Array, 32769);
+    ex.ctf_db_sum_dirs(DA.ptr, dirsC.length, CO.ptr);
+    const gotC = CO.read().slice(); free(DA); free(CO);
+    const refSum = new Float64Array(32769);
+    for (const d of dirsC) for (let ch = 0; ch < nChC; ch++) {
+      const seg = Float64Array.from(refData.subarray((d * nChC + ch) * nSampC, (d * nChC + ch) * nSampC + nSampC));
+      const mag = rfftMagRef(seg, 65536);
+      for (let b = 0; b < 32769; b++) refSum[b] += 20 * Math.log10(Math.max(mag[b], 1e-12));
+    }
+    check("session ctf_db_sum_dirs", gotC, refSum, -80);
+  }
+
+  // df_calib_range partial tile (ei=12, az 10..20) vs JS oracle (no divide)
+  {
+    const RO = allocOut(Float32Array, 32769);
+    ex.df_calib_range(12, 10, 20, RO.ptr);
+    const gotR = RO.read().slice(); free(RO);
+    const refPart = new Float64Array(32769);
+    for (let az = 10; az < 20; az++) for (let ear = 0; ear < 2; ear++) {
+      const seg = refAfterFir.subarray((az * 2 + ear) * 256, (az * 2 + ear) * 256 + 256);
+      const sig = new Float64Array(65536); sig.set(seg);
+      for (let i = 0; i < sig.length; i++) sig[i] *= 0.5;
+      const mag = rfftMagRef(sig, 65536);
+      for (let b = 0; b < 32769; b++) refPart[b] += 20 * Math.log10(Math.max(mag[b], 1e-12));
+    }
+    check("session df_calib_range tile", gotR, refPart, -80);
+  }
+
+  // Sharded SOFA init: positions -> nearest_rows -> subset upload must
+  // reproduce the full-upload grid for ei=12 exactly.
+  {
+    ex.init();
+    const P2 = allocWrite(Float32Array, positions);
+    const S2 = allocWrite(Float64Array, identSos);
+    ex.sofa_init_positions(fs, nMeas, 2, irLen, P2.ptr, positions.length, Math.min(256, irLen), S2.ptr, 1, 0, 0, 0);
+    free(P2); free(S2);
+    const NR = allocOut(Int32Array, 72);
+    ex.sofa_nearest_rows(E.ptr, 1, NR.ptr);
+    const near2 = NR.read(Int32Array).slice(); free(NR);
+    let nearOk2 = true;
+    for (let az = 0; az < 72; az++) if (near2[az] !== refNearest[az]) nearOk2 = false;
+    console.log(`${nearOk2 ? "PASS" : "FAIL"} sharded sofa_nearest_rows ei=12`);
+    if (!nearOk2) failures++;
+    const uniq = [...new Set(near2)].sort((a, b) => a - b);
+    const remap = Int32Array.from(uniq);
+    const subset = new Float32Array(uniq.length * 2 * irLen);
+    uniq.forEach((gidx, li) => {
+      for (let c = 0; c < 2; c++) {
+        const base = (gidx * 2 + c) * irLen;
+        subset.set(irFlat.subarray(base, base + irLen), (li * 2 + c) * irLen);
+      }
+    });
+    const SA = allocWrite(Float32Array, subset);
+    const RA = allocWrite(Int32Array, remap);
+    ex.sofa_set_ir_subset(SA.ptr, subset.length, RA.ptr, remap.length);
+    free(SA); free(RA);
+    const N2 = allocOut(Int32Array, 72);
+    ex.build_rows(E.ptr, 1, N2.ptr);
+    free(N2);
+    const C3 = allocOut(Float32Array, 72 * 512);
+    ex.collect_rows(E.ptr, 1, C3.ptr);
+    const gotGrid = C3.read().slice(); free(C3);
+    check("sharded build_rows grid (ei=12)", gotGrid, refFlat, -120);
+    console.log(`  sharded subset: ${uniq.length}/${nMeas} measurements retained`);
+  }
+  free(E);
+}
+
+console.log(failures ? `\n${failures} FAILURE(S)` : "\nall ash-core gates passed");
+process.exit(failures ? 1 : 0);

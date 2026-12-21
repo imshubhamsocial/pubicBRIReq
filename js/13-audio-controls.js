@@ -39,6 +39,11 @@
       if (idx < 0 || idx >= audioEngine.tracks.length) return;
       const wasPlaying = autoPlayIfWasPlaying && !audioEl.paused && !audioEl.ended;
       audioEngine.activeTrackIdx = idx;
+      // Release cached decodes of non-active tracks: AudioBuffer backing
+      // stores are native memory (invisible to JS-heap accounting) and
+      // each is ~0.4 MB/s of stereo audio retained forever otherwise.
+      // Non-active tracks re-decode on demand (getDecodedTrackBuffer).
+      audioEngine.tracks.forEach((t, i) => { if (i !== idx) t.decodedBuffer = null; });
       const track = audioEngine.tracks[idx];
       audioEngine.objectUrl = track.url;
       audioEl.src = track.url;

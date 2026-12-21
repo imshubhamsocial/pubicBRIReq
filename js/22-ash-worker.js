@@ -1,8 +1,11 @@
 /**
- * ASH synthesis worker. Imports the exact same classic scripts the page
- * loads (02/03/14/16a/16) so every DSP kernel here is the identical code
- * path as the main-thread fallback — results are bit-identical by
- * construction. The worker only ever receives plain typed-array data and
+ * ASH synthesis worker. All DSP kernels run in the ash-core WASM core
+ * (native/ash-core, vendor/ash-core, ABI 1) — there is intentionally NO
+ * JS fallback in the worker: if the core cannot load or a task fails, the
+ * error propagates and the page session fails (js/23). The imported page
+ * scripts (02/03/14/16a/16) supply only staging/design helpers reused by
+ * the glue (SOS/Kaiser design, EffeTune IR prep, auditory window, BS.1770
+ * coefficients). The worker only ever receives plain typed-array data and
  * task indices; all DOM/fetch/AudioContext work stays on the main thread.
  * Tasks are partitioned by grid elevation so per-elevation reductions keep
  * the main thread's accumulation order.
@@ -17,413 +20,591 @@ importScripts(
   `16-ash-toolset.js${_ashWorkerSfx}`
 );
 
+// JS-side staging retained by the glue (the DSP state itself lives in the
+// WASM core): smoothing input for kernel design, CTF reference metadata.
 const ashW = {
-  sofa: null,
-  dirFix: null,
-  lpSosShift: null,
-  populateSamples: 0,
-  rows: new Map(), // elevIdx -> { cells: [{L,R} x72], nearest: [72] }
-  preparedByIdx: new Map(),
-  room: null, // { sectorChs, customRoomChs, flAzDeg, frAzDeg, nFft }
-  lf: null, // { subIr, hpSos, fbFiltering, invAvgB, subActive }
-  eq: null, // { plan, cropSamples, legacyBiquads }
-  smoothData: null // Float64Array staged for gaussianSmoothChunk tasks
+  smoothData: null,
+  ctfRef: null // {values,nCh,nSamp} staged by setCtfRef tasks
 };
 
 function ashWReset() {
-  ashW.sofa = null;
-  ashW.dirFix = null;
-  ashW.lpSosShift = null;
-  ashW.populateSamples = 0;
-  ashW.rows = new Map();
-  ashW.preparedByIdx = new Map();
-  ashW.room = null;
-  ashW.lf = null;
-  ashW.eq = null;
   ashW.smoothData = null;
+  ashW.ctfRef = null;
 }
 
-function ashWPrepareIdx(idx) {
-  let prep = ashW.preparedByIdx.get(idx);
-  if (prep) return prep;
-  const src = ashW.sofa;
-  const prepChans = [];
-  for (let c = 0; c < 2; c++) {
-    const recIdx = Math.min(c, src.nReceivers - 1);
-    const raw = new Float64Array(src.irLen);
-    const base = (idx * src.nReceivers + recIdx) * src.irLen;
-    for (let i = 0; i < src.irLen; i++) raw[i] = Number(src.irFlat[base + i]) || 0;
-    prepChans.push(src.fs !== 44100 ? resamplePolyAsh(raw, src.fs, 44100) : raw);
-  }
-  const lpChans = prepChans.map((ch) => sosFilterAsh(ch, ashW.lpSosShift));
-  let earliest = Infinity;
-  for (const arr of lpChans) {
-    let bi = 0;
-    for (let i = 1; i < arr.length; i++) if (arr[i] > arr[bi]) bi = i;
-    if (bi < earliest) earliest = bi;
-  }
-  const prepTargetIdx = Math.min(58, Math.min(prepChans[0].length, prepChans[1].length) - 1);
-  prep = { chans: prepChans, shift: prepTargetIdx - earliest };
-  ashW.preparedByIdx.set(idx, prep);
-  return prep;
+// =========================================================================
+// ASH WASM core (native/ash-core, vendor/ash-core, ABI 1) — the only
+// engine in this worker. One single-threaded instance per worker
+// (parallelism stays in the js/23 pool); any load/task failure errors
+// the task so js/23 fails the session and generation aborts.
+// =========================================================================
+const ashWasmState = { ex: null, ready: null, failed: false };
+const ashWR = { present: new Set(), roomNfft: 0 };
+const _ashRsTapsCache = new Map();
+
+function ashDetectSimd() {
+  try {
+    return WebAssembly.validate(new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+      0x03, 0x02, 0x01, 0x00,
+      0x0a, 0x16, 0x01, 0x14, 0x00, 0xfd, 0x0c,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x0b
+    ]));
+  } catch (_) { return false; }
 }
 
-function ashWBuildRows(elevIndices, progress) {
-  const src = ashW.sofa;
-  const positions = src.sourcePositions;
-  let doneCells = 0;
-  const totalCells = Math.max(1, elevIndices.length * ASH_GRID_AZIMS.length);
-  for (const ei of elevIndices) {
-    const cells = ASH_GRID_AZIMS.map(() => ({ L: new Float64Array(ASH_TOTAL_SAMPLES_HRIR), R: new Float64Array(ASH_TOTAL_SAMPLES_HRIR) }));
-    const nearest = [];
-    for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
-      const idx = sofaFindNearestDirectionAsh(positions, src.nMeasurements, ASH_GRID_AZIMS[a], ASH_GRID_ELEVS[ei], ashW.dirFix);
-      nearest.push(idx);
-      const prep = ashWPrepareIdx(idx);
-      const chans = prep.chans;
-      const shift = prep.shift;
-      const copyN = Math.min(ashW.populateSamples, chans[0].length, ASH_TOTAL_SAMPLES_HRIR);
-      const cell = cells[a];
-      const dsts = [cell.L, cell.R];
-      for (let c = 0; c < 2; c++) {
-        for (let i = 0; i < copyN; i++) {
-          const sIdx = i - shift;
-          dsts[c][i] = sIdx >= 0 && sIdx < chans[c].length ? chans[c][sIdx] : 0;
-        }
+function ashInitWasm() {
+  if (ashWasmState.ex) return Promise.resolve(ashWasmState.ex);
+  if (ashWasmState.failed) return Promise.resolve(null);
+  if (!ashWasmState.ready) {
+    ashWasmState.ready = (async () => {
+      try {
+        const file = ashDetectSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
+        const url = new URL(`../vendor/ash-core/${file}`, self.location.href).href;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
+        const bytes = await res.arrayBuffer();
+        const { instance } = await WebAssembly.instantiate(bytes, {});
+        const ex = instance.exports;
+        if (!ex || typeof ex.abi_version !== "function" || ex.abi_version() !== 2) throw new Error("ash-core ABI mismatch (want 2)");
+        ex.init();
+        ashWasmState.ex = ex;
+        return ex;
+      } catch (err) {
+        ashWasmState.failed = true;
+        ashWasmState.ex = null;
+        try { console.warn("ash-core WASM unavailable:", err); } catch (_) {}
+        return null;
       }
-      doneCells++;
-      if (doneCells % 12 === 0) progress(doneCells / totalCells, "Stage 1/6: Building HRIR grid (nearest-direction mapping)...");
+    })();
+  }
+  return ashWasmState.ready;
+}
+
+function awAlloc(ex, Type, arr) {
+  const ptr = ex.alloc_bytes(arr.byteLength);
+  new Type(ex.memory.buffer, ptr, arr.length).set(arr);
+  return { ptr, bytes: arr.byteLength, read: (T = Type, n = arr.length) => new T(ex.memory.buffer, ptr, n) };
+}
+function awOut(ex, Type, n) {
+  const ptr = ex.alloc_bytes(n * Type.BYTES_PER_ELEMENT);
+  return { ptr, bytes: n * Type.BYTES_PER_ELEMENT, read: (T = Type) => new T(ex.memory.buffer, ptr, n) };
+}
+function awFree(ex, a) { if (a) { try { ex.free_bytes(a.ptr, a.bytes); } catch (_) {} } }
+function awPackFlat(ex, channelArrays, eachLen) {
+  if (!channelArrays || !channelArrays.length) return null;
+  const a = awOut(ex, Float32Array, channelArrays.length * eachLen);
+  const v = a.read();
+  channelArrays.forEach((ch, i) => v.set(ch.subarray ? ch.subarray(0, Math.min(ch.length, eachLen)) : ch, i * eachLen));
+  return a;
+}
+function ashFlattenSos(sections) {
+  const flat = new Float64Array((sections || []).length * 5);
+  (sections || []).forEach((s, i) => { flat[i * 5] = s.b0; flat[i * 5 + 1] = s.b1; flat[i * 5 + 2] = s.b2; flat[i * 5 + 3] = s.a1; flat[i * 5 + 4] = s.a2; });
+  return flat;
+}
+function ashFixKindOf(fix) {
+  if (fix == null) return [0, 0, 0];
+  if (typeof fix === "string") {
+    const map = { flip_azimuth: 1, front_back: 2, left_start: 3, right_start: 4, invert_elevation: 5, back_cw_start: 6 };
+    return [map[fix] || 0, 0, 0];
+  }
+  if (fix.kind === "offset") return [7, fix.az || 0, 0];
+  if (fix.kind === "elevation_offset") return [8, 0, fix.el || 0];
+  return [0, 0, 0];
+}
+function ashSortedPresent() { return [...ashWR.present].sort((a, b) => a - b); }
+
+// Telemetry half of js/03 computeBrirSpectraData (verbatim arithmetic),
+// with spectra supplied by the WASM core.
+function ashWTelemetry(rawChs, idxLL, idxRR, spectra, fs, freqGridArr, nFft) {
+  const L = rawChs[0].length;
+  const findPeakSample = (arr) => { let maxV = 0, maxI = 0; for (let i = 0; i < arr.length; i++) { const a = Math.abs(arr[i]); if (a > maxV) { maxV = a; maxI = i; } } return maxI; };
+  const peakLL = findPeakSample(rawChs[idxLL]);
+  const peakRR = findPeakSample(rawChs[idxRR]);
+  const itdMs = ((peakRR - peakLL) / fs) * 1000.0;
+  const calcC50 = (arr) => {
+    const split = Math.min(arr.length, Math.round(0.050 * fs));
+    let eEarly = 0, eLate = 0;
+    for (let i = 0; i < arr.length; i++) { const sq = arr[i] * arr[i]; if (i < split) eEarly += sq; else eLate += sq; }
+    return eLate > 1e-24 ? 10.0 * Math.log10(Math.max(1e-24, eEarly) / eLate) : 40.0;
+  };
+  const c50L = calcC50(rawChs[idxLL]);
+  const c50R = calcC50(rawChs[idxRR]);
+  const ll = rawChs[idxLL];
+  let totE = 0;
+  for (let i = 0; i < ll.length; i++) totE += ll[i] * ll[i];
+  let remE = totE;
+  let idxM5 = -1, idxM25 = -1;
+  for (let i = 0; i < ll.length; i++) {
+    remE -= ll[i] * ll[i];
+    const db = 10.0 * Math.log10(Math.max(1e-30, remE) / Math.max(1e-30, totE));
+    if (idxM5 < 0 && db <= -5.0) idxM5 = i;
+    if (idxM25 < 0 && db <= -25.0) { idxM25 = i; break; }
+  }
+  const rt60Ms = idxM5 >= 0 && idxM25 > idxM5 ? ((idxM25 - idxM5) / fs) * 3.0 * 1000.0 : (L / fs) * 1000.0;
+  let eL1k = 0, eR1k = 0, cnt1k = 0;
+  for (let i = 0; i < freqGridArr.length; i++) {
+    if (freqGridArr[i] >= 891.0 && freqGridArr[i] <= 1122.0) {
+      eL1k += spectra[0].magSq[i] + spectra[2].magSq[i];
+      eR1k += spectra[3].magSq[i] + spectra[1].magSq[i];
+      cnt1k++;
     }
-    ashW.rows.set(ei, { cells, nearest });
   }
-  progress(1, "Stage 1/6: Building HRIR grid (nearest-direction mapping)...");
-  const flat = new Float64Array(elevIndices.length * ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR);
-  const nearestAll = new Int32Array(elevIndices.length * ASH_GRID_AZIMS.length);
-  elevIndices.forEach((ei, k) => {
-    const row = ashW.rows.get(ei);
-    nearestAll.set(row.nearest, k * ASH_GRID_AZIMS.length);
-    row.cells.forEach((cell, a) => {
-      const base = (((k * ASH_GRID_AZIMS.length) + a) * 2) * ASH_TOTAL_SAMPLES_HRIR;
-      flat.set(cell.L, base);
-      flat.set(cell.R, base + ASH_TOTAL_SAMPLES_HRIR);
-    });
-  });
-  return { flat, nearestAll, transfer: [flat.buffer, nearestAll.buffer] };
+  const gain1kDb = 10.0 * Math.log10(Math.max(1e-24, (eL1k + eR1k) / Math.max(1, 2 * cnt1k)));
+  const ild1kDb = 10.0 * Math.log10(Math.max(1e-24, eR1k) / Math.max(1e-24, eL1k));
+  return { itdMs, ild1kDb, c50L, c50R, gain1kDb, binRes: fs / nFft, rt60Ms };
 }
 
-function ashWSortedEis() {
-  return [...ashW.rows.keys()].sort((x, y) => x - y);
-}
-
-// Writes the raw (pre-LF) pair into caller-owned buffers (zero-filled
-// first): identical values to allocating fresh arrays per direction.
-function ashWBuildSigPairInto(cellL, cellR, azDeg, sigL, sigR) {
-  const nFft = ashW.room.nFft;
-  sigL.fill(0); sigR.fill(0);
-  sigL.set(cellL);
-  sigR.set(cellR);
-  if (ashW.room.sectorChs) {
-    const sec = ashW.room.sectorChs[ashRoomSectorIdx(azDeg, ashW.room.sectorChs.length)];
-    const sL = sec[0], sR = sec[1];
-    for (let i = 0; i < nFft; i++) { sigL[i] += sL[i]; sigR[i] += sR[i]; }
-  }
-  const cp = ashWCustomPairForAz(azDeg);
-  if (cp) for (let i = 0; i < nFft; i++) { sigL[i] += cp[0][i]; sigR[i] += cp[1][i]; }
-}
-
-function ashWRawDirBrirInto(row, azDeg, sigL, sigR) {
-  const aIdx = Math.trunc(azDeg / 5);
-  const cell = row.cells[aIdx];
-  ashWBuildSigPairInto(cell.L, cell.R, azDeg, sigL, sigR);
-}
-
-function ashWPostPeakPair(pair) {
-  let peak = 0;
-  for (let ear = 0; ear < 2; ear++) {
-    let sig = pair[ear];
-    if (ashW.lf.invAvgB !== 1) for (let i = 0; i < sig.length; i++) sig[i] *= ashW.lf.invAvgB;
-    if (ashW.lf.subActive) sig = ashWApplyLfStage(sig, ear);
-    const conv = convolveFftPlanned(sig.subarray(0, ashW.eq.cropSamples), ashW.eq.plan);
-    const lim = Math.min(ashW.eq.cropSamples, conv.length);
-    const seg = ashWApplyLegacyEq(Float64Array.from(conv.subarray(0, lim)), ashW.eq.legacyBiquads);
-    for (let i = 0; i < seg.length; i++) {
-      const a = Math.abs(seg[i]);
-      if (a > peak) peak = a;
-    }
-  }
-  return peak;
-}
-
-function ashWCustomPairForAz(azDeg) {
-  if (!ashW.room.customRoomChs) return null;
-  const circDistDeg = (a, b) => { const x = Math.abs((((a - b) % 360) + 360) % 360); return Math.min(x, 360 - x); };
-  return circDistDeg(azDeg, ashW.room.flAzDeg) <= circDistDeg(azDeg, ashW.room.frAzDeg)
-    ? [ashW.room.customRoomChs[0], ashW.room.customRoomChs[1]]
-    : [ashW.room.customRoomChs[2], ashW.room.customRoomChs[3]];
-}
-
-function ashWApplyLfStage(sig, ear) {
-  let out = ashW.lf.fbFiltering ? sosFiltfiltAsh(sig, ashW.lf.hpSos) : sosFilterAsh(sig, ashW.lf.hpSos);
-  const subEar = ashW.lf.subIr[ear];
-  for (let i = 0; i < Math.min(out.length, subEar.length); i++) out[i] += subEar[i];
-  return out;
-}
-
-function ashWApplyLegacyEq(data, biquads) {
-  if (!biquads.length) return data;
-  const tmp = new Float32Array(data.length);
-  let cur = data;
-  for (const bq of biquads) {
-    applyBiquadBuffer(cur, tmp, bq);
-    cur = Float64Array.from(tmp);
-  }
-  return cur;
-}
-
-async function ashWHandle(m, progress) {
+async function ashWHandleWasm(m, progress) {
+  const ex = ashWasmState.ex;
+  const DF_HALF_W = 32769;
   switch (m.type) {
-    case "initSofa": {
+    case "ping": return {};
+    case "reset": {
+      try { ex.init(); } catch (_) {}
+      ashWR.present.clear();
       ashWReset();
-      ashW.sofa = m.sofa;
-      ashW.dirFix = ashDirFixFromUi(m.dirFixUi);
-      ashW.lpSosShift = designButterworthSosAsh(10000, 44100, 8, "lp");
-      ashW.populateSamples = Math.min(ASH_TOTAL_SAMPLES_HRIR, ashW.sofa.irLen);
-      if (ashW.sofa.fs !== 44100) ashW.populateSamples = roundHalfEven((ashW.populateSamples * 44100) / ashW.sofa.fs);
       return {};
     }
-    case "buildRows":
-      return ashWBuildRows(m.elevIndices, progress);
-    case "collectRows": {
-      const eis = ashWSortedEis();
-      const flat = new Float64Array(eis.length * ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR);
-      eis.forEach((ei, k) => {
-        const row = ashW.rows.get(ei);
-        row.cells.forEach((cell, a) => {
-          const base = (((k * ASH_GRID_AZIMS.length) + a) * 2) * ASH_TOTAL_SAMPLES_HRIR;
-          flat.set(cell.L, base);
-          flat.set(cell.R, base + ASH_TOTAL_SAMPLES_HRIR);
-        });
+    // Legacy full-upload init, retained ONLY as a compat path for stale
+    // cached workers (e.g. a service worker serving a previous js/22):
+    // the pool falls back to this when initSofaPositions is unknown.
+    case "initSofa": {
+      ex.init();
+      ashWR.present.clear();
+      const sofa = m.sofa;
+      const lpSos = designButterworthSosAsh(10000, 44100, 8, "lp");
+      let populateSamples = Math.min(ASH_TOTAL_SAMPLES_HRIR, sofa.irLen);
+      if (sofa.fs !== 44100) populateSamples = roundHalfEven((populateSamples * 44100) / sofa.fs);
+      const [fixKind, fixA, fixB] = ashFixKindOf(ashDirFixFromUi(m.dirFixUi));
+      const irA = awAlloc(ex, Float32Array, sofa.irFlat);
+      const posA = awAlloc(ex, Float32Array, sofa.sourcePositions);
+      const lpA = awAlloc(ex, Float64Array, ashFlattenSos(lpSos));
+      try {
+        ex.sofa_init(sofa.fs, sofa.nMeasurements, sofa.nReceivers, sofa.irLen,
+          irA.ptr, sofa.irFlat.length, posA.ptr, sofa.sourcePositions.length,
+          populateSamples, lpA.ptr, lpSos.length, fixKind, fixA, fixB);
+        if (sofa.fs !== 44100) {
+          let up = Math.round(44100), down = Math.round(sofa.fs);
+          const g = gcdAsh(up, down);
+          up = Math.trunc(up / g); down = Math.trunc(down / g);
+          const maxRate = Math.max(up, down);
+          const halfLen = 10 * maxRate;
+          const key = `${up}/${down}`;
+          if (!_ashRsTapsCache.has(key)) {
+            const h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
+            for (let i = 0; i < h.length; i++) h[i] *= up;
+            _ashRsTapsCache.set(key, h);
+          }
+          const taps = _ashRsTapsCache.get(key);
+          const tA = awAlloc(ex, Float32Array, taps);
+          try { ex.set_resample_taps(tA.ptr, taps.length, up, down, halfLen); } finally { awFree(ex, tA); }
+        }
+      } finally { awFree(ex, irA); awFree(ex, posA); awFree(ex, lpA); }
+      return {};
+    }
+    case "initSofaPositions": {
+      ex.init();
+      ashWR.present.clear();
+      const sofa = m.sofa;
+      const lpSos = designButterworthSosAsh(10000, 44100, 8, "lp");
+      let populateSamples = Math.min(ASH_TOTAL_SAMPLES_HRIR, sofa.irLen);
+      if (sofa.fs !== 44100) populateSamples = roundHalfEven((populateSamples * 44100) / sofa.fs);
+      const [fixKind, fixA, fixB] = ashFixKindOf(ashDirFixFromUi(m.dirFixUi));
+      const posA = awAlloc(ex, Float32Array, sofa.sourcePositions);
+      const lpA = awAlloc(ex, Float64Array, ashFlattenSos(lpSos));
+      try {
+        ex.sofa_init_positions(sofa.fs, sofa.nMeasurements, sofa.nReceivers, sofa.irLen,
+          posA.ptr, sofa.sourcePositions.length,
+          populateSamples, lpA.ptr, lpSos.length, fixKind, fixA, fixB);
+        if (sofa.fs !== 44100) {
+          let up = Math.round(44100), down = Math.round(sofa.fs);
+          const g = gcdAsh(up, down);
+          up = Math.trunc(up / g); down = Math.trunc(down / g);
+          const maxRate = Math.max(up, down);
+          const halfLen = 10 * maxRate;
+          const key = `${up}/${down}`;
+          if (!_ashRsTapsCache.has(key)) {
+            const h = firwinKaiserLowpassAsh(2 * halfLen + 1, 1 / maxRate, 5.0);
+            for (let i = 0; i < h.length; i++) h[i] *= up;
+            _ashRsTapsCache.set(key, h);
+          }
+          const taps = _ashRsTapsCache.get(key);
+          const tA = awAlloc(ex, Float32Array, taps);
+          try { ex.set_resample_taps(tA.ptr, taps.length, up, down, halfLen); } finally { awFree(ex, tA); }
+        }
+      } finally { awFree(ex, posA); awFree(ex, lpA); }
+      return {};
+    }
+    case "sofaNearestRows": {
+      const eis = m.elevIndices;
+      const eA = awAlloc(ex, Int32Array, Int32Array.from(eis));
+      const oA = awOut(ex, Int32Array, eis.length * ASH_GRID_AZIMS.length);
+      ex.sofa_nearest_rows(eA.ptr, eis.length, oA.ptr);
+      const nearestAll = oA.read().slice();
+      awFree(ex, eA); awFree(ex, oA);
+      return { nearestAll, transfer: [nearestAll.buffer] };
+    }
+    case "setSofaIrSubset": {
+      const irA = awAlloc(ex, Float32Array, m.irFlat);
+      const rA = awAlloc(ex, Int32Array, m.remap);
+      try { ex.sofa_set_ir_subset(irA.ptr, m.irFlat.length, rA.ptr, m.remap.length); }
+      finally { awFree(ex, irA); awFree(ex, rA); }
+      return {};
+    }
+    case "buildRows": {
+      const eis = m.elevIndices;
+      const nearestAll = new Int32Array(eis.length * ASH_GRID_AZIMS.length);
+      eis.forEach((ei, k) => ashWR.present.add(ei));
+      eis.forEach((ei, pos) => {
+        const eA = awAlloc(ex, Int32Array, [ei]);
+        const nA = awOut(ex, Int32Array, ASH_GRID_AZIMS.length);
+        ex.build_rows(eA.ptr, 1, nA.ptr);
+        nearestAll.set(nA.read(), pos * ASH_GRID_AZIMS.length);
+        awFree(ex, eA); awFree(ex, nA);
+        progress((pos + 1) / Math.max(1, eis.length), "Stage 1/6: Building HRIR grid (nearest-direction mapping)...");
       });
+      const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+      const eA = awAlloc(ex, Int32Array, Int32Array.from(eis));
+      const oA = awOut(ex, Float32Array, eis.length * per);
+      ex.collect_rows(eA.ptr, eis.length, oA.ptr);
+      const flat = Float64Array.from(oA.read());
+      awFree(ex, eA); awFree(ex, oA);
+      return { flat, nearestAll, transfer: [flat.buffer, nearestAll.buffer] };
+    }
+    case "collectRows": {
+      const eis = ashSortedPresent();
+      const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
+      const eA = awAlloc(ex, Int32Array, Int32Array.from(eis));
+      const oA = awOut(ex, Float32Array, eis.length * per);
+      ex.collect_rows(eA.ptr, eis.length, oA.ptr);
+      const flat = oA.read().slice();
+      awFree(ex, eA); awFree(ex, oA);
       return { eis, flat, transfer: [flat.buffer] };
     }
-    case "scaleRows": {
-      for (const ei of ashWSortedEis()) {
-        for (const cell of ashW.rows.get(ei).cells) {
-          for (const arr of [cell.L, cell.R]) for (let i = 0; i < arr.length; i++) arr[i] *= m.factor;
-        }
-      }
-      return {};
-    }
-    case "forceSymmetry": {
-      const totalAz = 72;
-      const mirrorLeft = m.mode === "Mirror Left";
-      for (const ei of ashWSortedEis()) {
-        const cells = ashW.rows.get(ei).cells;
-        for (let azim = 0; azim < totalAz; azim++) {
-          const active = mirrorLeft ? azim <= Math.trunc(totalAz / 2) : (azim >= Math.trunc(totalAz / 2) || azim === 0);
-          if (!active) continue;
-          let azMirror = totalAz - azim;
-          if (azMirror === totalAz) azMirror = 0;
-          for (let chan = 0; chan < 2; chan++) {
-            const srcKey = chan === 0 ? "R" : "L";
-            const dstKey = chan === 0 ? "L" : "R";
-            cells[azim][dstKey] = new Float64Array(cells[azMirror][srcKey]);
-          }
-        }
-      }
-      return {};
-    }
+    case "scaleRows": ex.scale_rows(m.factor); return {};
+    case "forceSymmetry": ex.force_symmetry(m.mode === "Mirror Left" ? 1 : 0); return {};
+    case "roundRows": return {}; // grid is native f32 in the core
     case "dfEqRows": {
-      const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
-      const eis = ashWSortedEis();
-      const avgs = [];
-      const transfer = [];
-      const magBuf = new Float64Array(dfHalf);
+      const eis = ashSortedPresent();
+      const avgs = []; const transfer = [];
       eis.forEach((ei, k) => {
-        const row = ashW.rows.get(ei);
-        const sumDb = new Float64Array(dfHalf);
-        let count = 0;
-        for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
-          for (const key of ["L", "R"]) {
-            const mag = rfftMagnitudeIntoAsh(row.cells[a][key], dfNf, magBuf);
-            for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
-            count++;
-          }
-        }
-        const elevAvg = new Float64Array(dfHalf);
-        if (count > 0) for (let b = 0; b < dfHalf; b++) elevAvg[b] = sumDb[b] / count;
-        avgs.push({ ei, avg: elevAvg });
-        transfer.push(elevAvg.buffer);
+        const eA = awAlloc(ex, Int32Array, [ei]);
+        const oA = awOut(ex, Float32Array, DF_HALF_W);
+        ex.df_eq_rows(eA.ptr, 1, oA.ptr);
+        const avg = Float64Array.from(oA.read());
+        awFree(ex, eA); awFree(ex, oA);
+        avgs.push({ ei, avg }); transfer.push(avg.buffer);
         progress((k + 1) / Math.max(1, eis.length), "Stage 2/6: HRIR diffuse-field EQ (averaging elevations)...");
       });
       return { avgs, transfer };
     }
     case "applyFir256": {
-      const fir256 = m.fir256;
-      const plan = convolveFftPlan(fir256, nextPowerOf2(ASH_TOTAL_SAMPLES_HRIR + fir256.length - 1));
-      const eis = ashWSortedEis();
-      eis.forEach((ei, k) => {
-        const row = ashW.rows.get(ei);
-        for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
-          for (const key of ["L", "R"]) {
-            const conv = convolveFftPlanned(row.cells[a][key], plan);
-            const out = new Float64Array(ASH_TOTAL_SAMPLES_HRIR);
-            out.set(conv.subarray(0, Math.min(ASH_TOTAL_SAMPLES_HRIR, conv.length)));
-            row.cells[a][key] = out;
-          }
-        }
-        progress((k + 1) / Math.max(1, eis.length), "Stage 2/6: HRIR diffuse-field EQ (applying)...");
+      const firA = awAlloc(ex, Float32Array, m.fir256);
+      const eis = ashSortedPresent();
+      eis.forEach((ei) => {
+        const eA = awAlloc(ex, Int32Array, [ei]);
+        ex.apply_fir256(firA.ptr, m.fir256.length, eA.ptr, 1);
+        awFree(ex, eA);
       });
+      awFree(ex, firA);
       return {};
     }
     case "applyLfSuppression": {
-      for (const ei of ashWSortedEis()) {
-        const row = ashW.rows.get(ei);
-        for (let a = 0; a < ASH_GRID_AZIMS.length; a++) {
-          for (const key of ["L", "R"]) {
-            row.cells[a][key] = applyButterworthAsh(row.cells[a][key], m.cutoffHz, 44100, 9, "hp", m.zeroPhase);
-          }
-        }
+      let sos = [], zp = 0;
+      if (m.cutoffHz >= 8) {
+        if (m.zeroPhase) { sos = designButterworthSosAsh(m.cutoffHz, 44100, Math.max(1, Math.floor(9 / 2)), "hp"); zp = 1; }
+        else sos = designButterworthSosAsh(m.cutoffHz, 44100, 9, "hp");
       }
+      const sA = awAlloc(ex, Float64Array, ashFlattenSos(sos));
+      ashSortedPresent().forEach((ei) => {
+        const eA = awAlloc(ex, Int32Array, [ei]);
+        ex.apply_lf_suppression(sA.ptr, sos.length, zp, eA.ptr, 1);
+        awFree(ex, eA);
+      });
+      awFree(ex, sA);
       return {};
     }
-    case "roundRows": {
-      for (const ei of ashWSortedEis()) {
-        for (const cell of ashW.rows.get(ei).cells) {
-          for (const key of ["L", "R"]) {
-            const arr = cell[key];
-            for (let i = 0; i < arr.length; i++) arr[i] = Math.fround(arr[i]);
-          }
-        }
-      }
+    case "setRoom": {
+      ashWR.roomNfft = m.nFft;
+      const secChs = m.sectorChs ? m.sectorChs.flat() : null;
+      const secA = secChs ? awPackFlat(ex, secChs, m.nFft) : null;
+      const custA = m.customRoomChs ? awPackFlat(ex, m.customRoomChs, m.nFft) : null;
+      try {
+        ex.set_room(secA ? secA.ptr : 0, m.sectorChs ? m.sectorChs.length : 0,
+          custA ? custA.ptr : 0, m.flAzDeg, m.frAzDeg, m.nFft);
+      } finally { awFree(ex, secA); awFree(ex, custA); }
       return {};
     }
-    case "setRoom":
-      ashW.room = { sectorChs: m.sectorChs, customRoomChs: m.customRoomChs, flAzDeg: m.flAzDeg, frAzDeg: m.frAzDeg, nFft: m.nFft };
+    case "setLf": {
+      const stride = ashWR.roomNfft || (m.subIr ? m.subIr[0].length : 0);
+      const subA = (m.subActive && m.subIr) ? awPackFlat(ex, m.subIr, stride) : null;
+      const hpA = awAlloc(ex, Float64Array, ashFlattenSos(m.hpSos));
+      try {
+        ex.set_lf(subA ? subA.ptr : 0, subA ? 2 * stride : 0, hpA.ptr, (m.hpSos || []).length,
+          m.fbFiltering ? 1 : 0, m.invAvgB, m.subActive ? 1 : 0);
+      } finally { awFree(ex, subA); awFree(ex, hpA); }
       return {};
-    case "setLf":
-      ashW.lf = { subIr: m.subIr, hpSos: m.hpSos, fbFiltering: m.fbFiltering, invAvgB: m.invAvgB, subActive: m.subActive };
-      return {};
+    }
     case "dfCalib": {
-      const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
-      const avgs = [];
-      const transfer = [];
-      const sigL = new Float64Array(ashW.room.nFft);
-      const sigR = new Float64Array(ashW.room.nFft);
-      const magBuf = new Float64Array(dfHalf);
+      const avgs = []; const transfer = [];
       m.elevDegs.forEach((elevDeg, k) => {
-        const row = ashW.rows.get(m.gridEis[k]);
-        const sumDb = new Float64Array(dfHalf);
-        let count = 0;
-        for (let az = 0; az < 360; az += 5) {
-          ashWRawDirBrirInto(row, az, sigL, sigR);
-          for (let ear = 0; ear < 2; ear++) {
-            let sig = ear === 0 ? sigL : sigR;
-            if (ashW.lf.invAvgB !== 1) for (let i = 0; i < sig.length; i++) sig[i] *= ashW.lf.invAvgB;
-            if (ashW.lf.subActive) sig = ashWApplyLfStage(sig, ear);
-            const mag = rfftMagnitudeIntoAsh(sig.subarray(0, Math.min(dfNf, sig.length)), dfNf, magBuf);
-            for (let b = 0; b < dfHalf; b++) sumDb[b] += 20.0 * Math.log10(Math.max(mag[b], 1e-12));
-            count++;
-          }
-        }
-        const elevAvg = new Float64Array(dfHalf);
-        if (count > 0) for (let b = 0; b < dfHalf; b++) elevAvg[b] = sumDb[b] / count;
-        avgs.push({ elevDeg, avg: elevAvg });
-        transfer.push(elevAvg.buffer);
+        const eA = awAlloc(ex, Int32Array, [m.gridEis[k]]);
+        const oA = awOut(ex, Float32Array, DF_HALF_W);
+        ex.df_calib(eA.ptr, 1, oA.ptr);
+        const avg = Float64Array.from(oA.read());
+        awFree(ex, eA); awFree(ex, oA);
+        avgs.push({ elevDeg, avg }); transfer.push(avg.buffer);
         progress((k + 1) / Math.max(1, m.elevDegs.length), `Stage 5/6: DF calibration elevation ${elevDeg}°...`);
       });
       return { avgs, transfer };
     }
-    case "setEq":
-      ashW.eq = {
-        plan: convolveFftPlan(m.eqFilter, nextPowerOf2(m.cropSamples + m.eqFilter.length - 1)),
-        cropSamples: m.cropSamples,
-        legacyBiquads: m.legacyBiquads || []
-      };
+    case "setEq": {
+      const eqA = awAlloc(ex, Float32Array, m.eqFilter);
+      const legacyFlat = new Float64Array((m.legacyBiquads || []).length * 5);
+      (m.legacyBiquads || []).forEach((bq, i) => { legacyFlat[i * 5] = bq.b0; legacyFlat[i * 5 + 1] = bq.b1; legacyFlat[i * 5 + 2] = bq.b2; legacyFlat[i * 5 + 3] = bq.a1; legacyFlat[i * 5 + 4] = bq.a2; });
+      const lgA = awAlloc(ex, Float64Array, legacyFlat);
+      try { ex.set_eq(eqA.ptr, m.eqFilter.length, m.cropSamples, lgA.ptr, legacyFlat.length); }
+      finally { awFree(ex, eqA); awFree(ex, lgA); }
       return {};
+    }
     case "postPeakBatch": {
       let peak = 0;
-      const sigL = new Float64Array(ashW.room.nFft);
-      const sigR = new Float64Array(ashW.room.nFft);
-      m.items.forEach((item, k) => {
-        ashWBuildSigPairInto(item.L, item.R, item.azDeg, sigL, sigR);
-        const p = ashWPostPeakPair([sigL, sigR]);
-        if (p > peak) peak = p;
-        progress((k + 1) / Math.max(1, m.items.length), "Stage 6/6: Computing export peak over post grid...");
-      });
+      const items = m.items;
+      for (let s = 0; s < items.length; s += 8) {
+        const chunk = items.slice(s, s + 8);
+        const dA = awOut(ex, Float32Array, chunk.length * (1 + 2 * ASH_TOTAL_SAMPLES_HRIR));
+        const v = dA.read();
+        chunk.forEach((item, i) => {
+          const base = i * (1 + 2 * ASH_TOTAL_SAMPLES_HRIR);
+          v[base] = item.azDeg;
+          v.set(item.L, base + 1);
+          v.set(item.R, base + 1 + ASH_TOTAL_SAMPLES_HRIR);
+        });
+        peak = Math.max(peak, ex.post_peak_items(dA.ptr, chunk.length));
+        awFree(ex, dA);
+        progress((s + chunk.length) / Math.max(1, items.length), "Stage 6/6: Computing export peak over post grid...");
+      }
       return { peak };
     }
     case "postPeak": {
       let peak = 0;
-      let done = 0;
       const totalDirs = Math.max(1, m.gridEis.length * m.postAzims.length);
-      const sigL = new Float64Array(ashW.room.nFft);
-      const sigR = new Float64Array(ashW.room.nFft);
+      let done = 0;
+      const per = ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR;
       m.gridEis.forEach((ei) => {
-        const row = ashW.rows.get(ei);
-        for (const azDeg of m.postAzims) {
-          ashWRawDirBrirInto(row, azDeg, sigL, sigR);
-          for (let ear = 0; ear < 2; ear++) {
-            let sig = ear === 0 ? sigL : sigR;
-            if (ashW.lf.invAvgB !== 1) for (let i = 0; i < sig.length; i++) sig[i] *= ashW.lf.invAvgB;
-            if (ashW.lf.subActive) sig = ashWApplyLfStage(sig, ear);
-            const conv = convolveFftPlanned(sig.subarray(0, ashW.eq.cropSamples), ashW.eq.plan);
-            const lim = Math.min(ashW.eq.cropSamples, conv.length);
-            const seg = ashWApplyLegacyEq(Float64Array.from(conv.subarray(0, lim)), ashW.eq.legacyBiquads);
-            for (let i = 0; i < seg.length; i++) {
-              const a = Math.abs(seg[i]);
-              if (a > peak) peak = a;
-            }
-          }
-          done++;
-          if (done % 12 === 0) progress(done / totalDirs, "Stage 6/6: Computing export peak over post grid...");
-        }
+        const eA = awAlloc(ex, Int32Array, [ei]);
+        const oA = awOut(ex, Float32Array, per);
+        ex.collect_rows(eA.ptr, 1, oA.ptr);
+        const row = oA.read().slice();
+        awFree(ex, eA); awFree(ex, oA);
+        const dA = awOut(ex, Float32Array, m.postAzims.length * (1 + 2 * ASH_TOTAL_SAMPLES_HRIR));
+        const v = dA.read();
+        m.postAzims.forEach((azDeg, i) => {
+          const base = i * (1 + 2 * ASH_TOTAL_SAMPLES_HRIR);
+          const aIdx = Math.trunc(azDeg / 5);
+          v[base] = azDeg;
+          v.set(row.subarray((aIdx * 2) * ASH_TOTAL_SAMPLES_HRIR, (aIdx * 2 + 1) * ASH_TOTAL_SAMPLES_HRIR), base + 1);
+          v.set(row.subarray((aIdx * 2 + 1) * ASH_TOTAL_SAMPLES_HRIR, (aIdx * 2 + 2) * ASH_TOTAL_SAMPLES_HRIR), base + 1 + ASH_TOTAL_SAMPLES_HRIR);
+        });
+        peak = Math.max(peak, ex.post_peak_items(dA.ptr, m.postAzims.length));
+        awFree(ex, dA);
+        done += m.postAzims.length;
+        progress(done / totalDirs, "Stage 6/6: Computing export peak over post grid...");
       });
-      progress(1, "Stage 6/6: Computing export peak over post grid...");
       return { peak };
     }
-    case "setSmoothData":
-      ashW.smoothData = m.data;
-      return {};
-    case "gaussianSmoothChunk": {
-      const out = new Float64Array(m.end - m.start);
-      gaussianSmooth1dReflectRange(ashW.smoothData, m.sigma, m.start, m.end, out);
-      return { segment: out, transfer: [out.buffer] };
+    case "computePairBatch": {
+      const items = m.items;
+      const crop = m.cropSamples;
+      if (!items.length) return { pairs: [], transfer: [] };
+      const metaA = awOut(ex, Float32Array, items.length * 4);
+      const mv = metaA.read();
+      items.forEach((item, i) => { mv[i * 4] = item.ei; mv[i * 4 + 1] = item.azDeg; mv[i * 4 + 2] = item.inPost ? 1 : 0; mv[i * 4 + 3] = item.pairGain; });
+      const oA = awOut(ex, Float32Array, items.length * 2 * crop);
+      ex.compute_pairs(metaA.ptr, items.length, m.exportScale, oA.ptr, crop);
+      const ov = oA.read();
+      const pairs = []; const transfer = [];
+      items.forEach((item, i) => {
+        let pair = [
+          ov.slice(i * 2 * crop, i * 2 * crop + crop),
+          ov.slice(i * 2 * crop + crop, i * 2 * crop + 2 * crop),
+        ];
+        if (m.exportFs && m.exportFs !== 44100) {
+          pair = pair.map((ch) => {
+            const rs = resampleSignalExactLenAsh(Float64Array.from(ch), 44100, m.exportFs);
+            return Float32Array.from(rs);
+          });
+        }
+        pairs.push(pair);
+        transfer.push(pair[0].buffer, pair[1].buffer);
+      });
+      awFree(ex, metaA); awFree(ex, oA);
+      return { pairs, transfer };
+    }
+    case "smoothGaussianOctave": {
+      const n = m.halfMag.length;
+      const dA = awAlloc(ex, Float64Array, m.halfMag);
+      const oA = awOut(ex, Float32Array, n);
+      try { ex.smooth_gaussian_octave(dA.ptr, n, m.fraction, oA.ptr); }
+      finally { awFree(ex, dA); }
+      const smoothed = Float64Array.from(oA.read());
+      awFree(ex, oA);
+      return { smoothed, transfer: [smoothed.buffer] };
+    }
+    case "levelSpectrumEnds": {
+      const n = m.halfMag.length;
+      const dA = awAlloc(ex, Float64Array, m.halfMag);
+      const oA = awOut(ex, Float32Array, n);
+      try { ex.level_spectrum_ends(dA.ptr, n, m.lowFreq, m.highFreq, m.nFft, m.fs, m.smoothWin, oA.ptr); }
+      finally { awFree(ex, dA); }
+      const leveled = Float64Array.from(oA.read());
+      awFree(ex, oA);
+      return { leveled, transfer: [leveled.buffer] };
+    }
+    case "buildMinPhaseFilter": {
+      const dA = awAlloc(ex, Float64Array, m.halfMag);
+      const oA = awOut(ex, Float32Array, m.truncateLen);
+      try { ex.build_min_phase_filter(dA.ptr, m.halfMag.length, m.nFft, m.truncateLen, m.mode === "simple" ? 1 : 0, oA.ptr, m.truncateLen); }
+      finally { awFree(ex, dA); }
+      const filter = Float64Array.from(oA.read());
+      awFree(ex, oA);
+      return { filter, transfer: [filter.buffer] };
+    }
+    case "rfftMagnitude": {
+      const dA = awAlloc(ex, Float32Array, m.data);
+      const oA = awOut(ex, Float32Array, (m.nFft >> 1) + 1);
+      try { ex.rfft_magnitude(dA.ptr, m.data.length, m.nFft, oA.ptr); }
+      finally { awFree(ex, dA); }
+      const magnitude = Float64Array.from(oA.read());
+      awFree(ex, oA);
+      return { magnitude, transfer: [magnitude.buffer] };
+    }
+    case "buildParametricEq": {
+      const dA = awAlloc(ex, Float64Array, m.halfMagInv);
+      const oA = awOut(ex, Float32Array, 8192);
+      let cost;
+      try { cost = ex.build_parametric_eq(dA.ptr, m.halfMagInv.length, m.lowHz, m.highHz, oA.ptr, 8192); }
+      finally { awFree(ex, dA); }
+      const impulse = Float64Array.from(oA.read());
+      awFree(ex, oA);
+      return { impulse, cost, transfer: [impulse.buffer] };
+    }
+    case "normalizeBandDbSum": {
+      const pA = awAlloc(ex, Float32Array, m.channels);
+      const oA = awOut(ex, Float64Array, 2);
+      try {
+        ex.normalize_band_db_sum(pA.ptr, m.channelCount, m.channelLen, m.segmentLen, m.nFft, m.fs, m.f0, m.f1, oA.ptr);
+      } finally { awFree(ex, pA); }
+      const vals = oA.read();
+      const sumDb = vals[0]; const count = vals[1];
+      awFree(ex, oA);
+      return { sumDb, count };
+    }
+    case "alignSubBrir": {
+      const lpSos = designButterworthSosAsh(m.fCrossover, 44100, Math.max(1, Math.trunc(m.orderVar / 2)), "lp");
+      const subA = awPackFlat(ex, m.subIr, m.nFft);
+      const brA = awAlloc(ex, Float32Array, m.brirSample);
+      const lpA = awAlloc(ex, Float64Array, ashFlattenSos(lpSos));
+      const oA = awOut(ex, Float32Array, 2 * m.nFft);
+      try {
+        ex.align_sub_brir(subA.ptr, brA.ptr, lpA.ptr, lpSos.length, m.fCrossover, m.nFft, oA.ptr);
+      } finally { awFree(ex, subA); awFree(ex, brA); awFree(ex, lpA); }
+      const ov = oA.read();
+      const subIr = [
+        Float64Array.from(ov.subarray(0, m.nFft)),
+        Float64Array.from(ov.subarray(m.nFft, 2 * m.nFft)),
+      ];
+      awFree(ex, oA);
+      return { subIr, transfer: [subIr[0].buffer, subIr[1].buffer] };
     }
     case "analyzeBrir": {
-      const data = computeBrirSpectraData({
-        rawChs: m.rawChs,
-        fs: m.fs,
-        channelOrder: m.channelOrder,
-        timeWindow: m.timeWindow,
-        irParams: m.irParams,
-        freqGridArr: m.freqGrid
-      });
-      const transfer = [];
-      for (const s of data.spectraList) transfer.push(s.re.buffer, s.im.buffer, s.magSq.buffer);
-      return {
-        spectraList: data.spectraList,
-        telemetry: data.telemetry,
-        nFft: data.nFft,
-        preparedFromPreset: data.preparedFromPreset,
-        outerGreater: data.outerGreater,
-        transfer
-      };
+      const { rawChs, fs, channelOrder, timeWindow, irParams } = m;
+      const freqGridArr = m.freqGridArr || m.freqGrid;
+      const L = rawChs[0].length;
+      const nFft = nextPowerOf2(Math.max(2 * L, 65536));
+      const energy = rawChs.map((ch) => { let e = 0; for (let i = 0; i < ch.length; i++) e += ch[i] * ch[i]; return e; });
+      const outerGreater = (energy[0] + energy[3]) >= (energy[1] + energy[2]);
+      const idxLL = 0;
+      const idxLR = channelOrder === "LL_LR_RL_RR" ? 1 : 2;
+      const idxRL = channelOrder === "LL_LR_RL_RR" ? 2 : 1;
+      const idxRR = 3;
+      const mappedRaw = [idxLL, idxLR, idxRL, idxRR].map((idx) => rawChs[idx]);
+      const spectraSource = irParams ? prepareBrirEffeTune(mappedRaw, fs, irParams).channels : mappedRaw;
+      const winAll = spectraSource.map((ch) => applyAuditoryWindow(ch, fs, timeWindow));
+      const gn = freqGridArr.length;
+      const allocs = winAll.map((w) => awAlloc(ex, Float32Array, w));
+      const gA = awAlloc(ex, Float64Array, freqGridArr);
+      const oA = awOut(ex, Float32Array, 4 * 3 * gn);
+      try {
+        ex.analyze_spectra(allocs[0].ptr, allocs[1].ptr, allocs[2].ptr, allocs[3].ptr,
+          winAll[0].length, nFft, fs, gA.ptr, gn, oA.ptr);
+        const ov = oA.read();
+        const spectraList = []; const transfer = [];
+        for (let c = 0; c < 4; c++) {
+          const base = c * 3 * gn;
+          const re = Float64Array.from(ov.subarray(base, base + gn));
+          const im = Float64Array.from(ov.subarray(base + gn, base + 2 * gn));
+          const magSq = Float64Array.from(ov.subarray(base + 2 * gn, base + 3 * gn));
+          spectraList.push({ re, im, magSq });
+          transfer.push(re.buffer, im.buffer, magSq.buffer);
+        }
+        const telemetry = ashWTelemetry(rawChs, idxLL, idxRR, spectraList, fs, freqGridArr, nFft);
+        return { spectraList, telemetry, nFft, preparedFromPreset: Boolean(irParams), outerGreater, transfer };
+      } finally {
+        allocs.forEach((a) => awFree(ex, a));
+        awFree(ex, gA); awFree(ex, oA);
+      }
     }
     case "lufs": {
-      const buf = {
-        sampleRate: m.fs,
-        length: m.channels[0].length,
-        numberOfChannels: m.channels.length,
-        getChannelData(i) { return m.channels[i]; }
-      };
-      return { lufs: computeIntegratedLufs(buf) };
+      const { s1, s2 } = computeItuBs1770KWeightingCoeffs(m.fs);
+      const cf = new Float64Array([s1.b0, s1.b1, s1.b2, s1.a1, s1.a2, s2.b0, s2.b1, s2.b2, s2.a1, s2.a2]);
+      const c0 = m.channels[0];
+      const c1 = m.channels[1] || m.channels[0];
+      const a0 = awAlloc(ex, Float32Array, c0);
+      const a1 = awAlloc(ex, Float32Array, c1);
+      const aC = awAlloc(ex, Float64Array, cf);
+      let val;
+      try { val = ex.lufs(a0.ptr, a1.ptr, c0.length, m.fs, aC.ptr); }
+      finally { awFree(ex, a0); awFree(ex, a1); awFree(ex, aC); }
+      return { lufs: val };
     }
-    case "ping":
+    case "setGrid": {
+      const a = awAlloc(ex, Float32Array, m.flat);
+      try { ex.set_grid(a.ptr, m.flat.length); } finally { awFree(ex, a); }
       return {};
-    case "reset":
-      ashWReset();
+    }
+    case "dfCalibTiles": {
+      const partials = []; const transfer = [];
+      m.tiles.forEach((tile, ti) => {
+        const oA = awOut(ex, Float32Array, DF_HALF_W);
+        ex.df_calib_range(tile.ei, tile.az0, tile.az1, oA.ptr);
+        const sumDb = Float64Array.from(oA.read());
+        awFree(ex, oA);
+        partials.push({ ei: tile.ei, az0: tile.az0, sumDb, count: (tile.az1 - tile.az0) * 2 });
+        transfer.push(sumDb.buffer);
+        progress((ti + 1) / Math.max(1, m.tiles.length), "Stage 5/6: Integrated DF calibration (648-dir grid)...");
+      });
+      return { partials, transfer };
+    }
+    case "setCtfRef": {
+      const a = awAlloc(ex, Float32Array, m.values);
+      try { ex.set_ctf_ref(a.ptr, m.values.length, m.nCh, m.nSamp); } finally { awFree(ex, a); }
+      ashW.ctfRef = { values: m.values, nCh: m.nCh, nSamp: m.nSamp };
       return {};
+    }
+    case "ctfDbSumDirs": {
+      const idxA = awAlloc(ex, Int32Array, m.indices);
+      const oA = awOut(ex, Float32Array, DF_HALF_W);
+      ex.ctf_db_sum_dirs(idxA.ptr, m.indices.length, oA.ptr);
+      const sumDb = Float64Array.from(oA.read());
+      awFree(ex, idxA); awFree(ex, oA);
+      return { sumDb, count: m.indices.length * (ashW.ctfRef ? ashW.ctfRef.nCh : 0), transfer: [sumDb.buffer] };
+    }
     default:
       throw new Error(`Unknown ASH worker task: ${m.type}`);
   }
@@ -436,10 +617,16 @@ self.onmessage = async (e) => {
     try { self.postMessage({ id, progress: true, frac, label }); } catch (_) {}
   };
   try {
-    const res = await ashWHandle(m, progress);
+    const ex = await ashInitWasm();
+    if (!ex) throw new Error("ash-core WASM unavailable");
+    const res = await ashWHandleWasm(m, progress);
     const { transfer, ...data } = res || {};
     self.postMessage({ id, ok: true, ...data }, transfer || []);
   } catch (err) {
     try { self.postMessage({ id, ok: false, error: String((err && err.stack) || err) }); } catch (_) {}
   }
 };
+
+// Begin fetching/compiling the core at spawn so first-Generate latency
+// does not pay fetch+instantiate (pool prewarm pings also await it).
+ashInitWasm();

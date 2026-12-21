@@ -276,7 +276,10 @@
       return upmix71BrirSetData;
     }
 
-    // Boot restore (js/28 panel sync happens on its own init; re-sync after).
+    // Boot restore (js/28 panel sync happens on its own init; re-sync after,
+    // and redraw the graph: the set may arrive after js/20's boot recalc).
     restoreUpmix71BrirSet().then((ok) => {
-      if (ok && typeof syncUpmix71PanelFromState === "function") syncUpmix71PanelFromState();
+      if (!ok) return;
+      if (typeof syncUpmix71PanelFromState === "function") syncUpmix71PanelFromState();
+      if (typeof refreshUpmix71SurroundGraph === "function") refreshUpmix71SurroundGraph();
     }).catch(() => {});

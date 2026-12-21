@@ -95,80 +95,6 @@
       }
     }
 
-    /**
-     * Computes ITU-R BS.1770-4 Integrated Loudness (LUFS) with 400 ms / 75% overlap
-     * gating (-70 LUFS absolute gate and -10 LU relative gate).
-     */
-    function computeIntegratedLufs(audioBuffer) {
-      const fs = audioBuffer.sampleRate;
-      const len = audioBuffer.length;
-      if (len === 0) return -Infinity;
-
-      const rawL = audioBuffer.getChannelData(0);
-      const rawR = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : rawL;
-      const { s1, s2 } = computeItuBs1770KWeightingCoeffs(fs);
-
-      const tmpL = new Float32Array(len);
-      const tmpR = new Float32Array(len);
-      const yL = new Float32Array(len);
-      const yR = new Float32Array(len);
-      applyBiquadBuffer(rawL, tmpL, s1);
-      applyBiquadBuffer(tmpL, yL, s2);
-      applyBiquadBuffer(rawR, tmpR, s1);
-      applyBiquadBuffer(tmpR, yR, s2);
-
-      const prefL = new Float64Array(len + 1);
-      const prefR = new Float64Array(len + 1);
-      for (let i = 0; i < len; i++) {
-        prefL[i + 1] = prefL[i] + yL[i] * yL[i];
-        prefR[i + 1] = prefR[i] + yR[i] * yR[i];
-      }
-
-      const blockSize = Math.max(1, Math.round(0.400 * fs));
-      const hopSize = Math.max(1, Math.round(0.100 * fs));
-      if (len < blockSize) {
-        const zL = prefL[len] / len;
-        const zR = prefR[len] / len;
-        return -0.691 + 10.0 * Math.log10(Math.max(1e-20, zL + zR));
-      }
-
-      const absBlocks = [];
-      let sumZL_abs = 0.0;
-      let sumZR_abs = 0.0;
-      for (let start = 0; start + blockSize <= len; start += hopSize) {
-        const end = start + blockSize;
-        const zL = (prefL[end] - prefL[start]) / blockSize;
-        const zR = (prefR[end] - prefR[start]) / blockSize;
-        const lufs = -0.691 + 10.0 * Math.log10(Math.max(1e-20, zL + zR));
-        if (lufs > -70.0) {
-          absBlocks.push({ zL, zR, lufs });
-          sumZL_abs += zL;
-          sumZR_abs += zR;
-        }
-      }
-      if (absBlocks.length === 0) return -Infinity;
-
-      const meanZL_abs = sumZL_abs / absBlocks.length;
-      const meanZR_abs = sumZR_abs / absBlocks.length;
-      const relGate = -0.691 + 10.0 * Math.log10(Math.max(1e-20, meanZL_abs + meanZR_abs)) - 10.0;
-
-      let sumZL_rel = 0.0;
-      let sumZR_rel = 0.0;
-      let relCount = 0;
-      for (let i = 0; i < absBlocks.length; i++) {
-        if (absBlocks[i].lufs > relGate) {
-          sumZL_rel += absBlocks[i].zL;
-          sumZR_rel += absBlocks[i].zR;
-          relCount++;
-        }
-      }
-      if (relCount === 0) return -Infinity;
-
-      const meanZL_rel = sumZL_rel / relCount;
-      const meanZR_rel = sumZR_rel / relCount;
-      return -0.691 + 10.0 * Math.log10(Math.max(1e-20, meanZL_rel + meanZR_rel));
-    }
-
     async function getDecodedTrackBuffer(trackIdx) {
       const track = audioEngine.tracks[trackIdx];
       if (!track) return null;
@@ -196,14 +122,10 @@
         let wkRendered = null;
         try { wkRendered = await renderEffetuneOffline(decodedBuffer, presetObj, brirOverride); } catch (_) { wkRendered = null; }
         if (wkRendered) {
-          let lufs = null;
-          if (typeof computeIntegratedLufsInWorker === "function") {
-            const chs = wkRendered.numberOfChannels > 1
-              ? [wkRendered.getChannelData(0), wkRendered.getChannelData(1)]
-              : [wkRendered.getChannelData(0)];
-            lufs = await computeIntegratedLufsInWorker(chs, wkRendered.sampleRate);
-          }
-          if (lufs === null || lufs === undefined) lufs = computeIntegratedLufs(wkRendered);
+          const chs = wkRendered.numberOfChannels > 1
+            ? [wkRendered.getChannelData(0), wkRendered.getChannelData(1)]
+            : [wkRendered.getChannelData(0)];
+          const lufs = await computeIntegratedLufsInWorker(chs, wkRendered.sampleRate);
           return { lufs, buffer: wkRendered };
         }
       }
@@ -226,14 +148,10 @@
       branch.output.connect(offCtx.destination);
       src.start(0);
       const rendered = await offCtx.startRendering();
-      let lufs = null;
-      if (typeof computeIntegratedLufsInWorker === "function") {
-        const chs = rendered.numberOfChannels > 1
-          ? [rendered.getChannelData(0), rendered.getChannelData(1)]
-          : [rendered.getChannelData(0)];
-        lufs = await computeIntegratedLufsInWorker(chs, rendered.sampleRate);
-      }
-      if (lufs === null || lufs === undefined) lufs = computeIntegratedLufs(rendered);
+      const chs = rendered.numberOfChannels > 1
+        ? [rendered.getChannelData(0), rendered.getChannelData(1)]
+        : [rendered.getChannelData(0)];
+      const lufs = await computeIntegratedLufsInWorker(chs, rendered.sampleRate);
       return { lufs, buffer: rendered };
     }
 

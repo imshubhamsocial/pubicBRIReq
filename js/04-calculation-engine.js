@@ -4,6 +4,12 @@
      * ============================================================================
      */
     function applyOctaveSmoothing(dbArr, octaves, domain = "power") {
+      // ash-core WASM (main-thread instance, js/23) once loaded; the JS
+      // kernel below is bootstrap-only until the async core initializes.
+      if (typeof applyOctaveSmoothingWasm === "function") {
+        const wasmOut = applyOctaveSmoothingWasm(dbArr, octaves, domain);
+        if (wasmOut) return wasmOut;
+      }
       if (!octaves || octaves <= 1e-5) {
         return new Float64Array(dbArr);
       }

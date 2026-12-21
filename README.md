@@ -2,6 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
+  <img src="https://img.shields.io/badge/version-1.0.0-blue.svg" alt="Version 1.0.0">
   <img src="https://img.shields.io/badge/build-none-brightgreen.svg" alt="No build step">
   <img src="https://img.shields.io/badge/DSP-EffeTune%20WASM%200.23.0-purple.svg" alt="EffeTune WASM DSP">
   <img src="https://img.shields.io/badge/data-ASH%20Toolset-orange.svg" alt="ASH-Toolset data">
@@ -14,6 +15,8 @@ One dependency-free browser page that calibrates your IEM against speaker target
   <img src="media/readme/graph.png" alt="Analyzer graph: compensated IEM response, EffeTune preset chain and 4ch BRIR paths against the Olive speaker target with ±2.5 dB bounds band, live playback FFT at the bottom" width="100%">
 </p>
 <p align="center"><em>Live at <a href="https://dsp.kamikami.eu">dsp.kamikami.eu</a> — the analyzer above: IEM + preset + BRIR in one graph, target bounds band shaded, playback FFT running.</em></p>
+
+<p align="center"><strong>1.0.0 — first stable release.</strong> The ASH binaural synthesizer now runs on a Rust/WASM core (<code>native/ash-core</code>): BRIR generation is ~2× faster than the previous JavaScript worker engine at identical output (golden fixtures verify ≤ −89 dB rel. RMS vs upstream), with parallel DF calibration, sharded SOFA uploads, and spectrum/parametric/LUFS/analyzer kernels in WASM. Playback remains the upstream EffeTune SIMD engine.</p>
 
 ## Quick start
 

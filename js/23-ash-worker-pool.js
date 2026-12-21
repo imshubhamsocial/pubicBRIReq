@@ -20,49 +20,165 @@ const ASH_WORKER_SCRIPT_VERSION = (() => {
 
 const ashWorkerPool = { recs: null, nextId: 1 };
 
-function ensureAshWorkerRecords() {
+// Main-thread ash-core instance for the synchronous analyzer path
+// (js/04 octave smoothing; recalculateAll is synchronous app-wide, so a
+// worker round-trip would dominate the ~1 ms compute). The JS kernel in
+// js/04 is retained ONLY as bootstrap until this async load completes
+// (and if load fails); once ready, applyOctaveSmoothing delegates here.
+const ashMainCoreState = { ex: null, ready: null, failed: false };
+function ashDetectMainSimd() {
+  try {
+    return WebAssembly.validate(new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+      0x03, 0x02, 0x01, 0x00,
+      0x0a, 0x16, 0x01, 0x14, 0x00, 0xfd, 0x0c,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x0b
+    ]));
+  } catch (_) { return false; }
+}
+function initAshMainCore() {
+  if (ashMainCoreState.ex) return Promise.resolve(ashMainCoreState.ex);
+  if (ashMainCoreState.failed) return Promise.resolve(null);
+  if (!ashMainCoreState.ready) {
+    ashMainCoreState.ready = (async () => {
+      try {
+        const file = ashDetectMainSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
+        const qs = ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
+        const url = new URL(`vendor/ash-core/${file}${qs}`, document.baseURI).href;
+        const res = await fetch(url);
+        if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
+        const bytes = await res.arrayBuffer();
+        const { instance } = await WebAssembly.instantiate(bytes, {});
+        const ex = instance.exports;
+        if (!ex || typeof ex.abi_version !== "function" || ex.abi_version() !== 2) throw new Error("ash-core ABI mismatch (want 2)");
+        ex.init();
+        ashMainCoreState.ex = ex;
+        return ex;
+      } catch (err) {
+        ashMainCoreState.failed = true;
+        try { console.warn("ash-core main-thread unavailable, JS octave smoothing:", err); } catch (_) {}
+        return null;
+      }
+    })();
+  }
+  return ashMainCoreState.ready;
+}
+function applyOctaveSmoothingWasm(dbArr, octaves, domain = "power") {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.octave_smoothing !== "function") return null;
+  try {
+    const n = dbArr.length;
+    if (!n || typeof freqGrid === "undefined" || freqGrid.length < 2) return null;
+    // Mirror the JS early exits without paying FFI/allocation cost:
+    // smoothing effectively off -> let the JS kernel just copy.
+    if (!octaves || octaves <= 1e-5) return null;
+    const stepOct = Math.log2(freqGrid[1] / freqGrid[0]);
+    const sigmaBins = (octaves / (2.0 * Math.sqrt(2.0 * Math.LN2))) / stepOct;
+    if (!(sigmaBins >= 0.25)) return null;
+    // Reused scratch (main thread is single-threaded; results are copied
+    // out before returning, so callers own their arrays).
+    const need = n * 8;
+    if (!ashMainCoreState.scratchIn || ashMainCoreState.scratchCap < need) {
+      if (ashMainCoreState.scratchIn) {
+        try { ex.free_bytes(ashMainCoreState.scratchIn, ashMainCoreState.scratchCap); } catch (_) {}
+        try { ex.free_bytes(ashMainCoreState.scratchOut, ashMainCoreState.scratchCap); } catch (_) {}
+      }
+      ashMainCoreState.scratchIn = ex.alloc_bytes(need);
+      ashMainCoreState.scratchOut = ex.alloc_bytes(need);
+      ashMainCoreState.scratchCap = need;
+    }
+    const inPtr = ashMainCoreState.scratchIn;
+    const outPtr = ashMainCoreState.scratchOut;
+    new Float64Array(ex.memory.buffer, inPtr, n).set(dbArr);
+    ex.octave_smoothing(inPtr, n, stepOct, octaves, domain === "power" ? 1 : 0, outPtr);
+    return Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, n));
+  } catch (err) {
+    try { console.warn("ash-core octave smoothing failed, JS kernel:", err); } catch (_) {}
+    return null;
+  }
+}
+
+// Worker-count budget: leave one core for the main thread and cap at 8
+// (the pre-WASM pool size). Each idle worker still costs a JS heap plus a
+// WASM instance even before any SOFA/room data is staged, so spawning
+// hc-1 workers on many-thread machines ballooned resident memory far
+// past ~200 MB. Prewarm spawns only 2; sessions top up on demand, and
+// the pool is terminated after 45 s idle (see scheduleAshPoolTeardown).
+function ashWorkerTargetCount() {
+  return Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
+}
+let ashPoolIdleTimer = null;
+function cancelAshPoolTeardown() {
+  if (ashPoolIdleTimer) { clearTimeout(ashPoolIdleTimer); ashPoolIdleTimer = null; }
+}
+function terminateAshWorkerPool() {
+  cancelAshPoolTeardown();
+  const recs = ashWorkerPool.recs;
+  ashWorkerPool.recs = null;
+  if (!recs) return;
+  for (const rec of recs) {
+    rec.failed = true;
+    for (const p of rec.pending.values()) { try { p.reject(new Error("ASH worker pool terminated (idle)")); } catch (_) {} }
+    rec.pending.clear();
+    try { rec.w.terminate(); } catch (_) {}
+  }
+}
+function scheduleAshPoolTeardown() {
+  cancelAshPoolTeardown();
+  ashPoolIdleTimer = setTimeout(() => {
+    ashPoolIdleTimer = null;
+    // A live session owns the pool — retry later instead of killing it.
+    if ((ashWorkerPool.activeSessions || 0) > 0) { scheduleAshPoolTeardown(); return; }
+    terminateAshWorkerPool();
+  }, 10000);
+}
+function spawnAshWorker() {
+  const url = `js/22-ash-worker.js${ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : ""}`;
+  const w = new Worker(url);
+  const rec = { w, failed: false, pending: new Map() };
+  const rejectAll = (err) => {
+    rec.failed = true;
+    for (const p of rec.pending.values()) p.reject(err);
+    rec.pending.clear();
+    try { w.terminate(); } catch (_) {}
+  };
+  w.onmessage = (e) => {
+    const d = e.data || {};
+    const p = rec.pending.get(d.id);
+    if (d.progress) {
+      // Coalesce progress DOM writes on the main thread (max ~20/s/worker).
+      const now = performance.now();
+      if (d.frac < 1 && now - (rec.lastProgressAt || 0) < 50) return;
+      rec.lastProgressAt = now;
+      if (p && p.onProgress) { try { p.onProgress(d.frac, d.label); } catch (_) {} }
+      return;
+    }
+    if (!p) return;
+    rec.pending.delete(d.id);
+    if (d.ok) p.resolve(d);
+    else p.reject(new Error(d.error || "ASH worker task failed"));
+  };
+  w.onerror = (e) => rejectAll(new Error((e && e.message) || "ASH worker error"));
+  w.onmessageerror = () => rejectAll(new Error("ASH worker message error"));
+  return rec;
+}
+function ensureAshWorkerRecords(limit) {
+  cancelAshPoolTeardown();
+  const target = Math.min(limit || ashWorkerTargetCount(), ashWorkerTargetCount());
   if (ashWorkerPool.recs) {
     const alive = ashWorkerPool.recs.filter((r) => !r.failed);
     if (alive.length) {
       ashWorkerPool.recs = alive;
-      return alive;
+      while (ashWorkerPool.recs.length < target) ashWorkerPool.recs.push(spawnAshWorker());
+      return ashWorkerPool.recs;
     }
     ashWorkerPool.recs = null;
   }
-  // Leave one core for the main thread (UI, audio, progress); cap at 8
-  // because each worker holds its own clone of the SOFA/room payloads.
-  const count = Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
-  const url = `js/22-ash-worker.js${ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : ""}`;
   const recs = [];
-  for (let i = 0; i < count; i++) {
-    const w = new Worker(url);
-    const rec = { w, failed: false, pending: new Map() };
-    const rejectAll = (err) => {
-      rec.failed = true;
-      for (const p of rec.pending.values()) p.reject(err);
-      rec.pending.clear();
-      try { w.terminate(); } catch (_) {}
-    };
-    w.onmessage = (e) => {
-      const d = e.data || {};
-      const p = rec.pending.get(d.id);
-      if (d.progress) {
-        // Coalesce progress DOM writes on the main thread (max ~20/s/worker).
-        const now = performance.now();
-        if (d.frac < 1 && now - (rec.lastProgressAt || 0) < 50) return;
-        rec.lastProgressAt = now;
-        if (p && p.onProgress) { try { p.onProgress(d.frac, d.label); } catch (_) {} }
-        return;
-      }
-      if (!p) return;
-      rec.pending.delete(d.id);
-      if (d.ok) p.resolve(d);
-      else p.reject(new Error(d.error || "ASH worker task failed"));
-    };
-    w.onerror = (e) => rejectAll(new Error((e && e.message) || "ASH worker error"));
-    w.onmessageerror = () => rejectAll(new Error("ASH worker message error"));
-    recs.push(rec);
-  }
+  for (let i = 0; i < target; i++) recs.push(spawnAshWorker());
   ashWorkerPool.recs = recs;
   return recs;
 }
@@ -95,15 +211,24 @@ function ashWorkerCall(rec, msg, onProgress, transfer) {
   });
 }
 
-function createAshWorkerSession() {
+function createAshWorkerSession(maxWorkers) {
   try {
     if (typeof Worker === "undefined") return null;
-    const recs = ensureAshWorkerRecords();
+    const recs = ensureAshWorkerRecords(maxWorkers);
     if (!recs || !recs.length) return null;
+    ashWorkerPool.activeSessions = (ashWorkerPool.activeSessions || 0) + 1;
     const session = {
       recs,
       failed: false,
       released: false,
+      rr: 0,
+      // Stateless tasks (spectrum shaping, magnitudes, parametric fit)
+      // round-robin across workers so concurrent independent calls
+      // actually overlap; each worker instance is independent.
+      statelessCall(msg, transfer) {
+        const wi = (session.rr++) % session.recs.length;
+        return ashWorkerCall(session.recs[wi], msg, undefined, transfer);
+      },
       fail(err) {
         session.failed = true;
         session.release();
@@ -112,9 +237,13 @@ function createAshWorkerSession() {
       release() {
         if (session.released) return;
         session.released = true;
+        ashWorkerPool.activeSessions = Math.max(0, (ashWorkerPool.activeSessions || 0) - 1);
         for (const rec of session.recs) {
           try { rec.w.postMessage({ id: 0, type: "reset" }); } catch (_) {}
         }
+        // Return worker JS heaps + WASM linear memory after a short idle
+        // window instead of holding the whole pool resident forever.
+        scheduleAshPoolTeardown();
       },
       ownerOfElev(ei) {
         return ei % session.recs.length;
@@ -136,18 +265,61 @@ function createAshWorkerSession() {
           return ashWorkerCall(rec, { type, elevIndices, ...payload }, onProgress ? (frac, label) => onProgress(wi, frac, label) : undefined);
         }));
       },
+      // Two-phase SOFA upload for memory: workers first receive only the
+      // (small) source positions and report which measurements their
+      // elevations actually need; each worker then receives just that IR
+      // subset. Broadcasting the full IR to every worker pinned several
+      // hundred MB at peak (esp. long-IR user SOFAs).
       async initSofa(sofa, opts) {
-        await session.broadcast("initSofa", {
-          dirFixUi: opts.dirFixUi,
-          sofa: {
-            fs: sofa.fs,
-            nMeasurements: sofa.nMeasurements,
-            nReceivers: sofa.nReceivers,
-            irLen: sofa.irLen,
-            irFlat: sofa.irFlat,
-            sourcePositions: sofa.sourcePositions
-          }
-        });
+        try {
+          await session.broadcast("initSofaPositions", {
+            dirFixUi: opts.dirFixUi,
+            sofa: {
+              fs: sofa.fs,
+              nMeasurements: sofa.nMeasurements,
+              nReceivers: sofa.nReceivers,
+              irLen: sofa.irLen,
+              sourcePositions: sofa.sourcePositions
+            }
+          });
+        } catch (err) {
+          // Stale cached worker script (e.g. a service worker serving an
+          // older js/22): fall back to the legacy full-upload init that
+          // those workers understand, instead of failing the session.
+          if (!/Unknown ASH worker task/.test(String((err && err.message) || err))) throw err;
+          await session.broadcast("initSofa", {
+            dirFixUi: opts.dirFixUi,
+            sofa: {
+              fs: sofa.fs,
+              nMeasurements: sofa.nMeasurements,
+              nReceivers: sofa.nReceivers,
+              irLen: sofa.irLen,
+              irFlat: sofa.irFlat,
+              sourcePositions: sofa.sourcePositions
+            }
+          });
+          return;
+        }
+        const nearestResults = await Promise.all(session.recs.map((rec, wi) => {
+          const elevIndices = session.elevsForWorker(wi);
+          if (!elevIndices.length) return Promise.resolve(null);
+          return ashWorkerCall(rec, { type: "sofaNearestRows", elevIndices });
+        }));
+        await Promise.all(session.recs.map((rec, wi) => {
+          const res = nearestResults[wi];
+          if (!res || !res.nearestAll) return Promise.resolve(null);
+          const uniq = [...new Set(res.nearestAll)].sort((a, b) => a - b);
+          const remap = Int32Array.from(uniq);
+          const subset = new Float32Array(uniq.length * sofa.nReceivers * sofa.irLen);
+          uniq.forEach((gidx, li) => {
+            for (let c = 0; c < sofa.nReceivers; c++) {
+              const recIdx = Math.min(c, sofa.nReceivers - 1);
+              const base = (gidx * sofa.nReceivers + recIdx) * sofa.irLen;
+              subset.set(sofa.irFlat.subarray(base, base + sofa.irLen), (li * sofa.nReceivers + c) * sofa.irLen);
+            }
+          });
+          return ashWorkerCall(rec, { type: "setSofaIrSubset", irFlat: subset, remap }, undefined, [subset.buffer, remap.buffer]);
+        }));
       },
       async buildRows(onProgress) {
         const fracs = new Array(session.recs.length).fill(0);
@@ -217,28 +389,106 @@ function createAshWorkerSession() {
       roundRows() {
         return session.broadcast("roundRows");
       },
-      // Chunked reflective Gaussian smoothing: data is staged once per
-      // worker, then output ranges are computed in parallel. Each output's
-      // arithmetic order matches gaussianSmooth1dReflect exactly.
-      async gaussianSmooth(data, sigma) {
-        const n = data.length;
-        if (!(sigma > 0) || n <= 1) return Float64Array.from(data);
-        await session.broadcast("setSmoothData", { data });
-        const W = session.recs.length;
-        const chunkSize = Math.max(1, Math.ceil(n / (W * 4)));
-        const ranges = [];
-        for (let s = 0; s < n; s += chunkSize) ranges.push([s, Math.min(n, s + chunkSize)]);
-        const out = new Float64Array(n);
-        await Promise.all(ranges.map(([start, end], ri) =>
-          ashWorkerCall(session.recs[ri % W], { type: "gaussianSmoothChunk", sigma, start, end })
-            .then((res) => { out.set(res.segment, start); })
-        ));
-        return out;
-      },
+      // Whole js/16 spectrum-shaping stages in the ash-core (prepare +
+      // reflective Gaussian + finish in one worker task — no main-thread
+      // halves). Stateless: dispatched round-robin is unnecessary here
+      // because callers sequence dependent stages; independent shaping
+      // calls should be issued concurrently by the caller.
       async smoothGaussianOctave(halfMag, fraction) {
-        const prep = smoothGaussianOctavePrepareAsh(halfMag, fraction);
-        const smoothed = await session.gaussianSmooth(prep.logSpectrum, prep.sigma);
-        return smoothGaussianOctaveFinishAsh(prep, smoothed);
+        const n = halfMag.length;
+        if (n <= 1) return Float64Array.from(halfMag);
+        const copy = Float64Array.from(halfMag);
+        const res = await session.statelessCall({ type: "smoothGaussianOctave", fraction, halfMag: copy }, [copy.buffer]);
+        if (!res || !res.smoothed || res.smoothed.length !== n) throw new Error("smoothGaussianOctave: bad result");
+        return res.smoothed;
+      },
+      async levelSpectrumEnds(halfMag, lowFreq, highFreq, nFft, fs, smoothWin = 1) {
+        const n = halfMag.length;
+        if (!n) return new Float64Array(0);
+        const copy = Float64Array.from(halfMag);
+        const res = await session.statelessCall({ type: "levelSpectrumEnds", lowFreq, highFreq, nFft, fs, smoothWin, halfMag: copy }, [copy.buffer]);
+        if (!res || !res.leveled || res.leveled.length !== n) throw new Error("levelSpectrumEnds: bad result");
+        return res.leveled;
+      },
+      async buildMinPhaseFilter(halfMag, nFft, truncateLen, mode = "enhanced") {
+        const copy = Float64Array.from(halfMag);
+        const res = await session.statelessCall({ type: "buildMinPhaseFilter", nFft, truncateLen, mode, halfMag: copy }, [copy.buffer]);
+        if (!res || !res.filter || res.filter.length !== truncateLen) throw new Error("buildMinPhaseFilter: bad result");
+        return res.filter;
+      },
+      async rfftMagnitude(data, nFft) {
+        const copy = Float64Array.from(data);
+        const res = await session.statelessCall({ type: "rfftMagnitude", nFft, data: copy }, [copy.buffer]);
+        if (!res || !res.magnitude || res.magnitude.length !== (nFft >> 1) + 1) throw new Error("rfftMagnitude: bad result");
+        return res.magnitude;
+      },
+      async buildParametricEq(halfMagInv, lowHz, highHz) {
+        const copy = Float64Array.from(halfMagInv);
+        const res = await session.statelessCall({ type: "buildParametricEq", lowHz, highHz, halfMagInv: copy }, [copy.buffer]);
+        if (!res || !res.impulse || res.impulse.length !== 8192 || !isFinite(res.cost)) throw new Error("buildParametricEq: bad result");
+        return res.impulse;
+      },
+      // js/16 normalize_brir_band: channel subsets across ALL workers
+      // (partial dB sums), scalar applied to the caller's channels.
+      async normalizeBrirBand(channels, fs, nfft, f0, f1, analysisSamples = 10000) {
+        if (!channels || !channels.length) return 1.0;
+        const segLenOf = (ch) => Math.min(analysisSamples, ch.length, nfft);
+        const channelLen = Math.max(...channels.map(segLenOf));
+        if (!(channelLen > 0)) return 1.0;
+        const W = session.recs.length;
+        const buckets = Array.from({ length: W }, () => []);
+        channels.forEach((ch, ci) => buckets[ci % W].push(ch));
+        const results = await Promise.all(buckets.map((bucket, wi) => {
+          if (!bucket.length) return Promise.resolve(null);
+          const packed = new Float32Array(bucket.length * channelLen);
+          bucket.forEach((ch, bi) => packed.set(ch.subarray(0, segLenOf(ch)), bi * channelLen));
+          return ashWorkerCall(session.recs[wi], {
+            type: "normalizeBandDbSum", channels: packed, channelCount: bucket.length,
+            channelLen, segmentLen: channelLen, nFft: nfft, fs, f0, f1,
+          }, undefined, [packed.buffer]);
+        }));
+        let sumDb = 0, count = 0;
+        for (const res of results) {
+          if (!res) continue;
+          sumDb += res.sumDb;
+          count += res.count;
+        }
+        if (!count) return 1.0;
+        const avgMag = Math.max(1e-12, Math.pow(10.0, sumDb / count / 20.0));
+        for (const ch of channels) for (let i = 0; i < ch.length; i++) ch[i] /= avgMag;
+        return avgMag;
+      },
+      async alignSubBrir(subIr, brirSample, fCrossover, orderVar, nfft) {
+        const res = await session.statelessCall({
+          type: "alignSubBrir", subIr, brirSample, fCrossover, orderVar, nFft: nfft,
+        });
+        if (!res || !Array.isArray(res.subIr) || res.subIr.length !== 2 ||
+            res.subIr.some((ch) => !ch || ch.length !== nfft)) throw new Error("alignSubBrir: bad result");
+        return res.subIr;
+      },
+      // Sparse-CTF reference sums (js/16 adjustCtf): stage the reference
+      // matrix once per worker, then partial dB sums over dir subsets in
+      // parallel (combined in index order by the caller).
+      setCtfRef(values, nCh, nSamp) {
+        return session.broadcast("setCtfRef", { values, nCh, nSamp });
+      },
+      async ctfDbSumDirs(indices) {
+        const all = Int32Array.from(indices);
+        const W = session.recs.length;
+        const chunk = Math.max(1, Math.ceil(all.length / W));
+        const parts = [];
+        for (let s = 0; s < all.length; s += chunk) parts.push(all.subarray(s, Math.min(all.length, s + chunk)));
+        const results = await Promise.all(parts.map((part, pi) =>
+          ashWorkerCall(session.recs[pi % W], { type: "ctfDbSumDirs", indices: part })
+        ));
+        const sumDb = new Float64Array(32769);
+        let count = 0;
+        for (const res of results) {
+          if (!res || !res.sumDb || res.sumDb.length !== 32769) throw new Error("ctfDbSumDirs: bad partial");
+          for (let b = 0; b < 32769; b++) sumDb[b] += res.sumDb[b];
+          count += res.count || 0;
+        }
+        return { sumDb, count };
       },
       async analyzeBrir(params) {
         const res = await ashWorkerCall(session.recs[0], { type: "analyzeBrir", ...params });
@@ -256,6 +506,71 @@ function createAshWorkerSession() {
       },
       setLf(payload) {
         return session.broadcast("setLf", payload);
+      },
+      // Replicate the assembled main-thread grid (post scale/symmetry) to
+      // every worker so DF calibration can tile by (elevation x azimuth
+      // range) across ALL workers instead of elevation-owner only — the
+      // owner partition leaves res0 (9 elevations over 7+ workers) at
+      // ~73% utilization. Tiles are read-only; failure leaves the owner
+      // path (dfCalib below) fully usable.
+      async setGrid(grid) {
+        const flat = new Float32Array(ASH_GRID_ELEVS.length * ASH_GRID_AZIMS.length * 2 * ASH_TOTAL_SAMPLES_HRIR);
+        let k = 0;
+        for (let ei = 0; ei < ASH_GRID_ELEVS.length; ei++) {
+          for (let az = 0; az < ASH_GRID_AZIMS.length; az++) {
+            flat.set(grid[ei][az].L, k); k += ASH_TOTAL_SAMPLES_HRIR;
+            flat.set(grid[ei][az].R, k); k += ASH_TOTAL_SAMPLES_HRIR;
+          }
+        }
+        await session.broadcast("setGrid", { flat });
+      },
+      async dfCalibTiles(elevDegs, onProgress) {
+        const W = session.recs.length;
+        const chunkAz = Math.max(1, Math.ceil(ASH_GRID_AZIMS.length / W));
+        const tiles = [];
+        for (const elevDeg of elevDegs) {
+          const ei = Math.trunc((elevDeg + 60) / 5);
+          for (let az0 = 0; az0 < ASH_GRID_AZIMS.length; az0 += chunkAz) {
+            tiles.push({ ei, elevDeg, az0, az1: Math.min(ASH_GRID_AZIMS.length, az0 + chunkAz) });
+          }
+        }
+        const byWorker = Array.from({ length: W }, () => []);
+        tiles.forEach((tile, i) => byWorker[i % W].push(tile));
+        const fracs = new Array(W).fill(0);
+        const results = await Promise.all(session.recs.map((rec, wi) => {
+          const wt = byWorker[wi];
+          if (!wt.length) return Promise.resolve(null);
+          return ashWorkerCall(rec, { type: "dfCalibTiles", tiles: wt }, (frac, label) => {
+            fracs[wi] = frac || 0;
+            if (onProgress) {
+              const done = byWorker.reduce((acc, t, w2) => acc + t.length * fracs[w2], 0);
+              onProgress(done / Math.max(1, tiles.length), label);
+            }
+          });
+        }));
+        const byElev = new Map();
+        results.forEach((res, wi) => {
+          if (!byWorker[wi].length) return;
+          if (!res || !Array.isArray(res.partials) || res.partials.length !== byWorker[wi].length) throw new Error("dfCalibTiles: bad result");
+          res.partials.forEach((p, pi) => {
+            const t = byWorker[wi][pi];
+            if (!p || p.ei !== t.ei || !p.sumDb || p.sumDb.length !== 32769) throw new Error("dfCalibTiles: bad partial");
+            if (!byElev.has(t.elevDeg)) byElev.set(t.elevDeg, []);
+            byElev.get(t.elevDeg).push({ az0: t.az0, sumDb: p.sumDb, count: p.count });
+          });
+        });
+        return elevDegs.map((elevDeg) => {
+          const parts = (byElev.get(elevDeg) || []).sort((a, b) => a.az0 - b.az0);
+          const avg = new Float64Array(32769);
+          let cnt = 0;
+          for (const part of parts) {
+            for (let b = 0; b < 32769; b++) avg[b] += part.sumDb[b];
+            cnt += part.count;
+          }
+          if (cnt !== ASH_GRID_AZIMS.length * 2) throw new Error("dfCalibTiles: incomplete elevation");
+          for (let b = 0; b < 32769; b++) avg[b] /= cnt;
+          return avg;
+        });
       },
       async dfCalib(elevDegs, onProgress) {
         const byWorker = session.recs.map(() => ({ elevDegs: [], gridEis: [] }));
@@ -318,6 +633,39 @@ function createAshWorkerSession() {
         let peak = 0;
         for (const res of results) if (res && isFinite(res.peak)) peak = Math.max(peak, res.peak);
         return peak;
+      },
+      // Capture pairs (js/17 captureDirs): grid rows are resident only on
+      // their elevation-owner worker, so items MUST route by ownerOfElev
+      // (round-robin would read zeroed rows). Returns null on any failure
+      // (caller falls back to the main-thread loop; worker state is intact).
+      async capturePairs(items, exportScale, exportFs, cropSamples) {
+        try {
+          const W = session.recs.length;
+          const buckets = Array.from({ length: W }, () => []);
+          items.forEach((item, idx) => buckets[session.ownerOfElev(item.ei)].push({ idx, item }));
+          const results = await Promise.all(session.recs.map((rec, wi) => {
+            const bucket = buckets[wi];
+            if (!bucket.length) return Promise.resolve(null);
+            return ashWorkerCall(rec, {
+              type: "computePairBatch",
+              items: bucket.map((x) => x.item),
+              exportScale, exportFs, cropSamples,
+            });
+          }));
+          for (let wi = 0; wi < W; wi++) {
+            const res = results[wi];
+            if (!buckets[wi].length) continue;
+            if (!res || !Array.isArray(res.pairs) || res.pairs.length !== buckets[wi].length) return null;
+            if (res.pairs.some((p) => !p || p.length !== 2 || !p[0] || !p[1])) return null;
+          }
+          const pairs = new Array(items.length);
+          results.forEach((res, wi) => {
+            if (res) buckets[wi].forEach((x, pi) => { pairs[x.idx] = res.pairs[pi]; });
+          });
+          return pairs.every((p) => p && p.length === 2) ? pairs : null;
+        } catch (_) {
+          return null;
+        }
       }
     };
     return session;
@@ -327,10 +675,10 @@ function createAshWorkerSession() {
 }
 
 // Runs the analyzer's pure compute half in a worker and applies the result
-// exactly as analyzeBrirSpectraAndTelemetry would. Returns false when the
-// session is unusable so the caller can run the synchronous path.
+// exactly as analyzeBrirSpectraAndTelemetry would. Throws when the session
+// is unusable (ash-core is mandatory; no synchronous fallback).
 async function applyWorkerBrirSpectra(session) {
-  if (!session || session.failed || !state.brirLoaded || !state.brirRawChannels) return false;
+  if (!session || session.failed || !state.brirLoaded || !state.brirRawChannels) throw new Error("ASH worker session unavailable for spectra analysis");
   const irParamsRaw = getEffeTuneIrStageParams();
   const data = await session.analyzeBrir({
     rawChs: state.brirRawChannels,
@@ -344,19 +692,20 @@ async function applyWorkerBrirSpectra(session) {
   return true;
 }
 
-// BS.1770 integrated LUFS in a worker (identical code path via the imported
-// js/14 kernel). Channel slices are transferred zero-copy after slicing.
-// Returns null on any failure so callers fall back to the synchronous path.
+// BS.1770 integrated LUFS in a worker (ash-core kernel; coefficients from
+// the js/14 helper). Channel slices are transferred zero-copy after
+// slicing. Throws on any failure (no synchronous fallback).
 async function computeIntegratedLufsInWorker(channels, fs) {
+  if (typeof Worker === "undefined") throw new Error("Web Worker unavailable for LUFS measurement");
+  const recs = ensureAshWorkerRecords(1);
+  if (!recs || !recs.length) throw new Error("ASH worker pool unavailable for LUFS measurement");
+  const slices = channels.map((ch) => ch.slice());
   try {
-    if (typeof Worker === "undefined") return null;
-    const recs = ensureAshWorkerRecords();
-    if (!recs || !recs.length) return null;
-    const slices = channels.map((ch) => ch.slice());
     const res = await ashWorkerCall(recs[0], { type: "lufs", fs, channels: slices }, undefined, slices.map((a) => a.buffer));
-    return typeof res.lufs === "number" ? res.lufs : null;
-  } catch (_) {
-    return null;
+    if (!res || typeof res.lufs !== "number") throw new Error("LUFS measurement failed in worker");
+    return res.lufs;
+  } finally {
+    scheduleAshPoolTeardown();
   }
 }
 
@@ -415,17 +764,21 @@ async function buildAshHrirGridDatasetWorker(src, opts, session) {
   let adjMagSm = null;
   if (uniqueRounded.size < 16 || uniqueElevations.size === 1) {
     if (opts.onProgress) await opts.onProgress(0.78, "Stage 2/6: Sparse-direction CTF adjustment filter...");
-    adjMagSm = await adjustCtfBasedOnDirectionsAsh(roundedDirs, opts.onProgress);
+    adjMagSm = await adjustCtfBasedOnDirectionsAsh(roundedDirs, opts.onProgress, session);
     for (let b = 0; b < dfHalf; b++) avgMag[b] *= adjMagSm[b];
   }
 
-  const flattenedMag = levelSpectrumEndsAsh(avgMag, 120, 18500, dfNf, 44100, 0);
-  const lvlMag = await session.smoothGaussianOctave(flattenedMag, 12);
-  const avgMagSm = await session.smoothGaussianOctave(avgMag, 6);
+  const flattenedMag = await session.levelSpectrumEnds(avgMag, 120, 18500, dfNf, 44100, 0);
+  // lvlMag (from flattened) and avgMagSm (from avgMag) are independent:
+  // overlap them across workers via the stateless round-robin.
+  const [lvlMag, avgMagSm] = await Promise.all([
+    session.smoothGaussianOctave(flattenedMag, 12),
+    session.smoothGaussianOctave(avgMag, 6),
+  ]);
   const lvlMagSm = await session.smoothGaussianOctave(lvlMag, 6);
   const invMag = new Float64Array(dfHalf);
   for (let b = 0; b < dfHalf; b++) invMag[b] = Math.pow(10.0, (-20.0 * Math.log10(Math.max(lvlMagSm[b], 1e-12))) / 20.0);
-  const dfFir = buildMinPhaseFilterAsh(invMag, dfNf, 1024, "enhanced");
+  const dfFir = await session.buildMinPhaseFilter(invMag, dfNf, 1024, "enhanced");
   const fir256 = dfFir.slice(0, ASH_TOTAL_SAMPLES_HRIR);
 
   await session.applyFir256(fir256);
@@ -437,30 +790,66 @@ async function buildAshHrirGridDatasetWorker(src, opts, session) {
 
   const grid = assembleGrid(await session.collectRows());
 
-  const ctfMagDbOf = (magHalf, truncLen) => {
-    const fir = buildMinPhaseFilterAsh(magHalf, dfNf, truncLen, "enhanced");
-    const mag = rfftMagnitudeAsh(fir, dfNf);
+  const ctfMagDbOf = async (magHalf, truncLen) => {
+    const fir = await session.buildMinPhaseFilter(magHalf, dfNf, truncLen, "enhanced");
+    const mag = await session.rfftMagnitude(fir, dfNf);
     const db = new Float64Array(dfHalf);
     for (let b = 0; b < dfHalf; b++) db[b] = 20.0 * Math.log10(Math.max(mag[b], 1e-12));
     return db;
   };
-  const ctf = {
-    plainDb: ctfMagDbOf(avgMagSm, 4096),
-    leDb: ctfMagDbOf(lvlMagSm, 4096),
-    adjDb: adjMagSm ? ctfMagDbOf(adjMagSm, 1024) : null
-  };
+  // The three CTF magnitude curves are independent — overlap them.
+  const [plainDb, leDb, adjDb] = await Promise.all([
+    ctfMagDbOf(avgMagSm, 4096),
+    ctfMagDbOf(lvlMagSm, 4096),
+    adjMagSm ? ctfMagDbOf(adjMagSm, 1024) : Promise.resolve(null),
+  ]);
+  const ctf = { plainDb, leDb, adjDb };
   return { grid, positions, nearestIndices, ctf };
 }
 
-// Pre-warm the pool on idle after load: spawn workers and round-trip a ping
-// so importScripts + JIT happen before the first synthesis instead of on
-// its critical path (empty HTTP cache / incognito first Generate).
+// Prefetch the EQ-FIR / LF-sub / CTF-reference assets for the CURRENT
+// selections into the IndexedDB/HTTP caches while the user is still
+// choosing settings. Generation itself then stays pure compute: with the
+// WASM stages finishing in tens of ms, an uncached fetch would otherwise
+// leave every worker idle at the EQ/LF stage barrier.
+function prefetchAshEqSub() {
+  try {
+    const gv = (id) => { const el = document.getElementById(id); return el ? el.value : undefined; };
+    const on = (id) => { const el = document.getElementById(id); return !!(el && el.checked); };
+    if (typeof fetchAshEqFir === "function") {
+      if (gv("ashRoomTargetSelect") != null) fetchAshEqFir("room", gv("ashRoomTargetSelect")).catch(() => {});
+      if (gv("ashDriverEarSelect") != null) fetchAshEqFir("pinna", gv("ashDriverEarSelect")).catch(() => {});
+      if (gv("ashLoudnessSelect") != null) fetchAshEqFir("elf", gv("ashLoudnessSelect")).catch(() => {});
+      fetchAshHpRolloffFir(on("ashHpRolloffCheck")).catch(() => {});
+    }
+    const xo = parseFloat(gv("ashLfXoverSlider")) || 0;
+    if (typeof fetchAshLfBrir === "function" && xo >= 8 && gv("ashLfExtSelect") && gv("ashLfExtSelect") !== "none") {
+      fetchAshLfBrir(gv("ashLfExtSelect")).catch(() => {});
+    }
+    if (typeof fetchAshNpyMatrix === "function") {
+      fetchAshNpyMatrix("data/interim/hrir/intrp/hrir_averaged_reference.npy").catch(() => {});
+    }
+  } catch (_) {}
+}
+
+// Pre-warm on idle after load: spawn only TWO workers and round-trip a
+// ping so importScripts + JIT + WASM compile happen before the first
+// synthesis, without holding the full pool resident for users who may
+// never generate. Sessions top the pool up to the full target on demand.
 function prewarmAshWorkers() {
+  initAshMainCore();
+  prefetchAshEqSub();
   try {
     if (typeof Worker === "undefined") return;
-    const recs = ensureAshWorkerRecords();
+    const recs = ensureAshWorkerRecords(2);
     for (const rec of recs) ashWorkerCall(rec, { type: "ping" }).catch(() => {});
+    scheduleAshPoolTeardown(); // don't hold even the warm pair indefinitely
   } catch (_) {}
 }
 if (typeof requestIdleCallback === "function") requestIdleCallback(() => prewarmAshWorkers(), { timeout: 4000 });
 else setTimeout(prewarmAshWorkers, 1000);
+// Start the main-thread core immediately (not idle-gated): the analyzer's
+// synchronous recalculateAll delegates to it as soon as it is ready.
+initAshMainCore();
+// Release all worker memory when the page goes away.
+try { document.addEventListener("pagehide", () => terminateAshWorkerPool()); } catch (_) {}

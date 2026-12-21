@@ -854,6 +854,11 @@
       if (typeof syncUpmix71Wiring === "function") {
         try { syncUpmix71Wiring(); } catch (_) {}
       }
+      // Restored enabled=true after refresh: syncUpmix71Wiring alone is a
+      // no-op until a stage exists — build + wire it (guarded, async).
+      if (typeof ensureUpmix71StageAndWire === "function") {
+        try { ensureUpmix71StageAndWire(); } catch (_) {}
+      }
     }
 
     function scheduleAudioDspUpdate() {
