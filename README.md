@@ -26,10 +26,11 @@ One dependency-free browser page that calibrates your headphones against speaker
   <img src="media/readme/perf-brir-generation.png" alt="Bar chart: BRIR generation wall time, Rust/WASM ash-core vs the old JS worker engine — 2.2× faster on G1, 2.1× on high-res, long-room and 5-sector configs, 1.8× on parametric EQ" width="100%">
 </p>
 <p align="center">
-  <img src="media/readme/perf-kernels.png" alt="Bar chart: kernel micro-benchmarks on a log scale — packed rFFT 5×, FFT-based Gaussian smoothing 19×, FFT 1.7×, octave smoothing 1.8× faster than the JS kernels" width="100%">
+  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: BRIR synthesis time of upstream ASH-Toolset (Python) vs MyBRIR (Rust/WASM) with the same SADIE-KEMAR listener and settings — 1.9× faster at low resolution, 1.1× at high resolution, 3.3× on the long-room space" width="100%">
 </p>
 
-- **~2× faster BRIR generation** end-to-end (G1 2.76s → 1.25s, res-high 10.11s → 4.72s, long room 4.07s → 1.97s, 5-sector 2.61s → 1.23s, parametric 4.37s → 2.41s), measured headless with warm caches, median of 3, identical outputs.
+- **Faster than upstream ASH-Toolset itself**: same listener (SADIE-KEMAR), same acoustic spaces and settings, same machine — 1.9× faster at low resolution, 1.1× at high resolution, **3.3× on the long-room space** (upstream 2.29 / 5.21 / 6.14 s vs MyBRIR 1.21 / 4.61 / 1.87 s, medians). Upstream is the single-process Python reference; MyBRIR runs the Rust/WASM core across a worker pool in the browser.
+- **~2× faster than MyBRIR's own previous JS worker engine** (G1 2.76s → 1.25s, res-high 10.11s → 4.72s, long room 4.07s → 1.97s, parametric 4.37s → 2.41s), warm caches, median of 3, identical outputs.
 - **Parallel by design:** elevation-partitioned worker sessions; DF calibration tiled by direction across every worker; SOFA IRs sharded per worker; independent spectrum-shaping tasks round-robin so they overlap.
 - **Accuracy is gated, not hand-waved:** the WASM core targets the upstream ASH-Toolset pipeline and is verified against the golden fixtures in `golden/` (−89 … −112 dB rel. RMS across spaces, resolutions and export rates; exact frame counts, crop and peaks).
 - **Real-time playback** stays on the upstream EffeTune SIMD WASM engine, so live monitoring and MUSHRA renders keep upstream semantics and latency.
