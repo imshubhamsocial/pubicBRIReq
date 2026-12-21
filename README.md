@@ -26,14 +26,28 @@ One dependency-free browser page that calibrates your headphones against speaker
   <img src="media/readme/perf-brir-generation.png" alt="Bar chart: BRIR generation wall time, Rust/WASM ash-core vs the old JS worker engine — 2.2× faster on G1, 2.1× on high-res, long-room and 5-sector configs, 1.8× on parametric EQ" width="100%">
 </p>
 <p align="center">
-  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: BRIR synthesis time of upstream ASH-Toolset (Python) vs MyBRIR (Rust/WASM) with the same SADIE-KEMAR listener and settings — 1.9× faster at low resolution, 1.1× at high resolution, 3.3× on the long-room space" width="100%">
+  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: BRIR synthesis time of upstream ASH-Toolset (Python) vs MyBRIR (Rust/WASM) with the same SADIE-KEMAR listener and settings across five configurations — 6.9× faster at low resolution, 10.2× at medium, 9.9× at high, 11.0× on the long-room space and 7.1× on the 5-sector studio" width="100%">
 </p>
 
-- **Faster than upstream ASH-Toolset itself**: same listener (SADIE-KEMAR), same acoustic spaces and settings, same machine — 1.9× faster at low resolution, 1.1× at high resolution, **3.3× on the long-room space** (upstream 2.29 / 5.21 / 6.14 s vs MyBRIR 1.21 / 4.61 / 1.87 s, medians). Upstream is the single-process Python reference; MyBRIR runs the Rust/WASM core across a worker pool in the browser.
-- **~2× faster than MyBRIR's own previous JS worker engine** (G1 2.76s → 1.25s, res-high 10.11s → 4.72s, long room 4.07s → 1.97s, parametric 4.37s → 2.41s), warm caches, median of 3, identical outputs.
+- **7–11× faster than upstream ASH-Toolset itself**: same listener (SADIE-KEMAR), same acoustic spaces and settings, same machine, five configurations (upstream → MyBRIR medians):
+  AS-043 low res 1.72 s → 0.25 s (**6.9×**), medium 4.20 s → 0.41 s (**10.2×**), high 5.07 s → 0.51 s (**9.9×**),
+  AS-003 long room 3.84 s → 0.35 s (**11.0×**), AS-015 5-sector studio 1.93 s → 0.27 s (**7.1×**).
+  Upstream is the single-process Python reference; MyBRIR runs the Rust/WASM core across a worker pool in the browser.
+- **~2× faster than MyBRIR's own previous JS worker engine** (G1 2.76s → 1.25s, res-high 10.11s → 4.72s, long room 4.07s → 1.97s, parametric 4.37s → 2.41s), warm caches, median of 3, identical outputs. *Measured with the first ash-core build; the 1.0.0 FFT/linearity optimizations make the current build several times faster still (see the upstream comparison above).*
 - **Parallel by design:** elevation-partitioned worker sessions; DF calibration tiled by direction across every worker; SOFA IRs sharded per worker; independent spectrum-shaping tasks round-robin so they overlap.
 - **Accuracy is gated, not hand-waved:** the WASM core targets the upstream ASH-Toolset pipeline and is verified against the golden fixtures in `golden/` (−89 … −112 dB rel. RMS across spaces, resolutions and export rates; exact frame counts, crop and peaks).
 - **Real-time playback** stays on the upstream EffeTune SIMD WASM engine, so live monitoring and MUSHRA renders keep upstream semantics and latency.
+
+### Performance contributions
+
+The speedups above are contributions to the project by **tempora** (the 1.0.0 optimization PR: FFT stack, linearity pipeline, memory and sharding), layered on top of the upstream-equivalent pipeline (accuracy stays gated against `golden/`):
+
+- **Rust/WASM engine core** (`native/ash-core`): packed real FFT and planned convolution, per-section SOS/filtfilt, FFT-based reflective Gaussian smoothing, f64 cepstral min-phase design, parametric-EQ Levenberg–Marquardt with analytic Jacobian, BS.1770 loudness and log-grid spectra mapping.
+- **High-performance FFT stack**: `rustfft`/`realfft` with SIMD128, a pruned L1-resident 256→65536 real FFT for DF work, and a minimax pow-to-dB approximation for the 118M-call dB sums.
+- **Linearity decomposition** of DF calibration, post-peak and capture: per-worker room + LF/EQ bases precomputed once, exact SOS ring-down on 256-sample HRIRs, small-FFT EQ convolution, O(1) suffix-max tail peak scans.
+- **Parallel scheduling**: direction-tiled DF calibration and post-peak over a replicated grid, sharded SOFA uploads, room sectors split by azimuth across workers, stateless shaping tasks round-robin.
+- **Memory & lifecycle**: zero-copy direct-write WASM buffers, lazy grid allocation, 8-worker cap, idle pool teardown with active-session refcount, Float32 listener IR storage.
+- **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the analyzer's octave smoothing runs in a main-thread WASM instance.
 
 ## Quick start
 
@@ -158,6 +172,7 @@ always use `.` — normal browser behaviour.
 ASH-Toolset synthesis follows upstream by Shanon Pearce; SOFA/HRTF data via
 [sofacoustics.org](https://sofacoustics.org) and the ASH catalog labs; DSP
 semantics from EffeTune; speaker targets after Olive, Toole/Floyd and Harman.
+Performance optimization contributions by **tempora**.
 UI/theming adapted from [palipeli/pubicStaticBlog](https://github.com/palipeli/pubicStaticBlog).
 Link-preview image: `media/social-card.png`.
 
