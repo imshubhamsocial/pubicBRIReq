@@ -237,12 +237,25 @@
         enabled: false,
         source: "hrir", // "hrir" (anechoic preview) | "brir" (synthesized room set, js/29)
         brirSetMeta: null, // { key, fs, taps, spaceId, listenerName, generatedAt }
-        layout: "7.1", // "7.1" | "5.1"
+        // Upstream ASH/E-APO audio-channel modes (e_apo_config_creation):
+        // "2.0" | "upmix71" (2.0->7.1) | "upmix51" (2.0->5.1 enhancement) |
+        // "true51" | "true71" | "downmix71". `layout` kept as derived compat.
+        mode: "upmix71",
+        layout: "7.1", // derived: 2.0->"2.0", *51->"5.1", else "7.1"
+        profile: "enhanced", // "enhanced" (center-symmetrize + dezipper) | "exact" (upstream E-APO)
+        centerSymmetrize: true, // enhanced-profile center pair symmetrization
         method: "B", // "B" duplication+separation | "A" duplication only
         sideDelaySamples: 0,
         rearDelaySamples: 10,
         autoPreamp: true,
+        autoPreampMode: "all", // "all" (10-19k) | "low" (10-120 Hz) | "mid" (800-1200 Hz)
         preampDb: -5.8,
+        frontDirectDb: 0, // attenuation of the measured direct arrival on FL/FR/C (dB, <=0)
+        centerDirectDb: 0, // extra attenuation of only the real center's measured direct arrival (dB, <=0; Enhanced only)
+        decorrelateTail: true, // Enhanced profile: allpass diffusion of late tail (prep-time)
+        efficientCore: false, // run the 512-partition WASM variant (+512 spl latency, fewer MACs)
+        collapsePaths: true, // stereo modes: collapse 8 speakers to 2 basis convolutions (Enhanced)
+        calibDelays: [0, 0, 0, 0, 0, 0, 0, 0], // per-speaker fractional onset-alignment trims (samples)
         // Upstream ASH E-APO defaults (constants.py e_apo_*); azimuths signed
         // (negative = left), converted to ASH grid numbering in js/28.
         channels: {

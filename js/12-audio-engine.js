@@ -380,7 +380,7 @@
       return true;
     }
 
-    function buildDspBranch(ctx, brirBuffers, presetOverride = null, extraGainDb = 0.0) {
+    function buildDspBranch(ctx, brirBuffers, presetOverride = null, extraGainDb = 0.0, branchOpts = null) {
       const activePreset = presetOverride || state.preset;
       const fs = ctx.sampleRate;
       const nodes = [];
@@ -671,8 +671,9 @@
         }
       }
 
-      // Equalizer APO Overlay Stage
-      if (state.apoOverlay && state.apoOverlay.enabled) {
+      // Equalizer APO Overlay Stage (surround mode: applied post-stage in
+      // the js/28 correction chain instead — HpCF position, upstream order)
+      if (!branchOpts?.skipApo && state.apoOverlay && state.apoOverlay.enabled) {
         const pre = Number(state.apoOverlay.preampDb) || 0;
         if (Math.abs(pre) > 1e-5) {
           const gPre = track(ctx.createGain());
@@ -744,12 +745,24 @@
         mushraOverride && typeof getMushraAuditionBrir === "function"
           ? getMushraAuditionBrir()
           : null;
-      // Experimental virtual-7.1 (js/28): post-stage replaces the BRIR wet
-      // path — rebuild with a preset clone whose IR Reverb stage is off.
+      // Virtual Surround (js/28): post-stage replaces the BRIR wet path.
+      // Upstream E-APO order: pre-stage (commuting stages only) -> upmix ->
+      // BRIR sum -> correction (relocated stages + APO overlay, HpCF spot).
       const upmix71On = typeof isUpmix71ActiveForRebuild === "function" && isUpmix71ActiveForRebuild();
-      const upmixPreset = upmix71On && typeof sanitizePresetForUpmix71 === "function"
-        ? sanitizePresetForUpmix71(mushraOverride || state.preset)
-        : null;
+      let upmixPreset = null;
+      if (upmix71On && typeof splitSurroundPreset === "function") {
+        const split = splitSurroundPreset(mushraOverride || state.preset);
+        upmixPreset = split.prePreset;
+        upmix71PostSpec = {
+          stages: split.postStages,
+          apo: state.apoOverlay && state.apoOverlay.enabled ? JSON.parse(JSON.stringify(state.apoOverlay)) : null
+        };
+      } else if (upmix71On && typeof sanitizePresetForUpmix71 === "function") {
+        upmixPreset = sanitizePresetForUpmix71(mushraOverride || state.preset);
+        upmix71PostSpec = null;
+      } else {
+        try { upmix71PostSpec = null; } catch (_) {}
+      }
 
       let brirBuffers = null;
       if (!upmix71On && mushraBrirDesc?.channels) {
@@ -805,7 +818,7 @@
           return;
         }
       }
-      if (!nextBranch) nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride || upmixPreset, mushraMatchDb);
+      if (!nextBranch) nextBranch = buildDspBranch(ctx, brirBuffers, mushraOverride || upmixPreset, mushraMatchDb, upmix71On ? { skipApo: true } : null);
       audioEngine.dspInputBus.connect(nextBranch.input);
       nextBranch.output.connect(audioEngine.dspMasterGain);
 

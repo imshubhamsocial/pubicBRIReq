@@ -157,6 +157,9 @@
       let balanceVal = 0;
       let hasBalance = false;
       let brirAppliedInPipeline = false;
+      // Surround mode: non-commuting stages relocate post-BRIR (js/28 split).
+      const surroundGraphOn = !!state.upmix71?.enabled;
+      const surroundPostStages = [];
 
       // Prepare BRIR normalization factor
       let brirNormLinear = 1.0;
@@ -261,6 +264,10 @@
             continue;
           }
           if (!stage.enabled || !currentSectionOn) continue;
+          if (surroundGraphOn && typeof isUpmix71PostStage === "function" && isUpmix71PostStage(stage)) {
+            surroundPostStages.push(stage);
+            continue;
+          }
           const p = stage.parameters || {};
 
           if (stage.name === "Volume") {
@@ -342,6 +349,53 @@
       if (needPreApo) {
         for (let i = 0; i < GRID_SIZE; i++) {
           preApoRDbRaw[i] = rawIemR[i] + effeRDb[i];
+        }
+      }
+
+      // 3b. Surround post-correction stages (after BRIR aggregate, before
+      // APO overlay — upstream HpCF position; mirrors js/12 split).
+      if (surroundGraphOn && surroundPostStages.length) {
+        for (const stage of surroundPostStages) {
+          const p = stage.parameters || {};
+          if (stage.name === "Stereo Balance") {
+            const bl = Math.max(-1, Math.min(1, Number(p.bl) || 0));
+            if (Math.abs(bl) > 1e-5) {
+              hasBalance = true;
+              balanceVal = bl;
+              const gLDb = bl > 0 ? 20.0 * fastLog10(Math.max(1e-6, 1.0 - bl)) : 0.0;
+              const gRDb = bl < 0 ? 20.0 * fastLog10(Math.max(1e-6, 1.0 + bl)) : 0.0;
+              for (let i = 0; i < GRID_SIZE; i++) { effeLDb[i] += gLDb; effeRDb[i] += gRDb; }
+            }
+          } else if (stage.name === "Crossfeed Filter") {
+            const xfDb = evalCrossfeedGridDb(p.lv, p.dl, p.lf, fs);
+            for (let i = 0; i < GRID_SIZE; i++) { effeLDb[i] += xfDb[i]; effeRDb[i] += xfDb[i]; }
+          } else if (stage.name === "15Band PEQ" || stage.name === "PEQ") {
+            const ch = stage.channel === "L" || stage.channel === "R" ? stage.channel : "BOTH";
+            const applyL = ch === "BOTH" || ch === "L";
+            const applyR = ch === "BOTH" || ch === "R";
+            const mg = Number(p.mg) || 0;
+            if (applyL && mg !== 0) for (let i = 0; i < GRID_SIZE; i++) effeLDb[i] += mg;
+            if (applyR && mg !== 0) for (let i = 0; i < GRID_SIZE; i++) effeRDb[i] += mg;
+            for (let b = 0; b < 15; b++) {
+              if (!p[`e${b}`]) continue;
+              if (applyL) leftFilterCount++;
+              if (applyR) rightFilterCount++;
+              const rawType = (p[`t${b}`] || "pk").toLowerCase();
+              const isNoGain = NON_GAIN_FILTER_TYPES.has(rawType);
+              const gainVal = isNoGain ? 0.0 : (Number(p[`g${b}`]) || 0);
+              if (!isNoGain && Math.abs(gainVal) < 1e-6) continue;
+              let qEff = Number(p[`q${b}`]) || 1.0;
+              qEff = Math.max(0.1, qEff);
+              if (rawType === "ls" || rawType === "hs") qEff = Math.min(2.0, qEff);
+              const c = computeBiquadCoeffs(rawType, p[`f${b}`] || 1000, gainVal, qEff, fs);
+              for (let i = 0; i < GRID_SIZE; i++) {
+                const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[i], sinW[i], cos2W[i], sin2W[i])));
+                if (applyL) effeLDb[i] += db;
+                if (applyR) effeRDb[i] += db;
+              }
+            }
+          }
+          // Stereo Blend has no magnitude-graph model (none pre-existing).
         }
       }
 

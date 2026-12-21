@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261220-35";
+    const UPMIX71_ASSET_V = "20261221-49";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -32,6 +32,7 @@
     let upmix71FloatCache = null; // { key, floats }
     let upmix71HrirSeq = 0;
     let upmix71HrirTimer = null;
+    let upmix71CollapsedRebuildTimer = null;
     let upmix71IrCache = null; // { key, floats (16*taps contiguous), taps }
     let upmix71GridBuildPromise = null;
     let upmix71PrepBlocked = false; // test hook: toggle must never build
@@ -48,57 +49,170 @@
       return ((-a) % 360 + 360) % 360;
     }
 
-    // Upstream e_apo_config_creation.py matrix (factors rounded to 2dp as
-    // upstream). Method B sides/rears are pure difference signals; SUB = 0.
-    function computeUpmix71Matrix(cfg) {
-      const isB = !cfg || cfg.method !== "A";
-      const adj = isB ? 0.6237 : 0.8128;
-      const r2 = (v) => Math.round(v * 100) / 100;
-      const front = r2((isB ? 1.0 : 0.5) * adj);
-      const side = r2((isB ? 0.7 : 0.3) * adj);
-      const rear = r2((isB ? 0.5 : 0.3) * adj);
-      const center = r2((isB ? 0.7 : 0.2) * adj);
-      const m = new Float32Array(16);
-      const set = (s, l, r) => { m[s * 2] = l; m[s * 2 + 1] = r; };
-      set(0, front, 0); set(1, 0, front); set(2, center, center); set(3, 0, 0);
-      if (isB) {
-        set(4, side, -side); set(5, -side, side);
-        set(6, rear, -rear); set(7, -rear, rear);
-      } else {
-        set(4, side, 0); set(5, 0, side);
-        set(6, rear, 0); set(7, 0, rear);
+    // Upstream audio-channel modes (constants.AUDIO_CHANNELS) + upmix51
+    // enhancement. Input slots are physical stream channels:
+    // 0 FL, 1 FR, 2 C, 3 LFE, 4 SL, 5 SR, 6 RL, 7 RR (true51 WAV slots
+    // 4/5 are BL/BR and route to RL/RR rows). Matrix is 8 speakers x 8 slots.
+    const UPMIX71_MODES = ["2.0", "upmix71", "upmix51", "true51", "true71", "downmix71"];
+    let upmix71PostSpec = null; // { stages, apo } built by js/12 in surround mode
+    let upmix71McBuffer = null; // decoded multichannel file buffer (Phase 5)
+    let upmix71McSourceNode = null;
+
+    function upmix71ModeOf(cfg) {
+      if (cfg && UPMIX71_MODES.includes(cfg.mode)) return cfg.mode;
+      const l = cfg?.layout;
+      if (l === "2.0") return "2.0";
+      if (l === "5.1") return "upmix51";
+      return "upmix71";
+    }
+    function upmix71LayoutOfMode(mode) {
+      if (mode === "2.0") return "2.0";
+      if (mode === "upmix51" || mode === "true51") return "5.1";
+      return "7.1";
+    }
+    function upmix71IsMultichannelMode(cfg) {
+      const m = upmix71ModeOf(cfg || state.upmix71);
+      return m === "true51" || m === "true71" || m === "downmix71";
+    }
+    function upmix71Round1Db(v) {
+      const r = typeof roundHalfEven === "function" ? roundHalfEven(v * 10) / 10 : Math.round(v * 10) / 10;
+      return Math.max(-100, Math.min(20, r));
+    }
+    // One-time migration of legacy persisted state (layout/autoPreamp fields).
+    function migrateUpmix71State() {
+      const cfg = state.upmix71;
+      if (!cfg) return;
+      const firstMigration = !cfg._migratedV2;
+      if (!UPMIX71_MODES.includes(cfg.mode)) cfg.mode = upmix71ModeOf(cfg);
+      cfg.layout = upmix71LayoutOfMode(cfg.mode);
+      if (cfg.profile !== "exact" && cfg.profile !== "enhanced") cfg.profile = "enhanced";
+      if (typeof cfg.centerSymmetrize !== "boolean") cfg.centerSymmetrize = cfg.profile === "enhanced";
+      if (!["all", "low", "mid", "off"].includes(cfg.autoPreampMode)) {
+        cfg.autoPreampMode = cfg.autoPreamp === false ? "off" : "all";
+        // Legacy preampDb held the previous AUTO result, not a manual offset.
+        if (firstMigration && cfg.autoPreamp !== false) cfg.preampDb = 0;
       }
+      cfg.autoPreamp = cfg.autoPreampMode !== "off";
+      if (!isFinite(Number(cfg.frontDirectDb))) cfg.frontDirectDb = 0;
+      cfg.frontDirectDb = Math.max(-12, Math.min(0, Number(cfg.frontDirectDb) || 0));
+      if (!isFinite(Number(cfg.centerDirectDb))) cfg.centerDirectDb = 0;
+      cfg.centerDirectDb = Math.max(-18, Math.min(0, Number(cfg.centerDirectDb) || 0));
+      if (typeof cfg.decorrelateTail !== "boolean") cfg.decorrelateTail = true;
+      if (typeof cfg.efficientCore !== "boolean") cfg.efficientCore = false;
+      if (typeof cfg.collapsePaths !== "boolean") cfg.collapsePaths = true;
+      if (!Array.isArray(cfg.calibDelays) || cfg.calibDelays.length !== 8 || cfg.calibDelays.some((v) => !isFinite(Number(v)))) {
+        cfg.calibDelays = [0, 0, 0, 0, 0, 0, 0, 0];
+      } else {
+        cfg.calibDelays = cfg.calibDelays.map((v) => Math.max(0, Math.min(512, Number(v) || 0)));
+      }
+      cfg._migratedV2 = true;
+    }
+
+    // Upstream e_apo_config_creation.py routing for the selected mode
+    // (factors rounded 2dp half-even as Python round()). Method B
+    // sides/rears are pure difference signals; SUB=0 in upmix modes;
+    // true modes feed C+SUB into the center BRIR pair (gain_c), no LP.
+    function computeUpmix71Routing(cfgIn) {
+      const cfg = cfgIn || state.upmix71;
+      const mode = upmix71ModeOf(cfg);
+      const m = new Float32Array(64);
+      const set = (s, slot, v) => { m[s * 8 + slot] = v; };
+      const delays = new Float32Array(8);
+      const isB = !cfg || cfg.method !== "A";
+      if (mode === "2.0") {
+        set(0, 0, 1); set(1, 1, 1);
+      } else if (mode === "upmix71" || mode === "upmix51") {
+        const adj = isB ? 0.6237 : 0.8128;
+        const r2 = (v) => (typeof roundHalfEven === "function" ? roundHalfEven(v * 100) : Math.round(v * 100)) / 100;
+        const front = r2((isB ? 1.0 : 0.5) * adj);
+        const side = r2((isB ? 0.7 : 0.3) * adj);
+        const rear = r2((isB ? 0.5 : 0.3) * adj);
+        const center = r2((isB ? 0.7 : 0.2) * adj);
+        set(0, 0, front); set(1, 1, front);
+        set(2, 0, center); set(2, 1, center);
+        if (isB) {
+          set(4, 0, side); set(4, 1, -side); set(5, 0, -side); set(5, 1, side);
+          set(6, 0, rear); set(6, 1, -rear); set(7, 0, -rear); set(7, 1, rear);
+        } else {
+          set(4, 0, side); set(5, 1, side);
+          set(6, 0, rear); set(7, 1, rear);
+        }
+        if (mode === "upmix51") { m.fill(0, 6 * 8, 8 * 8); }
+        delays[4] = delays[5] = upmix71ClampNum(Number(cfg.sideDelaySamples) || 0, 0, 512, 0);
+        delays[6] = delays[7] = upmix71ClampNum(Number(cfg.rearDelaySamples) || 0, 0, 512, 0);
+        if (mode === "upmix51") { delays[6] = delays[7] = 0; }
+      } else if (mode === "true71") {
+        set(0, 0, 1); set(1, 1, 1);
+        set(2, 2, 1); set(2, 3, 1); // C+SUB
+        set(4, 4, 1); set(5, 5, 1); set(6, 6, 1); set(7, 7, 1);
+      } else if (mode === "true51") {
+        set(0, 0, 1); set(1, 1, 1);
+        set(2, 2, 1); set(2, 3, 1); // C+SUB
+        set(6, 4, 1); set(7, 5, 1); // WAV BL/BR -> RL/RR speakers
+      } else if (mode === "downmix71") {
+        const d = 0.707;
+        set(0, 0, 1); set(0, 2, d); set(0, 3, d); set(0, 4, d); set(0, 6, d);
+        set(1, 1, 1); set(1, 2, d); set(1, 3, d); set(1, 5, d); set(1, 7, d);
+      }
+      for (let s = 0; s < 8; s++) {
+        delays[s] = Math.max(0, delays[s] + (Number(cfg.calibDelays?.[s]) || 0));
+      }
+      const gains = new Float32Array(8);
+      for (let s = 0; s < 8; s++) gains[s] = upmix71SpeakerGainLin(cfg, s, mode);
+      return { mode, matrix: m, gains, delays };
+    }
+
+    // Legacy stereo-coeff view (16 floats [spk][L,R]) for older callers/tests.
+    function computeUpmix71Matrix(cfg) {
+      const r = computeUpmix71Routing(cfg);
+      const m = new Float32Array(16);
+      for (let s = 0; s < 8; s++) { m[s * 2] = r.matrix[s * 8]; m[s * 2 + 1] = r.matrix[s * 8 + 1]; }
       return m;
     }
 
-    function upmix71SpeakerGainLin(cfg, spkIdx, layout) {
+    function upmix71SpeakerActiveForMode(s, mode) {
+      if (s === 3) return false; // LFE is never a speaker (SUB=0 / C+SUB)
+      if (mode === "2.0" || mode === "downmix71") return s < 2;
+      if (mode === "upmix51") return s < 6;
+      if (mode === "true51") return s === 0 || s === 1 || s === 2 || s === 6 || s === 7;
+      return true;
+    }
+    function upmix71SpeakerGainLin(cfg, spkIdx, modeOrLayout) {
       const id = UPMIX71_SPEAKERS[spkIdx];
       const ch = cfg.channels[id];
       if (!ch || ch.muted) return 0;
-      if (layout === "2.0" && spkIdx >= 2) return 0;
-      if (layout === "5.1" && spkIdx >= 6) return 0;
+      const mode = UPMIX71_MODES.includes(modeOrLayout) ? modeOrLayout
+        : modeOrLayout === "2.0" ? "2.0"
+        : modeOrLayout === "5.1" ? "true51"
+        : modeOrLayout === "7.1" ? "upmix71"
+        : upmix71ModeOf(cfg);
+      if (!upmix71SpeakerActiveForMode(spkIdx, mode)) return 0;
       return upmix71Db2Lin(Number(ch.gainDb) || 0);
     }
 
-    // Upstream est_peak_gain_from_dir semantics: gain/coeff-weighted IRs
-    // summed per ear, FFT magnitude max over 10 Hz-19 kHz. Memoized by
-    // IR-set key + gains/method/layout (FFT cost ~100 ms at 131072).
+    // Upstream est_peak_gain_from_dir semantics: channel-gain-weighted IRs
+    // summed per ear (no upmix coeffs), rFFT magnitude leveled at the band
+    // ends (level_spectrum_ends, smooth 0), peak rounded 1dp (half-even).
+    // freqMode: "all" 10-19000 Hz | "low" 10-120 | "mid" 800-1200 (upstream
+    // AUTO_GAIN_METHODS). Display layouts "2.0"/"5.1"/"7.1" gate speakers
+    // upstream-style (5.1 display keeps RL/RR, zeroes SL/SR).
     let upmix71PeakCache = null;
-    function computeUpmix71PeakDbFromIr(layout) {
+    function computeUpmix71PeakDbFromIr(layout, freqMode = "all") {
       const ir = upmix71IrCache;
       if (!ir || !ir.floats || !ir.taps) return null;
       if (!String(ir.key || "").startsWith("brir:")) return null; // estimator is BRIR-set based (upstream)
       const cfg = state.upmix71;
-      const gainsKey = UPMIX71_SPEAKERS.map((id) => `${id}:${cfg.channels[id].gainDb}:${cfg.channels[id].muted ? 1 : 0}`).join(",") + `|${cfg.method}|${layout}`;
+      const gainsKey = UPMIX71_SPEAKERS.map((id) => `${id}:${cfg.channels[id].gainDb}:${cfg.channels[id].muted ? 1 : 0}`).join(",") + `|${layout}|${freqMode}`;
       const key = `${ir.key}|${gainsKey}`;
       if (upmix71PeakCache && upmix71PeakCache.key === key) return upmix71PeakCache.db;
+      const range = freqMode === "low" ? [10, 120] : freqMode === "mid" ? [800, 1200] : [10, 19000];
       const taps = ir.taps, rate = ir.rate || 48000;
       const nFft = Math.max(65536, nextPowerOf2(2 * taps));
+      const half = (nFft >> 1) + 1;
       let peakDb = -120;
       for (let ear = 0; ear < 2; ear++) {
         const re = new Float64Array(nFft), im = new Float64Array(nFft);
         for (let s = 0; s < 8; s++) {
-          // Upstream est sums channel-gain-weighted BRIRs (no upmix coeffs).
           const w = upmix71SpeakerGainLin(cfg, s, layout);
           if (!w) continue;
           const src = ir.floats.subarray((s * 2 + ear) * taps, (s * 2 + ear + 1) * taps);
@@ -106,68 +220,420 @@
         }
         computeRadix2FFT(re, im);
         const binHz = rate / nFft;
-        const b0 = Math.max(1, Math.floor(10 / binHz)), b1 = Math.min(nFft >> 1, Math.ceil(19000 / binHz));
+        const loBin = Math.max(0, Math.floor(range[0] / binHz));
+        const hiBin = Math.min(half - 1, Math.floor(range[1] / binHz));
         let mx = 0;
-        for (let b = b0; b <= b1; b++) {
-          const mag = Math.hypot(re[b], im[b]);
+        for (let b = 0; b < half; b++) {
+          // level_spectrum_ends: outside-band bins take the edge values.
+          const bb = b < loBin ? loBin : b >= hiBin ? Math.max(loBin, hiBin - 1) : b;
+          const mag = Math.hypot(re[bb], im[bb]);
           if (mag > mx) mx = mag;
         }
         if (mx > 0) peakDb = Math.max(peakDb, 20.0 * Math.log10(mx));
       }
+      peakDb = typeof roundHalfEven === "function" ? roundHalfEven(peakDb * 10) / 10 : peakDb;
       upmix71PeakCache = { key, db: peakDb };
       return peakDb;
     }
 
-    function computeUpmix71PeakDb(layout) {
+    function computeUpmix71PeakDb(layout, freqMode) {
       try {
-        const db = computeUpmix71PeakDbFromIr(layout);
+        const db = computeUpmix71PeakDbFromIr(layout, freqMode);
         if (db !== null && isFinite(db)) return db;
       } catch (_) {}
       return computeUpmix71WorstCaseDb(layout);
     }
 
-    // Upstream "Prevent All Clipping": normalize the 2.0-stereo summed peak
-    // to 0 dB regardless of layout (callbacks.py e_apo_config_acquire).
+    // Upstream auto-gain (callbacks.e_apo_config_write): new overall gain =
+    // manual gain_oa − estimated 2.0 peak (band per AUTO_GAIN_METHODS),
+    // clamped −100…+20, written rounded 1dp. HpCF spectrum term of the
+    // upstream estimator is omitted (post-correction magnitude is not part
+    // of the local estimator; documented deviation, peak displays unaffected
+    // in the common flat-post case).
     function computeUpmix71AutoPreampDb() {
-      const est2 = computeUpmix71PeakDb("2.0");
-      return Math.max(-24, Math.min(0, -est2));
+      const cfg = state.upmix71;
+      const mode = ["all", "low", "mid", "off"].includes(cfg.autoPreampMode)
+        ? cfg.autoPreampMode : cfg.autoPreamp === false ? "off" : "all";
+      if (mode === "off") return upmix71Round1Db(Number(cfg.preampDb) || 0);
+      const est = computeUpmix71PeakDb("2.0", mode);
+      return upmix71Round1Db((Number(cfg.preampDb) || 0) - est);
     }
 
-    // Worst-case coherent per-input summation (fallback when no IR set).
+    // Worst-case coherent per-slot summation (fallback when no IR set).
     function computeUpmix71WorstCaseDb(layout) {
       const cfg = state.upmix71;
-      const coeffs = computeUpmix71Matrix(cfg);
+      const routing = computeUpmix71Routing(cfg);
       let worst = 0;
-      for (let input = 0; input < 2; input++) {
+      for (let slot = 0; slot < 8; slot++) {
         let sum = 0;
         for (let s = 0; s < 8; s++) {
           const g = upmix71SpeakerGainLin(cfg, s, layout);
           if (!g) continue;
-          const c = s === 3 ? 0.5 * coeffs[s * 2] : coeffs[s * 2 + input];
-          sum += Math.abs(c) * g;
+          sum += Math.abs(routing.matrix[s * 8 + slot]) * g;
         }
         if (sum > worst) worst = sum;
       }
       return worst > 0 ? 20.0 * Math.log10(worst) : 0;
     }
 
-    // 64-word parameter block shared by the WASM core and the mirror stage.
+    // 128-word parameter block (ABI 3) shared by the WASM core and mirror:
+    // 0..63 routing matrix [spk][slot], 64..71 gains, 72..79 delays,
+    // 80 preamp lin, 81 exact-profile flag, 82 taps.
     function computeUpmix71Params(rate, taps = 256) {
       const cfg = state.upmix71;
-      const p = new Float32Array(64);
-      p.set(computeUpmix71Matrix(cfg), 0);
-      const delays = [0, 0, 0, 0, cfg.sideDelaySamples, cfg.sideDelaySamples, cfg.rearDelaySamples, cfg.rearDelaySamples];
+      migrateUpmix71State();
+      const routing = computeUpmix71Routing(cfg);
+      const p = new Float32Array(128);
+      p.set(routing.matrix, 0);
       for (let s = 0; s < 8; s++) {
-        p[16 + s] = upmix71SpeakerGainLin(cfg, s, cfg.layout);
-        p[24 + s] = upmix71ClampNum(Number(delays[s]) || 0, 0, 512, 0);
+        p[64 + s] = routing.gains[s];
+        const dTot = Math.max(0, routing.delays[s]);
+        const dInt = Math.floor(dTot);
+        p[72 + s] = dInt;
+        p[83 + s] = Math.max(0, Math.min(0.999, dTot - dInt));
       }
-      p[32] = cfg.autoPreamp
-        ? upmix71Db2Lin(computeUpmix71AutoPreampDb())
-        : upmix71Db2Lin(Number(cfg.preampDb) || 0);
-      const lp = computeBiquadCoeffs("lp", 120, 0, 0.7071, rate);
-      p[33] = lp.b0; p[34] = lp.b1; p[35] = lp.b2; p[36] = lp.a1; p[37] = lp.a2;
-      p[38] = taps;
+      p[80] = upmix71Db2Lin(computeUpmix71AutoPreampDb());
+      p[81] = cfg.profile === "exact" ? 1 : 0;
+      p[82] = taps;
       return p;
+    }
+
+    // Neighbor-direction blend for interpolation (js/29 capture): aligns the
+    // neighbor pair's direct peak to the main pair's per ear (integer shift,
+    // comb-free), blends w, then restores each ear's original energy. Used
+    // only when the nearest *measured* SOFA direction is >=1.5 deg off the
+    // requested grid direction (weight = |offset|/5deg, capped 0.5); exact
+    // measured directions (the common case) are untouched.
+    function blendNeighborPair(mainSegs, neighSegs, w, fs) {
+      const len = mainSegs[0].length;
+      const searchN = Math.max(32, Math.min(len, Math.round(0.010 * (fs || 48000))));
+      return mainSegs.map((main, ear) => {
+        const neigh = neighSegs[ear];
+        const pkM = measureDirectWindow(Float64Array.from(main, (v) => Math.abs(v)), searchN).peak;
+        const pkN = measureDirectWindow(Float64Array.from(neigh, (v) => Math.abs(v)), searchN).peak;
+        const shift = pkM - pkN;
+        const out = new Float32Array(len);
+        let eMain = 0, eOut = 0;
+        for (let i = 0; i < len; i++) {
+          const j = i - shift;
+          const nv = (j >= 0 && j < len) ? neigh[j] : 0;
+          const v = (1 - w) * main[i] + w * nv;
+          out[i] = v;
+          eMain += main[i] * main[i];
+          eOut += v * v;
+        }
+        if (eOut > 0 && eMain > 0) {
+          const s = Math.sqrt(eMain / eOut);
+          for (let i = 0; i < len; i++) out[i] *= s;
+        }
+        return out;
+      });
+    }
+
+    // --- Late-tail decorrelation (Enhanced profile only) ---
+    // Measured early/late boundary per path: 5 ms block-RMS envelope after
+    // the direct peak; boundary = first block 20 dB below the early peak
+    // envelope (next 3 blocks also below -15 dB), clamped to
+    // [peak+5 ms, peak+120 ms]. Late tail is diffused with two seeded
+    // first-order allpass sections (|H|=1: magnitude/energy preserving,
+    // phase decorrelating between ears/speakers — the direct/early cues and
+    // the measured D/R ratio are untouched). Allpass runs from a pre-roll
+    // window before the boundary and is crossfaded in over 5 ms; the
+    // processed tail is energy-normalized to the original tail per path.
+    function measureTailBoundary(seg, fs) {
+      const len = seg.length;
+      const searchN = Math.max(32, Math.min(len, Math.round(0.010 * fs)));
+      let peak = 0, pk = -1;
+      for (let i = 0; i < searchN; i++) { const a = Math.abs(seg[i]); if (a > pk) { pk = a; peak = i; } }
+      const block = Math.max(8, Math.round(0.005 * fs));
+      const nBlocks = Math.max(1, Math.floor((len - peak) / block));
+      const env = new Float64Array(nBlocks);
+      for (let b = 0; b < nBlocks; b++) {
+        let e = 0; const s0 = peak + b * block;
+        for (let i = s0; i < Math.min(len, s0 + block); i++) e += seg[i] * seg[i];
+        env[b] = Math.sqrt(e / block);
+      }
+      let ref = 0;
+      for (let b = 0; b < Math.min(3, nBlocks); b++) ref = Math.max(ref, env[b]);
+      const loBound = peak + Math.round(0.005 * fs);
+      const hiBound = Math.min(len, peak + Math.round(0.120 * fs));
+      if (!(ref > 0)) return Math.min(hiBound, loBound);
+      for (let b = 1; b + 3 < nBlocks; b++) {
+        if (env[b] < ref * 0.1 && env[b + 1] < ref * 0.178 && env[b + 2] < ref * 0.178 && env[b + 3] < ref * 0.178) {
+          return Math.max(loBound, Math.min(hiBound, peak + b * block));
+        }
+      }
+      return hiBound;
+    }
+    function applyTailDecorrelationSegs(segs, fs) {
+      const fade = Math.max(16, Math.round(0.005 * fs));
+      segs.forEach((seg, p) => {
+        const len = seg.length;
+        const boundary = measureTailBoundary(seg, fs);
+        if (boundary + fade + 64 >= len) return;
+        // Deterministic per-path seeds (LCG).
+        let seed = (0x9E3779B9 ^ Math.imul(p + 1, 2654435761) ^ len) >>> 0;
+        const rnd = () => { seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296; };
+        const sections = [
+          { g: 0.65, d: Math.max(8, Math.round((0.003 + 0.017 * rnd()) * fs)) },
+          { g: 0.45, d: Math.max(8, Math.round((0.003 + 0.017 * rnd()) * fs)) }
+        ];
+        // Run diffusion from a pre-roll window starting maxD before the
+        // boundary (zero state there): the processed tail then contains no
+        // recirculated direct-peak energy (running from sample 0 pumped
+        // direct energy into the tail and skewed per-ear ILD by several dB
+        // in bench measurements — fixed per measurement, not assumed).
+        const maxD = Math.max(...sections.map((s) => s.d));
+        const start = Math.max(0, boundary - maxD);
+        let cur = Float64Array.from(seg.subarray(start));
+        const clen = cur.length;
+        for (const { g, d } of sections) {
+          const inp = cur;
+          const out = new Float64Array(clen);
+          for (let n = 0; n < clen; n++) {
+            const xd = n - d >= 0 ? inp[n - d] : 0;
+            const yd = n - d >= 0 ? out[n - d] : 0;
+            out[n] = xd + g * yd - g * inp[n];
+          }
+          cur = out;
+        }
+        // Energy-normalize the processed tail to the original tail energy.
+        let eOrig = 0, eProc = 0;
+        for (let i = boundary; i < len; i++) { eOrig += seg[i] * seg[i]; eProc += cur[i - start] * cur[i - start]; }
+        const scale = eProc > 0 && eOrig > 0 ? Math.sqrt(eOrig / eProc) : 1.0;
+        for (let i = boundary; i < Math.min(len, boundary + fade); i++) {
+          const u = (i - boundary) / fade;
+          const w = 0.5 - 0.5 * Math.cos(Math.PI * u);
+          seg[i] = seg[i] * (1 - w) + cur[i - start] * scale * w;
+        }
+        for (let i = boundary + fade; i < len; i++) seg[i] = cur[i - start] * scale;
+      });
+      return segs;
+    }
+
+    // --- Collapsed stereo rendering (Enhanced, stereo-input modes) ---
+    // 8 speakers are linear combos of L/R: pre-sum per ear per basis input
+    // into 2 virtual speakers (L-basis, R-basis) with identity routing.
+    // Gains/delays bake into the sums (fractional delay = linear interp
+    // shift). Mathematically identical to the expanded graph; param changes
+    // rebuild the sums (debounced in upmix71ApplyParamsLive).
+    function computeCollapsedRender(floats, taps, fs) {
+      const cfg = state.upmix71;
+      migrateUpmix71State();
+      const routing = computeUpmix71Routing(cfg);
+      const maxD = Math.max(0, ...Array.from(routing.delays));
+      const newTaps = taps + Math.ceil(maxD) + 1;
+      const out = new Float32Array(16 * newTaps);
+      for (let b = 0; b < 2; b++) {
+        for (let ear = 0; ear < 2; ear++) {
+          const acc = out.subarray((b * 2 + ear) * newTaps, (b * 2 + ear + 1) * newTaps);
+          for (let s = 0; s < 8; s++) {
+            const w = routing.matrix[s * 8 + b] * routing.gains[s];
+            if (!w) continue;
+            const dTot = Math.max(0, routing.delays[s]);
+            const dInt = Math.floor(dTot);
+            const frac = dTot - dInt;
+            const src = floats.subarray((s * 2 + ear) * taps, (s * 2 + ear + 1) * taps);
+            for (let i = 0; i < taps; i++) {
+              const v = src[i] * w;
+              acc[i + dInt] += v * (1 - frac);
+              if (frac > 0) acc[i + dInt + 1] += v * frac;
+            }
+          }
+        }
+      }
+      const p = computeUpmix71Params(fs, newTaps);
+      p.fill(0, 0, 64);
+      p[0] = 1; p[8 + 1] = 1;
+      for (let s = 0; s < 8; s++) { p[64 + s] = s < 2 ? 1 : 0; p[72 + s] = 0; p[83 + s] = 0; }
+      return { floats: out, taps: newTaps, params: p, collapsed: true };
+    }
+    function getStageRenderData(irSet) {
+      const cfg = state.upmix71;
+      migrateUpmix71State();
+      const collapsed = cfg.collapsePaths !== false && cfg.profile !== "exact" && !upmix71IsMultichannelMode(cfg);
+      if (!collapsed) {
+        return { floats: irSet.floats, taps: irSet.taps, params: computeUpmix71Params(irSet.rate, irSet.taps), collapsed: false };
+      }
+      return computeCollapsedRender(irSet.floats, irSet.taps, irSet.rate);
+    }
+    function upmix71StageKey(backend, irSet, render) {
+      let key = `${backend}|${irSet.key}|coll${render.collapsed ? 1 : 0}|eff${state.upmix71.efficientCore ? 1 : 0}`;
+      if (render.collapsed) {
+        // Collapsed sums bake routing into the IRs, so any routing/preamp
+        // change must rebuild the render (and therefore the stage).
+        try {
+          const r = computeUpmix71Routing(state.upmix71);
+          const sig = [
+            r.mode,
+            ...Array.from(r.matrix).map((v) => v.toFixed(4)),
+            ...Array.from(r.gains).map((v) => v.toFixed(6)),
+            ...Array.from(r.delays).map((v) => v.toFixed(4)),
+            computeUpmix71AutoPreampDb().toFixed(3),
+            state.upmix71.profile === "exact" ? 1 : 0
+          ].join(",");
+          let h = 2166136261;
+          for (let i = 0; i < sig.length; i++) { h ^= sig.charCodeAt(i); h = Math.imul(h, 16777619); }
+          key += `|rs${(h >>> 0).toString(36)}`;
+        } catch (_) {}
+      }
+      return key;
+    }
+
+    // --- Onset auto-calibration (fractional per-speaker delay trims) ---
+    // Reference = median direct-peak tap across speakers (ipsi ear; center
+    // averaged). Trim = reference - peak (parabolic-refined), normalized so
+    // the minimum trim is 0 (global delay is irrelevant). Applied via
+    // cfg.calibDelays in computeUpmix71Routing.
+    function computeUpmix71CalibTrims(irSet) {
+      const { floats, taps, rate } = irSet;
+      const searchN = Math.max(32, Math.min(taps, Math.round(0.010 * rate)));
+      const peakFracOf = (seg) => {
+        const win = measureDirectWindow(Float64Array.from(seg, (v) => Math.abs(v)), searchN);
+        const p = win.peak;
+        const a0 = p > 0 ? Math.abs(seg[p - 1]) : 0;
+        const a1 = Math.abs(seg[p]);
+        const a2 = p + 1 < seg.length ? Math.abs(seg[p + 1]) : 0;
+        const den = a0 - 2 * a1 + a2;
+        let off = den < 0 ? 0.5 * (a0 - a2) / den : 0;
+        if (!isFinite(off)) off = 0;
+        return p + Math.max(-1, Math.min(1, off));
+      };
+      const peaks = new Float64Array(8);
+      for (let s = 0; s < 8; s++) {
+        const segL = floats.subarray((s * 2) * taps, (s * 2 + 1) * taps);
+        const segR = floats.subarray((s * 2 + 1) * taps, (s * 2 + 2) * taps);
+        if (s === 2) peaks[s] = 0.5 * (peakFracOf(segL) + peakFracOf(segR));
+        else if (s === 1 || s === 5 || s === 7) peaks[s] = peakFracOf(segR);
+        else peaks[s] = peakFracOf(segL);
+      }
+      const act = [0, 1, 2, 4, 5, 6, 7].map((s) => peaks[s]).sort((a, b) => a - b);
+      const median = act[act.length >> 1];
+      const trims = new Float64Array(8);
+      let mn = Infinity;
+      for (const s of [0, 1, 2, 4, 5, 6, 7]) { trims[s] = median - peaks[s]; mn = Math.min(mn, trims[s]); }
+      if (mn < 0) for (let s = 0; s < 8; s++) trims[s] -= mn;
+      trims[3] = 0;
+      return { peaks, trims, median };
+    }
+    async function calibrateUpmix71Delays() {
+      try {
+        ensureAudioContextInitialized();
+        const irSet = await ensureUpmix71IrSet(audioEngine.ctx.sampleRate);
+        if (!irSet) throw new Error("surround data not prepared yet");
+        const { trims, peaks, median } = computeUpmix71CalibTrims(irSet);
+        state.upmix71.calibDelays = Array.from(trims);
+        upmix71ApplyParamsLive();
+        if (typeof recalculateAll === "function") recalculateAll();
+        showToast(`Speaker timing aligned. Median first arrival: ${median.toFixed(1)} samples; added delays: ${Array.from(trims).map((v) => v.toFixed(1)).join(", ")} samples.`, "success");
+        return Array.from(trims);
+      } catch (err) {
+        showToast(`Calibration failed: ${err.message || err}`, "error");
+        return null;
+      }
+    }
+
+    // --- Layout presets (within the fixed 8-speaker graph) ---
+    // tslike (measured on AS-001 x B&K 4128C set, coordinate descent vs the
+    // TS phantom: center D/R 0.734 vs ref 0.778, IACC0 0.774 vs 0.762):
+    // Method A lowers relative center dominance vs B; fronts-direct -3 dB
+    // lowers front D/R; sides/rears -9 dB reduce pan smear while retaining
+    // a measurable surround share. Checked first by the matcher below.
+    const UPMIX71_LAYOUT_PRESETS = {
+      tslike: {
+        mode: "upmix71", az: { FL: -30, FR: 30, C: 0, SL: -90, SR: 90, RL: -135, RR: 135 }, muted: { LFE: true },
+        ext: {
+          method: "A", profile: "enhanced", frontDirectDb: -3, centerDirectDb: 0, decorrelateTail: true,
+          sideDelaySamples: 0, rearDelaySamples: 10,
+          gainDb: { FL: 0, FR: 0, C: 0, LFE: 0, SL: -9, SR: -9, RL: -9, RR: -9 }
+        }
+      },
+      reference: { mode: "upmix71", az: { FL: -30, FR: 30, C: 0, SL: -90, SR: 90, RL: -135, RR: 135 }, muted: { LFE: true } },
+      itu51: { mode: "upmix51", az: { FL: -30, FR: 30, C: 0, SL: -120, SR: 120, RL: -135, RR: 135 }, muted: { LFE: true, RL: true, RR: true } },
+      wide: { mode: "upmix71", az: { FL: -45, FR: 45, C: 0, SL: -90, SR: 90, RL: -135, RR: 135 }, muted: { LFE: true } },
+      narrow: { mode: "upmix71", az: { FL: -20, FR: 20, C: 0, SL: -90, SR: 90, RL: -135, RR: 135 }, muted: { LFE: true } }
+    };
+    const UPMIX71_PRESET_NATIVE_EXT = {
+      method: "B", profile: "enhanced", frontDirectDb: 0, centerDirectDb: 0, decorrelateTail: true,
+      sideDelaySamples: 0, rearDelaySamples: 10,
+      gainDb: { FL: 0, FR: 0, C: 0, LFE: 0, SL: 0, SR: 0, RL: 0, RR: 0 }
+    };
+    function upmix71CurrentLayoutPresetName(cfgIn) {
+      const cfg = cfgIn || state.upmix71;
+      const mode = upmix71ModeOf(cfg);
+      for (const [name, pr] of Object.entries(UPMIX71_LAYOUT_PRESETS)) {
+        if (pr.mode !== mode) continue;
+        let ok = true;
+        for (const id of UPMIX71_SPEAKERS) {
+          const ch = cfg.channels[id];
+          if (!ch) { ok = false; break; }
+          if (pr.az[id] !== undefined && Number(ch.azimuthDeg) !== pr.az[id]) { ok = false; break; }
+          if ((Number(ch.elevationDeg) || 0) !== 0) { ok = false; break; }
+          if (!!ch.muted !== !!(pr.muted && pr.muted[id])) { ok = false; break; }
+        }
+        if (ok && name === "tslike" && pr.ext) {
+          const e = pr.ext;
+          if (cfg.method !== e.method || cfg.profile !== e.profile) ok = false;
+          else if ((Number(cfg.frontDirectDb) || 0) !== e.frontDirectDb) ok = false;
+          else if ((Number(cfg.centerDirectDb) || 0) !== e.centerDirectDb) ok = false;
+          else if (!!cfg.decorrelateTail !== e.decorrelateTail) ok = false;
+          else if (Number(cfg.sideDelaySamples) !== e.sideDelaySamples) ok = false;
+          else if (Number(cfg.rearDelaySamples) !== e.rearDelaySamples) ok = false;
+          else {
+            for (const id of UPMIX71_SPEAKERS) {
+              if (Number(cfg.channels[id].gainDb) !== (e.gainDb[id] || 0)) { ok = false; break; }
+            }
+          }
+        }
+        if (ok) return name;
+      }
+      return "";
+    }
+    function applyUpmix71LayoutPreset(name) {
+      const pr = UPMIX71_LAYOUT_PRESETS[name];
+      if (!pr) return false;
+      migrateUpmix71State();
+      const cfg = state.upmix71;
+      const prepBefore = `${cfg.profile}|${cfg.frontDirectDb}|${cfg.centerDirectDb}|${cfg.decorrelateTail}`;
+      cfg.mode = pr.mode;
+      cfg.layout = upmix71LayoutOfMode(pr.mode);
+      // Extended fields: preset values, else native defaults (so picking
+      // Reference after TS-like fully restores the native setup).
+      const ext = { ...UPMIX71_PRESET_NATIVE_EXT, ...(pr.ext || {}), gainDb: { ...UPMIX71_PRESET_NATIVE_EXT.gainDb, ...((pr.ext && pr.ext.gainDb) || {}) } };
+      cfg.method = ext.method;
+      cfg.profile = ext.profile;
+      cfg.centerSymmetrize = ext.profile === "enhanced";
+      cfg.frontDirectDb = ext.frontDirectDb;
+      cfg.centerDirectDb = ext.centerDirectDb;
+      cfg.decorrelateTail = ext.decorrelateTail;
+      cfg.sideDelaySamples = ext.sideDelaySamples;
+      cfg.rearDelaySamples = ext.rearDelaySamples;
+      for (const id of UPMIX71_SPEAKERS) {
+        const ch = cfg.channels[id];
+        if (pr.az[id] !== undefined) ch.azimuthDeg = pr.az[id];
+        ch.elevationDeg = 0;
+        ch.muted = !!(pr.muted && pr.muted[id]);
+        ch.gainDb = ext.gainDb[id] || 0;
+      }
+      const prepAfter = `${cfg.profile}|${cfg.frontDirectDb}|${cfg.centerDirectDb}|${cfg.decorrelateTail}`;
+      const prepChanged = prepBefore !== prepAfter;
+      if (prepChanged) {
+        upmix71IrCache = null;
+        upmix71PathSpectra = null;
+        upmix71AggCache = null;
+      }
+      syncUpmix71PanelFromState();
+      upmix71ApplyParamsLive();
+      upmix71BuildDiagram();
+      if (prepChanged) upmix71ScheduleHrirRefresh();
+      if (cfg.source === "brir") {
+        upmix71RefreshStatus();
+        showToast(`Layout preset applied — regenerate the surround BRIR set for the new directions.`, "warn");
+      } else if (!prepChanged) {
+        upmix71ScheduleHrirRefresh();
+      }
+      if (typeof recalculateAll === "function") recalculateAll();
+      return true;
     }
 
     function sanitizePresetForUpmix71(preset) {
@@ -177,6 +643,125 @@
         if (s.name === "IR Reverb") s.enabled = false;
       }
       return clone;
+    }
+
+    // Stages whose effect does NOT commute with upmix+BRIR (upstream chain
+    // applies correction AFTER the binaural sum, HpCF position): L/R-only
+    // PEQ, Stereo Balance, Stereo Blend, Crossfeed. BOTH PEQ/Tilt/Volume are
+    // LTI/gain and commute, so they stay pre-stage.
+    function isUpmix71PostStage(stage) {
+      if (!stage || !stage.enabled) return false;
+      if (stage.name === "15Band PEQ" || stage.name === "PEQ") {
+        return stage.channel === "L" || stage.channel === "R";
+      }
+      return stage.name === "Stereo Balance" || stage.name === "Stereo Blend" || stage.name === "Crossfeed Filter";
+    }
+    // Split a preset for surround mode: prePreset (sanitized, post stages
+    // disabled) runs before the upmix stage; postStages run after the sum.
+    function splitSurroundPreset(preset) {
+      const prePreset = sanitizePresetForUpmix71(preset);
+      const postStages = [];
+      if (prePreset && Array.isArray(prePreset.pipeline)) {
+        for (const s of prePreset.pipeline) {
+          if (isUpmix71PostStage(s)) {
+            postStages.push(JSON.parse(JSON.stringify(s)));
+            s.enabled = false;
+          }
+        }
+      }
+      return { prePreset, postStages };
+    }
+    // Center-pair symmetrization (enhanced profile): a true az-0 source has
+    // mirror-image ear IRs; (L+R)/2 into both ears removes nearest-direction
+    // and sector asymmetry from the center speaker only. Idempotent.
+    function symmetrizeCenterPairInFloats(floats, taps) {
+      const lBase = 4 * taps, rBase = 5 * taps; // C speaker paths (spk idx 2)
+      for (let i = 0; i < taps; i++) {
+        const avg = 0.5 * (floats[lBase + i] + floats[rBase + i]);
+        floats[lBase + i] = avg;
+        floats[rBase + i] = avg;
+      }
+      return floats;
+    }
+
+    // Measured direct-arrival window for one path: peak tap within the first
+    // 10 ms; extent starts as the contiguous run above 10% of peak magnitude,
+    // then widened x6 (min half-width 16, cap 1.5 ms = 15% of the search
+    // span). The widening factor/cap are calibrated by experiment, not
+    // assumed: capturing FL/C pairs at ASH direct gains 0 vs -6 dB and
+    // isolating the difference (direct component) shows its energy
+    // plateauing by +-64 samples @48k (1.3 ms) around the peak — the sharp
+    // 10% run alone held only 15-60% of it.
+    function measureDirectWindow(absArr, searchN) {
+      const len = absArr.length;
+      const n = Math.max(1, Math.min(searchN, len));
+      let peak = 0, pk = -1;
+      for (let i = 0; i < n; i++) { const a = absArr[i]; if (a > pk) { pk = a; peak = i; } }
+      if (!(pk > 0)) return { peak, lo: 0, hi: Math.min(len - 1, 16) };
+      const thr = pk * 0.1;
+      let lo = peak;
+      while (lo > 0 && absArr[lo - 1] > thr) lo--;
+      let hi = peak;
+      while (hi < len - 1 && absArr[hi + 1] > thr) hi++;
+      const capHalf = Math.max(16, Math.round(n * 0.15));
+      const halfL = Math.min(capHalf, Math.max(16, Math.ceil((peak - lo) * 6)));
+      const halfR = Math.min(capHalf, Math.max(16, Math.ceil((hi - peak) * 6)));
+      lo = Math.max(0, peak - halfL);
+      hi = Math.min(len - 1, peak + halfR);
+      return { peak, lo, hi };
+    }
+    function applyDirectWindowGain(seg, win, gainLin) {
+      const span = Math.max(1, win.hi - win.lo);
+      const cut = 1.0 - gainLin;
+      for (let i = win.lo; i <= win.hi; i++) {
+        const u = (i - win.lo) / span;
+        const hann = 0.5 - 0.5 * Math.cos(2 * Math.PI * u);
+        seg[i] *= (1.0 - hann * cut);
+      }
+    }
+    // Attenuate the measured direct arrival on FL/FR/C paths (segs[0..5]) by
+    // db (<=0). Center uses ONE common window from combined |L|+|R| so its
+    // interaural cues are preserved. Mutates seg views in place.
+    function applyFrontDirectAttenuationSegs(segs, fs, db) {
+      if (!(db < -0.01)) return segs;
+      const gainLin = upmix71Db2Lin(db);
+      const len = segs[0].length;
+      const searchN = Math.max(32, Math.min(len, Math.round(0.010 * (fs || 48000))));
+      for (let s = 0; s < 3; s++) {
+        if (s < 2) {
+          for (let ear = 0; ear < 2; ear++) {
+            const seg = segs[s * 2 + ear];
+            const win = measureDirectWindow(Float64Array.from(seg, (v) => Math.abs(v)), searchN);
+            applyDirectWindowGain(seg, win, gainLin);
+          }
+        } else {
+          const L = segs[4], R = segs[5];
+          const comb = new Float64Array(len);
+          for (let i = 0; i < len; i++) comb[i] = Math.abs(L[i]) + Math.abs(R[i]);
+          const win = measureDirectWindow(comb, searchN);
+          applyDirectWindowGain(L, win, gainLin);
+          applyDirectWindowGain(R, win, gainLin);
+        }
+      }
+      return segs;
+    }
+
+    // Center-only pull-back: same measured-window method as the fronts
+    // slider, but applied only to the real center speaker (segs[4..5]) with
+    // one common window, after symmetrization. This lowers the center's
+    // direct/reverberant ratio (farther) without touching FL/FR or level cues.
+    function applyCenterDirectAttenuationSegs(segs, fs, db) {
+      if (!(db < -0.01)) return segs;
+      const gainLin = upmix71Db2Lin(db);
+      const len = segs[4].length;
+      const searchN = Math.max(32, Math.min(len, Math.round(0.010 * (fs || 48000))));
+      const L = segs[4], R = segs[5];
+      const comb = new Float64Array(len);
+      for (let i = 0; i < len; i++) comb[i] = Math.abs(L[i]) + Math.abs(R[i]);
+      const win = measureDirectWindow(comb, searchN);
+      applyDirectWindowGain(L, win, gainLin);
+      applyDirectWindowGain(R, win, gainLin);
+      return segs;
     }
 
     function isUpmix71ActiveForRebuild() {
@@ -299,24 +884,42 @@
       return pairs44100;
     }
 
-    // Window (state.brirTimeWindow, as 4ch prep) + resample to ctx rate.
+    // Playback prep: FULL IR (upstream E-APO convolves the whole file; the
+    // analyzer time-window is graph-only) resampled to ctx rate with the
+    // upstream Kaiser polyphase resampler (js/16 resampleSignalExactLenAsh,
+    // scipy resample_poly ('kaiser',5.0) + exact-length fix). Capture forces
+    // exportFs = ctx rate, so the common path is a plain copy.
     // Input: contiguous 16*tapsIn @ srcFs. Output: { floats: 16*taps, taps, key }.
     async function prepUpmix71IrSet(floatsIn, tapsIn, srcFs, rate, keyBase) {
-      const mode = state.brirTimeWindow || "full";
-      const effLenSrc = mode === "20ms" ? Math.min(tapsIn, Math.round(0.020 * srcFs))
-        : mode === "50ms" ? Math.min(tapsIn, Math.round(0.050 * srcFs))
-        : tapsIn;
-      const taps = Math.abs(srcFs - rate) < 1 ? effLenSrc : Math.max(1, Math.ceil((effLenSrc * rate) / srcFs));
-      const floats = new Float32Array(16 * taps);
-      await Promise.all(Array.from({ length: 16 }, async (_, i) => {
-        const seg = floatsIn.subarray(i * tapsIn, i * tapsIn + effLenSrc);
-        const windowed = typeof applyAuditoryWindow === "function"
-          ? applyAuditoryWindow(seg, srcFs, mode)
-          : seg;
-        const rs = await upmix71ResampleMono(windowed.subarray(0, effLenSrc), srcFs, rate);
-        floats.set(rs.subarray(0, taps), i * taps);
-      }));
-      return { floats, taps, rate, key: `${keyBase}|${rate}|${mode}` };
+      const cfg = state.upmix71;
+      const profileKey = cfg.profile === "exact" ? "exact" : "enh";
+      let floats, taps;
+      if (Math.abs(srcFs - rate) < 1) {
+        taps = tapsIn;
+        floats = Float32Array.from(floatsIn.subarray(0, 16 * taps));
+      } else {
+        const rs0 = resampleSignalExactLenAsh(Float64Array.from(floatsIn.subarray(0, tapsIn)), srcFs, rate);
+        taps = rs0.length;
+        floats = new Float32Array(16 * taps);
+        floats.set(rs0, 0);
+        for (let i = 1; i < 16; i++) {
+          const rs = resampleSignalExactLenAsh(Float64Array.from(floatsIn.subarray(i * tapsIn, (i + 1) * tapsIn)), srcFs, rate);
+          floats.set(rs.subarray(0, taps), i * taps);
+        }
+      }
+      if (cfg.centerSymmetrize && cfg.profile !== "exact") symmetrizeCenterPairInFloats(floats, taps);
+      const fdDb = Number(cfg.frontDirectDb) || 0;
+      const cdDb = cfg.profile === "exact" ? 0 : (Number(cfg.centerDirectDb) || 0);
+      const decorrelate = cfg.profile !== "exact" && cfg.decorrelateTail !== false;
+      if (fdDb < -0.01 || cdDb < -0.01 || decorrelate) {
+        const segs = Array.from({ length: 16 }, (_, i) => floats.subarray(i * taps, (i + 1) * taps));
+        if (fdDb < -0.01) applyFrontDirectAttenuationSegs(segs, rate, fdDb);
+        if (cdDb < -0.01) applyCenterDirectAttenuationSegs(segs, rate, cdDb);
+        // Magnitude-flat allpass diffusion: graph spectra (magnitude-based)
+        // are unaffected to first order, so no graph-side application.
+        if (decorrelate) applyTailDecorrelationSegs(segs, rate);
+      }
+      return { floats, taps, rate, key: `${keyBase}|${rate}|${profileKey}|fd${fdDb}|cd${cdDb}|dec${decorrelate ? 1 : 0}` };
     }
 
     // Unified IR set for the stage: BRIR set (js/29) when source=brir and a
@@ -338,7 +941,7 @@
         if (!floatsIn) return null; // HRIR grid not prepared yet (background build)
         tapsIn = 256; srcFs = 44100;
       }
-      const key = `${keyBase}|${rate}|${state.brirTimeWindow || "full"}`;
+      const key = `${keyBase}|${rate}|${cfg.profile === "exact" ? "exact" : "enh"}|fd${Number(cfg.frontDirectDb) || 0}|cd${cfg.profile === "exact" ? 0 : (Number(cfg.centerDirectDb) || 0)}|dec${cfg.profile !== "exact" && cfg.decorrelateTail !== false ? 1 : 0}`;
       if (upmix71IrCache && upmix71IrCache.key === key) return upmix71IrCache;
       const irSet = await prepUpmix71IrSet(floatsIn, tapsIn, srcFs, rate, keyBase);
       upmix71IrCache = irSet;
@@ -365,18 +968,36 @@
       const set = (typeof getUpmix71BrirSet === "function") ? getUpmix71BrirSet() : null;
       if (!set) return null;
       const cfg = state.upmix71;
-      const key = `${cfg.brirSetMeta?.key || ""}|${set.fs}|${state.brirTimeWindow || "full"}`;
+      const symKey = (cfg.centerSymmetrize && cfg.profile !== "exact" ? "symC" : "rawC") + `|fd${Number(cfg.frontDirectDb) || 0}|cd${cfg.profile === "exact" ? 0 : (Number(cfg.centerDirectDb) || 0)}`;
+      const key = `${cfg.brirSetMeta?.key || ""}|${set.fs}|${state.brirTimeWindow || "full"}|${symKey}`;
       if (upmix71PathSpectra && upmix71PathSpectra.key === key) return upmix71PathSpectra.spectra;
       const taps = set.taps, fs = set.fs;
       const nFft = nextPowerOf2(Math.max(2 * taps, 65536));
-      const spectra = [];
+      const wins = [];
       for (let p = 0; p < 16; p++) {
         const seg = set.floats.subarray(p * taps, (p + 1) * taps);
-        const win = applyAuditoryWindow(seg, fs, state.brirTimeWindow || "full");
+        wins.push(applyAuditoryWindow(seg, fs, state.brirTimeWindow || "full"));
+      }
+      const fdDb = Number(cfg.frontDirectDb) || 0;
+      if (fdDb < -0.01) applyFrontDirectAttenuationSegs(wins, fs, fdDb);
+      const cdDb = cfg.profile === "exact" ? 0 : (Number(cfg.centerDirectDb) || 0);
+      if (cdDb < -0.01) applyCenterDirectAttenuationSegs(wins, fs, cdDb);
+      const spectra = [];
+      for (let p = 0; p < 16; p++) {
         const re = new Float64Array(nFft), im = new Float64Array(nFft);
-        re.set(win);
+        re.set(wins[p]);
         computeRadix2FFT(re, im);
         spectra.push(mapComplexFftToLogGrid(re, im, nFft, fs, freqGrid));
+      }
+      if (symKey.startsWith("symC")) {
+        // Mirror the prep symmetrization spectrally: both center-ear spectra
+        // become the complex average (time-domain avg == spectral avg).
+        const a = spectra[4], b = spectra[5];
+        for (let i = 0; i < a.re.length; i++) {
+          const re = 0.5 * (a.re[i] + b.re[i]), im = 0.5 * (a.im[i] + b.im[i]);
+          a.re[i] = re; a.im[i] = im; a.magSq[i] = re * re + im * im;
+          b.re[i] = re; b.im[i] = im; b.magSq[i] = a.magSq[i];
+        }
       }
       upmix71PathSpectra = { key, spectra };
       upmix71AggCache = null;
@@ -389,18 +1010,20 @@
       const spectra = computeUpmix71PathSpectra();
       if (!spectra) return null;
       const gainsKey = UPMIX71_SPEAKERS.map((id) => `${id}:${cfg.channels[id].gainDb}:${cfg.channels[id].muted ? 1 : 0}`).join(",");
-      const key = `${upmix71PathSpectra.key}|${cfg.method}|${cfg.layout}|${state.brirSumMode}|${gainsKey}`;
+      const routing = computeUpmix71Routing(cfg);
+      const key = `${upmix71PathSpectra.key}|${cfg.method}|${routing.mode}|${state.brirSumMode}|${gainsKey}`;
       if (upmix71AggCache && upmix71AggCache.key === key) return upmix71AggCache;
-      const coeffs = computeUpmix71Matrix(cfg);
+      const mat = routing.matrix;
+      const sumSqCoeff = (s) => { let a = 0; for (let c = 0; c < 8; c++) a += mat[s * 8 + c] * mat[s * 8 + c]; return a; };
       const mode = state.brirSumMode;
       const magSqL = new Float64Array(GRID_SIZE), magSqR = new Float64Array(GRID_SIZE);
-      // Per-speaker power sums (both ears, matrix-weighted): retain each
+      // Per-speaker power sums (both ears, routing-weighted): retain each
       // direction's room coloration that the all-speaker DF average flattens.
       const speakerMagSq = UPMIX71_SPEAKERS.map((_, s) => {
         const arr = new Float64Array(GRID_SIZE);
-        const g = upmix71SpeakerGainLin(cfg, s, cfg.layout);
+        const g = routing.gains[s];
         if (!g) return arr;
-        const w2 = g * g * (coeffs[s * 2] * coeffs[s * 2] + coeffs[s * 2 + 1] * coeffs[s * 2 + 1]);
+        const w2 = g * g * sumSqCoeff(s);
         if (!w2) return arr;
         for (let ear = 0; ear < 2; ear++) {
           const src = spectra[s * 2 + ear].magSq;
@@ -412,29 +1035,31 @@
       if (mode === "coherent") {
         for (let ear = 0; ear < 2; ear++) {
           const dst = ear === 0 ? magSqL : magSqR;
-          const reFromL = new Float64Array(GRID_SIZE), imFromL = new Float64Array(GRID_SIZE);
-          const reFromR = new Float64Array(GRID_SIZE), imFromR = new Float64Array(GRID_SIZE);
+          const slotRe = Array.from({ length: 8 }, () => new Float64Array(GRID_SIZE));
+          const slotIm = Array.from({ length: 8 }, () => new Float64Array(GRID_SIZE));
           for (let s = 0; s < 8; s++) {
-            const g = upmix71SpeakerGainLin(cfg, s, cfg.layout);
+            const g = routing.gains[s];
             if (!g) continue;
-            const wL = g * coeffs[s * 2], wR = g * coeffs[s * 2 + 1];
-            if (!wL && !wR) continue;
             const sp = spectra[s * 2 + ear];
-            for (let i = 0; i < GRID_SIZE; i++) {
-              reFromL[i] += wL * sp.re[i]; imFromL[i] += wL * sp.im[i];
-              reFromR[i] += wR * sp.re[i]; imFromR[i] += wR * sp.im[i];
+            for (let c = 0; c < 8; c++) {
+              const w = g * mat[s * 8 + c];
+              if (!w) continue;
+              for (let i = 0; i < GRID_SIZE; i++) {
+                slotRe[c][i] += w * sp.re[i]; slotIm[c][i] += w * sp.im[i];
+              }
             }
           }
           for (let i = 0; i < GRID_SIZE; i++) {
-            dst[i] = reFromL[i] * reFromL[i] + imFromL[i] * imFromL[i]
-              + reFromR[i] * reFromR[i] + imFromR[i] * imFromR[i];
+            let a = 0;
+            for (let c = 0; c < 8; c++) a += slotRe[c][i] * slotRe[c][i] + slotIm[c][i] * slotIm[c][i];
+            dst[i] = a;
           }
         }
       } else {
         for (let s = 0; s < 8; s++) {
-          const g = upmix71SpeakerGainLin(cfg, s, cfg.layout);
+          const g = routing.gains[s];
           if (!g) continue;
-          const w2 = g * g * (coeffs[s * 2] * coeffs[s * 2] + coeffs[s * 2 + 1] * coeffs[s * 2 + 1]);
+          const w2 = g * g * sumSqCoeff(s);
           if (!w2) continue;
           for (let ear = 0; ear < 2; ear++) {
             if (mode === "ipsi" && s !== 2 && !ipsilateral(s, ear)) continue;
@@ -458,7 +1083,7 @@
       const avgMagSq = new Float64Array(GRID_SIZE);
       let activePaths = 0;
       for (let s = 0; s < 8; s++) {
-        if (!upmix71SpeakerGainLin(cfg, s, cfg.layout)) continue;
+        if (!routing.gains[s]) continue;
         for (let ear = 0; ear < 2; ear++) {
           const src = spectra[s * 2 + ear].magSq;
           for (let i = 0; i < GRID_SIZE; i++) avgMagSq[i] += src[i];
@@ -481,20 +1106,17 @@
       return upmix71AggCache;
     }
 
-    // Graph BRIR contribution in surround mode (called from js/04): same
-    // dry/wet law as the no-preset-stage 4ch path, DF aggregate as the wet.
+    // Graph BRIR contribution in surround mode (called from js/04): the
+    // audio path is full-wet (BRIR path replaced, no dry parallel), so the
+    // graph applies the DF aggregate at wet=1. Relocated post stages and
+    // the APO overlay are applied after this in js/04 (HpCF position).
     function applyUpmix71SurroundToArrays(arrL, arrR) {
       const agg = computeUpmix71AggregateSpectra();
       if (!agg) return false;
-      const wet = Math.max(0, Math.min(1, state.dwPercent / 100.0));
-      if (wet <= 1e-6) return false;
-      const dry = 1.0 - wet;
       const nSq = agg.normSq;
       for (let i = 0; i < GRID_SIZE; i++) {
-        const totalL = dry * dry + wet * wet * agg.magSqL[i] * nSq;
-        const totalR = dry * dry + wet * wet * agg.magSqR[i] * nSq;
-        arrL[i] += 10.0 * Math.log10(Math.max(1e-30, totalL));
-        arrR[i] += 10.0 * Math.log10(Math.max(1e-30, totalR));
+        arrL[i] += 10.0 * Math.log10(Math.max(1e-30, agg.magSqL[i] * nSq));
+        arrR[i] += 10.0 * Math.log10(Math.max(1e-30, agg.magSqR[i] * nSq));
       }
       return true;
     }
@@ -526,45 +1148,40 @@
     // ------------------------------------------------------------------
     // WebAudio mirror stage (fallback; same math as the WASM core)
     // ------------------------------------------------------------------
-    function buildUpmix71MirrorStage(ctx, hrirBuffers, params64) {
+    // Slot union per speaker across all modes (topology is static; mode
+    // switches only change coefficient values, including exact zeros).
+    const UPMIX71_SLOT_UNION = [[0, 2, 3, 4, 6], [1, 2, 3, 5, 7], [0, 1, 2, 3], [], [0, 1, 4], [0, 1, 5], [0, 1, 4, 6], [0, 1, 5, 7]];
+    function buildUpmix71MirrorStage(ctx, hrirBuffers, params128) {
       const nodes = [];
       const track = (n) => { nodes.push(n); return n; };
-      const input = track(ctx.createGain());
-      const preamp = track(ctx.createGain());
-      preamp.gain.value = Math.max(0, params64[32]);
+      const setExplicit8 = (n) => {
+        try { n.channelCount = 8; n.channelCountMode = "explicit"; n.channelInterpretation = "discrete"; } catch (_) {}
+        return n;
+      };
+      const input = setExplicit8(track(ctx.createGain()));
+      const preamp = setExplicit8(track(ctx.createGain()));
+      preamp.gain.value = Math.max(0, params128[80]);
       input.connect(preamp);
-      const split = track(ctx.createChannelSplitter(2));
+      const split = track(ctx.createChannelSplitter(8));
       preamp.connect(split);
       const merge = track(ctx.createChannelMerger(2));
       const fs = ctx.sampleRate;
-      const lp = computeBiquadCoeffs("lp", 120, 0, 0.7071, fs);
-      let lpNode = null;
-      try { lpNode = track(ctx.createIIRFilter([lp.b0, lp.b1, lp.b2], [1.0, lp.a1, lp.a2])); } catch (_) { lpNode = null; }
       const speakers = [];
       for (let s = 0; s < 8; s++) {
-        const isLfe = s === 3;
         const sum = track(ctx.createGain());
-        const coeffL = track(ctx.createGain());
-        const coeffR = track(ctx.createGain());
-        coeffL.gain.value = params64[s * 2];
-        coeffR.gain.value = params64[s * 2 + 1];
-        if (isLfe && lpNode) {
-          const monoL = track(ctx.createGain()); monoL.gain.value = 0.5;
-          const monoR = track(ctx.createGain()); monoR.gain.value = 0.5;
-          split.connect(monoL, 0); split.connect(monoR, 1);
-          monoL.connect(lpNode); monoR.connect(lpNode);
-          lpNode.connect(sum);
-        } else {
-          split.connect(coeffL, 0);
-          split.connect(coeffR, 1);
-          coeffL.connect(sum);
-          coeffR.connect(sum);
+        const coeffNodes = [];
+        for (const slot of UPMIX71_SLOT_UNION[s]) {
+          const cg = track(ctx.createGain());
+          cg.gain.value = params128[s * 8 + slot] || 0;
+          split.connect(cg, slot);
+          cg.connect(sum);
+          coeffNodes.push({ slot, gain: cg.gain });
         }
         const trim = track(ctx.createGain());
-        trim.gain.value = Math.max(0, params64[16 + s]);
+        trim.gain.value = Math.max(0, params128[64 + s]);
         sum.connect(trim);
         const delayNode = track(ctx.createDelay(0.02));
-        delayNode.delayTime.value = Math.max(0, params64[24 + s]) / fs;
+        delayNode.delayTime.value = Math.max(0, params128[72 + s] + (params128[83 + s] || 0)) / fs;
         trim.connect(delayNode);
         const convL = track(ctx.createConvolver());
         const convR = track(ctx.createConvolver());
@@ -573,22 +1190,25 @@
         convR.buffer = hrirBuffers[s * 2 + 1];
         delayNode.connect(convL); convL.connect(merge, 0, 0);
         delayNode.connect(convR); convR.connect(merge, 0, 1);
-        speakers.push({ sum, coeffL, coeffR, trim, delayNode, convL, convR });
+        speakers.push({ sum, coeffNodes, trim, delayNode, convL, convR });
       }
-      // LFE lowpass is shared: disconnect-safe single feed into its sum node.
       const output = track(ctx.createGain());
       merge.connect(output);
+      const applyParam = (param, value, exact, now) => {
+        if (exact) { try { param.cancelScheduledValues(now); } catch (_) {} param.setValueAtTime(value, now); }
+        else param.setTargetAtTime(value, now, 0.010);
+      };
       const stage = {
         backend: "mirror", ctx, input, output, nodes,
         setParams(p) {
           const now = ctx.currentTime;
-          preamp.gain.setTargetAtTime(Math.max(0, p[32]), now, 0.010);
+          const exact = p[81] > 0.5;
+          applyParam(preamp.gain, Math.max(0, p[80]), exact, now);
           for (let s = 0; s < 8; s++) {
             const sp = speakers[s];
-            sp.coeffL.gain.setTargetAtTime(p[s * 2], now, 0.010);
-            sp.coeffR.gain.setTargetAtTime(p[s * 2 + 1], now, 0.010);
-            sp.trim.gain.setTargetAtTime(Math.max(0, p[16 + s]), now, 0.010);
-            sp.delayNode.delayTime.setTargetAtTime(Math.max(0, p[24 + s]) / fs, now, 0.010);
+            for (const cn of sp.coeffNodes) applyParam(cn.gain, p[s * 8 + cn.slot] || 0, exact, now);
+            applyParam(sp.trim.gain, Math.max(0, p[64 + s]), exact, now);
+            applyParam(sp.delayNode.delayTime, Math.max(0, p[72 + s] + (p[83 + s] || 0)) / fs, exact, now);
           }
         },
         setIr(bufs) {
@@ -606,7 +1226,7 @@
           for (const n of nodes) { try { n.disconnect(); } catch (_) {} }
         }
       };
-      stage.setParams(params64);
+      stage.setParams(params128);
       output.gain.setValueAtTime(1.0, ctx.currentTime);
       return stage;
     }
@@ -614,16 +1234,17 @@
     // ------------------------------------------------------------------
     // WASM worklet stage (primary)
     // ------------------------------------------------------------------
-    let upmix71WasmBytesPromise = null;
-    function upmix71FetchWasmBytes() {
-      if (!upmix71WasmBytesPromise) {
-        const url = new URL("vendor/upmix71/upmix71.wasm", document.baseURI).href + `?v=${UPMIX71_ASSET_V}`;
-        upmix71WasmBytesPromise = fetch(url).then((r) => {
-          if (!r.ok) throw new Error(`upmix71.wasm fetch ${r.status}`);
+    const upmix71WasmBytesPromises = {};
+    function upmix71FetchWasmBytes(variant = "128") {
+      const file = variant === "512" ? "vendor/upmix71/upmix71-512.wasm" : "vendor/upmix71/upmix71.wasm";
+      if (!upmix71WasmBytesPromises[file]) {
+        const url = new URL(file, document.baseURI).href + `?v=${UPMIX71_ASSET_V}`;
+        upmix71WasmBytesPromises[file] = fetch(url).then((r) => {
+          if (!r.ok) throw new Error(`${file} fetch ${r.status}`);
           return r.arrayBuffer();
         });
       }
-      return upmix71WasmBytesPromise;
+      return upmix71WasmBytesPromises[file];
     }
 
     async function ensureUpmix71ProcessorModule(ctx) {
@@ -633,21 +1254,25 @@
       upmix71ProcessorOkCtx = ctx;
     }
 
-    async function buildUpmix71WasmStage(ctx, floats, params64) {
+    async function buildUpmix71WasmStage(ctx, floats, params128, opts = null) {
+      migrateUpmix71State();
+      const variant = opts?.variant || (state.upmix71.efficientCore && !opts?.forceStandard ? "512" : "128");
       if (!window.AudioWorkletNode || !window.isSecureContext || !ctx.audioWorklet) {
         throw new Error("AudioWorklet unavailable (needs secure context)");
       }
       await ensureUpmix71ProcessorModule(ctx);
       const node = new AudioWorkletNode(ctx, "upmix71-processor", {
         numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
-        channelCount: 2, channelCountMode: "explicit", channelInterpretation: "discrete"
+        channelCount: 8, channelCountMode: "explicit", channelInterpretation: "discrete"
       });
       const inGain = ctx.createGain();
+      try { inGain.channelCount = 8; inGain.channelCountMode = "explicit"; inGain.channelInterpretation = "discrete"; } catch (_) {}
       const outGain = ctx.createGain();
       inGain.connect(node);
       node.connect(outGain);
       const stage = {
-        backend: "wasm", ctx, input: inGain, output: outGain, nodes: [inGain, node, outGain],
+        backend: "wasm", variant, partition: variant === "512" ? 512 : 128,
+        ctx, input: inGain, output: outGain, nodes: [inGain, node, outGain],
         onError: null, _irWaiters: [],
         setParams(p) {
           const data = Float32Array.from(p);
@@ -673,12 +1298,16 @@
           try { outGain.disconnect(); } catch (_) {}
         }
       };
-      const wasmBytes = await upmix71FetchWasmBytes();
+      const wasmBytes = await upmix71FetchWasmBytes(variant);
       await new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error("upmix71 worklet init timeout")), 4000);
         node.port.onmessage = (e) => {
           const m = e.data || {};
-          if (m.type === "ready") { clearTimeout(timer); resolve(); }
+          if (m.type === "ready") {
+            clearTimeout(timer);
+            if (Number(m.partition) > 0) stage.partition = m.partition;
+            resolve();
+          }
           else if (m.type === "irLoaded") {
             const waiters = stage._irWaiters.splice(0);
             for (const w of waiters) w();
@@ -689,7 +1318,7 @@
         const copy = wasmBytes.slice(0);
         node.port.postMessage({ type: "init", wasmBytes: copy }, [copy]);
       });
-      await stage.setIr(floats, params64);
+      await stage.setIr(floats, params128);
       return stage;
     }
 
@@ -700,25 +1329,44 @@
       if (!irSet) {
         throw new Error("surround data not prepared yet — load an ASH listener (HRIR grid prepares in the background) or generate the room BRIR set first");
       }
-      const wantWasm = !upmix71WasmFailed && !window.__forceWebAudioEngine && irSet.taps <= 65536;
-      const key = `${wantWasm ? "wasm" : "mirror"}|${irSet.key}`;
+      migrateUpmix71State();
+      const render = getStageRenderData(irSet);
+      const wantWasm = !upmix71WasmFailed && !window.__forceWebAudioEngine && render.taps <= 65536;
+      const key = upmix71StageKey(wantWasm ? "wasm" : "mirror", irSet, render);
       if (upmix71Stage && upmix71Stage.ctx === ctx && upmix71Stage.key === key) return upmix71Stage;
-      const params = computeUpmix71Params(ctx.sampleRate, irSet.taps);
+      const params = render.params;
       let stage = null;
       if (wantWasm) {
         try {
-          stage = await buildUpmix71WasmStage(ctx, irSet.floats, params);
+          stage = await buildUpmix71WasmStage(ctx, render.floats, params);
         } catch (err) {
-          console.warn("upmix71 WASM stage failed, using WebAudio mirror:", err);
-          upmix71WasmFailed = true;
-          stage = null;
+          const efficientFailed = state.upmix71.efficientCore && !window.__forceWebAudioEngine;
+          if (efficientFailed) {
+            try {
+              console.warn("upmix71 efficient WASM variant failed, retrying standard variant:", err);
+              stage = await buildUpmix71WasmStage(ctx, render.floats, params, { variant: "128", forceStandard: true });
+            } catch (err2) {
+              console.warn("upmix71 WASM stage failed, using WebAudio mirror:", err2);
+              upmix71WasmFailed = true;
+              stage = null;
+            }
+          } else {
+            console.warn("upmix71 WASM stage failed, using WebAudio mirror:", err);
+            upmix71WasmFailed = true;
+            stage = null;
+          }
         }
+        // A successful standard retry after an efficient-variant failure
+        // must not poison later standard builds; only mirror fallback does.
+        if (stage) upmix71WasmFailed = false;
       }
       if (!stage) {
-        stage = buildUpmix71MirrorStage(ctx, upmix71BuffersFromFloats(ctx, irSet.floats, irSet.taps), params);
+        stage = buildUpmix71MirrorStage(ctx, upmix71BuffersFromFloats(ctx, render.floats, render.taps), params);
       }
       stage.key = key;
-      stage.taps = irSet.taps;
+      stage.taps = render.taps;
+      stage.collapsed = !!render.collapsed;
+      if (!stage.variant) stage.variant = stage.backend === "wasm" ? (state.upmix71.efficientCore ? "512" : "128") : "mirror";
       // IR cache just populated: displayed peaks/preamp may change.
       if (document.getElementById("upmix71Panel")) upmix71RefreshPeaksAndMs();
       stage.onError = () => {
@@ -753,16 +1401,183 @@
       }
     }
 
+    // Post-correction chain (upstream HpCF position: AFTER the binaural
+    // sum). Built from js/12's splitSurroundPreset post stages + APO overlay
+    // snapshot (upmix71PostSpec). WebAudio mirror-style builders.
+    let upmix71PostChain = null, upmix71PostKey = null, upmix71WiredPost = undefined;
+    function buildUpmix71PostChain(ctx, spec) {
+      const nodes = [];
+      const track = (n) => { nodes.push(n); return n; };
+      const fs = ctx.sampleRate;
+      const input = track(ctx.createGain());
+      const output = track(ctx.createGain());
+      let cur = input;
+      const appendBiquad = (target, type, f0, gainDb, q) => {
+        const rawType = (type || "pk").toLowerCase();
+        const isNoGain = NON_GAIN_FILTER_TYPES.has(rawType);
+        if (!isNoGain && Math.abs(Number(gainDb) || 0) < 1e-5) return target;
+        let qEff = Number(q) || 1.0;
+        qEff = Math.max(0.1, qEff);
+        if (rawType === "ls" || rawType === "hs") qEff = Math.min(2.0, qEff);
+        const c = computeBiquadCoeffs(rawType, f0, isNoGain ? 0.0 : gainDb, qEff, fs);
+        try {
+          const iir = track(ctx.createIIRFilter([c.b0, c.b1, c.b2], [1.0, c.a1, c.a2]));
+          target.connect(iir);
+          return iir;
+        } catch (_) { return target; }
+      };
+      const appendPeq = (target, stage) => {
+        const p = stage.parameters || {};
+        const bands = [];
+        for (let b = 0; b < 15; b++) if (p[`e${b}`]) bands.push({ t: p[`t${b}`] || "pk", f: p[`f${b}`] || 1000, g: p[`g${b}`] || 0, q: p[`q${b}`] || 1.0 });
+        const mg = Number(p.mg) || 0;
+        const ch = stage.channel === "L" || stage.channel === "R" ? stage.channel : "BOTH";
+        if (ch === "BOTH") {
+          if (Math.abs(mg) > 1e-5) { const g = track(ctx.createGain()); g.gain.value = Math.pow(10, mg / 20); target.connect(g); target = g; }
+          for (const b of bands) target = appendBiquad(target, b.t, b.f, b.g, b.q);
+          return target;
+        }
+        const split = track(ctx.createChannelSplitter(2));
+        const merge = track(ctx.createChannelMerger(2));
+        target.connect(split);
+        let chCur = track(ctx.createGain());
+        if (Math.abs(mg) > 1e-5) chCur.gain.value = Math.pow(10, mg / 20);
+        if (ch === "L") {
+          split.connect(chCur, 0); split.connect(merge, 1, 1);
+          for (const b of bands) chCur = appendBiquad(chCur, b.t, b.f, b.g, b.q);
+          chCur.connect(merge, 0, 0);
+        } else {
+          split.connect(chCur, 1); split.connect(merge, 0, 0);
+          for (const b of bands) chCur = appendBiquad(chCur, b.t, b.f, b.g, b.q);
+          chCur.connect(merge, 0, 1);
+        }
+        return merge;
+      };
+      for (const stage of (spec.stages || [])) {
+        if (!stage.enabled) continue;
+        const p = stage.parameters || {};
+        if (stage.name === "15Band PEQ" || stage.name === "PEQ") {
+          cur = appendPeq(cur, stage);
+        } else if (stage.name === "Stereo Balance") {
+          const bl = Math.max(-1, Math.min(1, Number(p.bl) || 0));
+          if (Math.abs(bl) > 1e-5) {
+            const split = track(ctx.createChannelSplitter(2));
+            const merge = track(ctx.createChannelMerger(2));
+            const gL = track(ctx.createGain()); gL.gain.value = bl > 0 ? Math.max(1e-6, 1.0 - bl) : 1.0;
+            const gR = track(ctx.createGain()); gR.gain.value = bl < 0 ? Math.max(1e-6, 1.0 + bl) : 1.0;
+            cur.connect(split);
+            split.connect(gL, 0); gL.connect(merge, 0, 0);
+            split.connect(gR, 1); gR.connect(merge, 0, 1);
+            cur = merge;
+          }
+        } else if (stage.name === "Stereo Blend") {
+          const s = Math.max(0, Math.min(2, Number(p.stereo ?? 1)));
+          if (Math.abs(s - 1.0) > 1e-4) {
+            const split = track(ctx.createChannelSplitter(2));
+            const merge = track(ctx.createChannelMerger(2));
+            const gSame = 0.5 + 0.5 * s, gCross = 0.5 - 0.5 * s;
+            const gLL = track(ctx.createGain()); gLL.gain.value = gSame;
+            const gRR = track(ctx.createGain()); gRR.gain.value = gSame;
+            const gLR = track(ctx.createGain()); gLR.gain.value = gCross;
+            const gRL = track(ctx.createGain()); gRL.gain.value = gCross;
+            cur.connect(split);
+            split.connect(gLL, 0); gLL.connect(merge, 0, 0);
+            split.connect(gRL, 1); gRL.connect(merge, 0, 0);
+            split.connect(gLR, 0); gLR.connect(merge, 0, 1);
+            split.connect(gRR, 1); gRR.connect(merge, 0, 1);
+            cur = merge;
+          }
+        } else if (stage.name === "Crossfeed Filter") {
+          const xGain = Math.pow(10.0, (p.lv ?? -7.8) / 20.0);
+          const delaySec = Math.max(0, Math.min(0.05, (p.dl ?? 0.3) / 1000.0));
+          const lf = Math.max(20, Math.min(fs * 0.45, p.lf ?? 634));
+          const split = track(ctx.createChannelSplitter(2));
+          const merge = track(ctx.createChannelMerger(2));
+          const makeCross = () => {
+            const lp = track(ctx.createBiquadFilter());
+            lp.type = "lowpass"; lp.frequency.value = lf; lp.Q.value = 0.7071;
+            const g = track(ctx.createGain()); g.gain.value = xGain;
+            lp.connect(g);
+            if (delaySec > 0) {
+              const dly = track(ctx.createDelay(0.1)); dly.delayTime.value = delaySec;
+              dly.connect(lp);
+              return { inn: dly, out: g };
+            }
+            return { inn: lp, out: g };
+          };
+          const xLR = makeCross(), xRL = makeCross();
+          cur.connect(split);
+          split.connect(merge, 0, 0); split.connect(merge, 1, 1);
+          split.connect(xLR.inn, 0); xLR.out.connect(merge, 0, 1);
+          split.connect(xRL.inn, 1); xRL.out.connect(merge, 0, 0);
+          cur = merge;
+        } else if (stage.name === "Volume") {
+          const vl = Number(p.vl) || 0;
+          if (Math.abs(vl) > 1e-5) { const g = track(ctx.createGain()); g.gain.value = Math.pow(10, vl / 20); cur.connect(g); cur = g; }
+        }
+      }
+      const apo = spec.apo;
+      if (apo && apo.enabled) {
+        const pre = Number(apo.preampDb) || 0;
+        if (Math.abs(pre) > 1e-5) { const g = track(ctx.createGain()); g.gain.value = Math.pow(10, pre / 20); cur.connect(g); cur = g; }
+        const active = (apo.filters || []).filter((f) => f.enabled);
+        for (const f of active.filter((x) => x.channel !== "L" && x.channel !== "R")) cur = appendBiquad(cur, f.type, f.f0, f.gainDb, f.q);
+        const leftF = active.filter((x) => x.channel === "L"), rightF = active.filter((x) => x.channel === "R");
+        if (leftF.length || rightF.length) {
+          const split = track(ctx.createChannelSplitter(2));
+          const merge = track(ctx.createChannelMerger(2));
+          cur.connect(split);
+          let lCur = track(ctx.createGain()), rCur = track(ctx.createGain());
+          split.connect(lCur, 0); split.connect(rCur, 1);
+          for (const f of leftF) lCur = appendBiquad(lCur, f.type, f.f0, f.gainDb, f.q);
+          for (const f of rightF) rCur = appendBiquad(rCur, f.type, f.f0, f.gainDb, f.q);
+          lCur.connect(merge, 0, 0); rCur.connect(merge, 0, 1);
+          cur = merge;
+        }
+      }
+      cur.connect(output);
+      return {
+        input, output, nodes,
+        dispose() { for (const n of nodes) { try { n.disconnect(); } catch (_) {} } }
+      };
+    }
+    function ensureUpmix71PostChain(ctx) {
+      const spec = upmix71PostSpec;
+      const hasContent = !!spec && (((spec.stages || []).some((s) => s && s.enabled)) || (spec.apo && spec.apo.enabled && ((spec.apo.filters || []).some((f) => f.enabled) || Math.abs(Number(spec.apo.preampDb) || 0) > 1e-5)));
+      const key = hasContent ? JSON.stringify(spec) : "";
+      if (!hasContent) {
+        if (upmix71PostChain) { try { upmix71PostChain.dispose(); } catch (_) {} upmix71PostChain = null; upmix71PostKey = null; }
+        return null;
+      }
+      if (upmix71PostChain && upmix71PostKey === key) return upmix71PostChain;
+      const old = upmix71PostChain;
+      upmix71PostChain = buildUpmix71PostChain(ctx, spec);
+      upmix71PostKey = key;
+      if (old) { try { old.dispose(); } catch (_) {} }
+      return upmix71PostChain;
+    }
+
+    function stopUpmix71McTransport() {
+      if (upmix71McSourceNode) {
+        try { upmix71McSourceNode.stop(); } catch (_) {}
+        try { upmix71McSourceNode.disconnect(); } catch (_) {}
+        upmix71McSourceNode = null;
+      }
+    }
+
     function syncUpmix71Wiring() {
       const ctx = audioEngine.ctx;
       if (!ctx || !audioEngine.dspMasterGain || !audioEngine.outputGainNode) return;
+      migrateUpmix71State();
       if (upmix71Stage && upmix71Stage.ctx !== ctx) {
         try { upmix71Stage.dispose(); } catch (_) {}
         upmix71Stage = null;
         upmix71Wired = false;
+        upmix71WiredPost = undefined;
       }
       const want = isUpmix71ActiveForRebuild() && !!upmix71Stage && upmix71Stage.ctx === ctx;
-      if (upmix71Wired === want) {
+      const postChain = want ? ensureUpmix71PostChain(ctx) : null;
+      if (upmix71Wired === want && upmix71WiredPost === postChain) {
         if (want) upmix71AppendSummary();
         return;
       }
@@ -772,26 +1587,56 @@
       try { master.disconnect(out); } catch (_) {}
       try { dry.disconnect(out); } catch (_) {}
       if (upmix71Stage) {
-        // External edges only: blanket disconnect() on stage.input/output
-        // would sever internal hops (inGain->worklet, input->preamp).
+        // External edges only: blanket disconnect() on stage.input would
+        // sever internal hops (inGain->worklet, input->preamp). Output is a
+        // terminal node, so a blanket disconnect there is safe.
         try { master.disconnect(upmix71Stage.input); } catch (_) {}
         try { dry.disconnect(upmix71Stage.input); } catch (_) {}
-        try { upmix71Stage.output.disconnect(out); } catch (_) {}
+        try { upmix71Stage.output.disconnect(); } catch (_) {}
       }
+      if (upmix71PostChain) { try { upmix71PostChain.output.disconnect(); } catch (_) {} }
+      if (!want) stopUpmix71McTransport();
       if (want) {
-        master.connect(upmix71Stage.input);
-        dry.connect(upmix71Stage.input);
-        upmix71Stage.output.connect(out);
+        if (upmix71IsMultichannelMode()) {
+          if (upmix71McSourceNode) {
+            try { upmix71McSourceNode.disconnect(); } catch (_) {}
+            upmix71McSourceNode.connect(upmix71Stage.input);
+          }
+        } else {
+          master.connect(upmix71Stage.input);
+          dry.connect(upmix71Stage.input);
+        }
+        if (postChain) {
+          upmix71Stage.output.connect(postChain.input);
+          postChain.output.connect(out);
+        } else {
+          upmix71Stage.output.connect(out);
+        }
       } else {
         master.connect(out);
         dry.connect(out);
       }
       upmix71Wired = want;
+      upmix71WiredPost = postChain;
       if (want) upmix71AppendSummary();
     }
 
     function upmix71ApplyParamsLive() {
       if (!upmix71Stage || !audioEngine.ctx) return;
+      if (upmix71Stage.collapsed) {
+        if (upmix71CollapsedRebuildTimer) clearTimeout(upmix71CollapsedRebuildTimer);
+        upmix71CollapsedRebuildTimer = setTimeout(async () => {
+          upmix71CollapsedRebuildTimer = null;
+          try {
+            await ensureUpmix71Stage();
+            syncUpmix71Wiring();
+            upmix71RefreshStatus();
+          } catch (err) {
+            console.warn("upmix71 collapsed rebuild failed:", err);
+          }
+        }, 250);
+        return;
+      }
       upmix71Stage.setParams(computeUpmix71Params(audioEngine.ctx.sampleRate, upmix71Stage.taps || 256));
     }
 
@@ -806,13 +1651,16 @@
           return;
         }
         if (seq !== upmix71HrirSeq || !upmix71Stage) return;
+        const render = getStageRenderData(irSet);
         if (upmix71Stage.backend === "wasm") {
-          upmix71Stage.setIr(irSet.floats, computeUpmix71Params(rate, irSet.taps));
+          await upmix71Stage.setIr(render.floats, render.params);
         } else {
-          upmix71Stage.setIr(upmix71BuffersFromFloats(audioEngine.ctx, irSet.floats, irSet.taps));
+          upmix71Stage.setIr(upmix71BuffersFromFloats(audioEngine.ctx, render.floats, render.taps));
+          upmix71Stage.setParams(render.params);
         }
-        upmix71Stage.taps = irSet.taps;
-        upmix71Stage.key = `${upmix71Stage.backend}|${irSet.key}`;
+        upmix71Stage.taps = render.taps;
+        upmix71Stage.collapsed = !!render.collapsed;
+        upmix71Stage.key = upmix71StageKey(upmix71Stage.backend, irSet, render);
         upmix71RefreshStatus();
       } catch (err) {
         console.warn("upmix71 IR refresh failed:", err);
@@ -888,7 +1736,30 @@
           : `${sofa.name || sofa.loadedListenerKey || "ASH listener"} · HRIR grid not prepared yet`;
       }
       const backend = cfg.enabled ? ` · ${upmix71StageBackend() || "…"}` : "";
-      upmix71SetStatus(`HRTF: ${src}${backend}${cfg.enabled ? " · BRIR bypassed" : ""}`);
+      migrateUpmix71State();
+      const mode = upmix71ModeOf(cfg);
+      let warn = "";
+      if (cfg.source === "hrir") warn = " · HRIR preview (not E-APO exact)";
+      if ((Number(cfg.frontDirectDb) || 0) < -0.01) warn += ` · fronts direct ${Number(cfg.frontDirectDb).toFixed(1)} dB`;
+      if (cfg.profile !== "exact" && (Number(cfg.centerDirectDb) || 0) < -0.01) warn += ` · center pull-back ${Math.abs(Number(cfg.centerDirectDb)).toFixed(1)} dB`;
+      if (cfg.profile !== "exact" && cfg.decorrelateTail) warn += " · tails decorrelated";
+      if (cfg.enabled && upmix71Stage?.collapsed) warn += " · collapsed paths";
+      if (cfg.enabled && upmix71Stage?.backend === "wasm") warn += upmix71Stage.variant === "512" ? " · 512-core" : " · 128-core";
+      if (cfg.source === "brir" && cfg.brirSetMeta && typeof ashPostGrid === "function") {
+        try {
+          const pg = ashPostGrid(cfg.brirSetMeta.spatialRes ?? 2);
+          const outside = UPMIX71_SPEAKERS.filter((id) => {
+            const ch = cfg.channels[id];
+            if (ch.muted) return false;
+            const azN = Math.round(upmix71SignedToAshAzimuth(ch.azimuthDeg) / 5) * 5 % 360;
+            const el = Math.round((Number(ch.elevationDeg) || 0) / 5) * 5;
+            return !pg.elevs.includes(el) || !pg.azims.includes(azN);
+          });
+          if (outside.length) warn += ` · outside post grid (silent): ${outside.join(",")}`;
+        } catch (_) {}
+      }
+      if (upmix71IsMultichannelMode(cfg)) warn += upmix71McSourceNode ? " · MC file playing" : " · MC mode: load a 5.1/7.1 file (main player bypassed)";
+      upmix71SetStatus(`HRTF: ${src}${backend}${cfg.enabled ? " · BRIR bypassed" : ""} · ${mode}/${cfg.profile}${warn}`);
       if (typeof updateSumSurroundInfo === "function") updateSumSurroundInfo();
     }
 
@@ -916,14 +1787,21 @@
       for (let a = -180; a < 180; a += 5) azOpts.push(a);
       const elOpts = [];
       for (let e = -60; e <= 60; e += 5) elOpts.push(e);
-      const rowHtml = (id) => `
-        <tr class="border-b border-white/5" data-upmix71-row="${id}">
+      const rowHtml = (id) => {
+        // LFE is not a speaker upstream: SUB feeds the center (C+SUB, gain_c)
+        // in true modes and is silent (SUB=0) in upmix modes. Row is inert.
+        const inert = id === "LFE";
+        const dis = inert ? "disabled" : "";
+        const title = inert ? ' title="SUB feeds center (C+SUB) at the C gain; no separate LFE speaker"' : "";
+        return `
+        <tr class="border-b border-white/5${inert ? " opacity-50" : ""}" data-upmix71-row="${id}">
           <td class="py-1 pr-2 font-mono text-slate-100">${id === "FL" ? "L" : id === "FR" ? "R" : id}</td>
-          <td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="${id}" aria-pressed="false" title="Mute ${id}">M</button></td>
-          <td class="py-1 pr-2"><input id="upmix71Gain_${id}" type="number" step="0.5" min="-24" max="12" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]" /></td>
-          <td class="py-1 pr-2"><select id="upmix71El_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]">${elOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
-          <td class="py-1"><select id="upmix71Az_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]">${azOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
+          <td class="py-1 pr-2"><button type="button" class="upmix71MuteBtn lg-btn px-2 py-0.5 text-[10px] font-mono" data-spk="${id}" aria-pressed="false" title="Mute ${id}" ${dis}>M</button></td>
+          <td class="py-1 pr-2"><input id="upmix71Gain_${id}" type="number" step="0.5" min="-100" max="20" class="lg-input w-full min-w-0 px-1.5 py-1 text-right font-mono text-[11px]" ${dis}${title} /></td>
+          <td class="py-1 pr-2"><select id="upmix71El_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" ${dis}>${elOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
+          <td class="py-1"><select id="upmix71Az_${id}" class="lg-input w-full min-w-0 px-1.5 py-1 font-mono text-[11px]" ${dis}>${azOpts.map((v) => `<option value="${v}">${v > 0 ? "+" : ""}${v}</option>`).join("")}</select></td>
         </tr>`;
+      };
       // Symmetric split: left/center speakers left of the diagram, right beside it.
       if (tbodyL) tbodyL.innerHTML = ["FL", "C", "LFE", "SL", "RL"].map(rowHtml).join("");
       if (tbodyR) tbodyR.innerHTML = ["FR", "SR", "RR"].map(rowHtml).join("");
@@ -955,14 +1833,14 @@
       const setText = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
       const fmt = (db) => `${db >= 0 ? "+" : ""}${db.toFixed(1)}`;
       // Displayed peaks include the current preamp (upstream semantics).
-      const preampNow = cfg.autoPreamp ? computeUpmix71AutoPreampDb() : (Number(cfg.preampDb) || 0);
+      const preampNow = computeUpmix71AutoPreampDb();
       setText("upmix71Peak20", fmt(computeUpmix71PeakDb("2.0") + preampNow));
       setText("upmix71Peak51", fmt(computeUpmix71PeakDb("5.1") + preampNow));
       setText("upmix71Peak71", fmt(computeUpmix71PeakDb("7.1") + preampNow));
       const rate = audioEngine.ctx?.sampleRate || state.sampleRate || 48000;
       setText("upmix71SideDelayMs", `${(cfg.sideDelaySamples * 1000 / rate).toFixed(2)} ms`);
       setText("upmix71RearDelayMs", `${(cfg.rearDelaySamples * 1000 / rate).toFixed(2)} ms`);
-      if (cfg.autoPreamp) {
+      if (cfg.autoPreampMode !== "off") {
         const autoDb = computeUpmix71AutoPreampDb();
         const inp = document.getElementById("upmix71PreampInput");
         if (inp && document.activeElement !== inp) inp.value = autoDb.toFixed(1);
@@ -970,9 +1848,10 @@
     }
 
     function syncUpmix71PanelFromState() {
+      migrateUpmix71State();
       const cfg = state.upmix71;
       const setVal = (id, v) => { const el = document.getElementById(id); if (el && el.value !== String(v)) el.value = String(v); };
-      setVal("upmix71LayoutSelect", cfg.layout);
+      setVal("upmix71LayoutSelect", cfg.mode);
       setVal("upmix71SourceSelect", cfg.source === "brir" ? "brir" : "hrir");
       const metaEl = document.getElementById("upmix71BrirMeta");
       if (metaEl) {
@@ -986,9 +1865,34 @@
       setVal("upmix71MethodSelect", cfg.method);
       setVal("upmix71SideDelayInput", cfg.sideDelaySamples);
       setVal("upmix71RearDelayInput", cfg.rearDelaySamples);
-      if (!cfg.autoPreamp) setVal("upmix71PreampInput", cfg.preampDb);
+      setVal("upmix71ProfileSelect", cfg.profile);
+      setVal("upmix71FrontDirectInput", cfg.frontDirectDb || 0);
+      const fdVal = document.getElementById("upmix71FrontDirectVal");
+      if (fdVal) fdVal.textContent = `${(Number(cfg.frontDirectDb) || 0).toFixed(1)} dB`;
+      const cdPull = Math.max(0, -Math.min(0, Number(cfg.centerDirectDb) || 0));
+      setVal("upmix71CenterDirectInput", cdPull);
+      const cdVal = document.getElementById("upmix71CenterDirectVal");
+      if (cdVal) cdVal.textContent = `${cdPull.toFixed(1)} dB`;
+      const cdInput = document.getElementById("upmix71CenterDirectInput");
+      if (cdInput) cdInput.disabled = cfg.profile === "exact";
+      const decChk = document.getElementById("upmix71DecorrelateCheck");
+      if (decChk) decChk.checked = cfg.decorrelateTail !== false;
+      const collChk = document.getElementById("upmix71CollapseCheck");
+      if (collChk) collChk.checked = cfg.collapsePaths !== false;
+      const effChk = document.getElementById("upmix71EfficientCheck");
+      if (effChk) effChk.checked = !!cfg.efficientCore;
+      setVal("upmix71LayoutPresetSelect", upmix71CurrentLayoutPresetName(cfg));
+      setVal("upmix71AutoModeSelect", cfg.autoPreampMode === "off" ? "all" : cfg.autoPreampMode);
+      if (cfg.autoPreampMode === "off") setVal("upmix71PreampInput", cfg.preampDb);
       const autoChk = document.getElementById("upmix71AutoPreampCheck");
-      if (autoChk) autoChk.checked = !!cfg.autoPreamp;
+      if (autoChk) autoChk.checked = cfg.autoPreampMode !== "off";
+      const isUpmix = cfg.mode === "upmix71" || cfg.mode === "upmix51";
+      for (const id of ["upmix71MethodSelect", "upmix71SideDelayInput", "upmix71RearDelayInput"]) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = !isUpmix;
+      }
+      const autoModeSel = document.getElementById("upmix71AutoModeSelect");
+      if (autoModeSel) autoModeSel.disabled = cfg.autoPreampMode === "off";
       for (const id of UPMIX71_SPEAKERS) {
         const ch = cfg.channels[id];
         setVal(`upmix71Gain_${id}`, ch.gainDb);
@@ -1007,26 +1911,122 @@
     }
 
     function upmix71ReadPanelToState() {
+      migrateUpmix71State();
       const cfg = state.upmix71;
       const val = (id) => document.getElementById(id)?.value;
-      let layoutChanged = false;
-      if (val("upmix71LayoutSelect") && val("upmix71LayoutSelect") !== cfg.layout) { cfg.layout = val("upmix71LayoutSelect"); layoutChanged = true; }
+      let modeChanged = false;
+      const newMode = val("upmix71LayoutSelect");
+      if (newMode && UPMIX71_MODES.includes(newMode) && newMode !== cfg.mode) {
+        cfg.mode = newMode;
+        cfg.layout = upmix71LayoutOfMode(newMode);
+        modeChanged = true;
+      }
+      let decorrelateChanged = false;
+      const decChk = document.getElementById("upmix71DecorrelateCheck");
+      if (decChk) {
+        const nv = !!decChk.checked;
+        if (nv !== (cfg.decorrelateTail !== false)) { cfg.decorrelateTail = nv; decorrelateChanged = true; }
+      }
+      let collapseChanged = false;
+      const collChk = document.getElementById("upmix71CollapseCheck");
+      if (collChk) {
+        const nv = !!collChk.checked;
+        if (nv !== (cfg.collapsePaths !== false)) { cfg.collapsePaths = nv; collapseChanged = true; }
+      }
+      let efficientChanged = false;
+      const effChk = document.getElementById("upmix71EfficientCheck");
+      if (effChk) {
+        const nv = !!effChk.checked;
+        if (nv !== !!cfg.efficientCore) { cfg.efficientCore = nv; efficientChanged = true; }
+      }
+      let frontDirectChanged = false;
+      const fdRaw = val("upmix71FrontDirectInput");
+      if (fdRaw !== undefined && fdRaw !== null && fdRaw !== "") {
+        const newFd = Math.max(-12, Math.min(0, upmix71ClampNum(parseFloat(fdRaw), -12, 0, 0)));
+        if (Math.abs(newFd - (Number(cfg.frontDirectDb) || 0)) > 1e-9) {
+          cfg.frontDirectDb = newFd;
+          frontDirectChanged = true;
+        }
+      }
+      let centerDirectChanged = false;
+      const cdRaw = val("upmix71CenterDirectInput");
+      if (cdRaw !== undefined && cdRaw !== null && cdRaw !== "") {
+        const pull = Math.max(0, Math.min(18, upmix71ClampNum(parseFloat(cdRaw), 0, 18, 0)));
+        const newCd = pull === 0 ? 0 : -pull;
+        if (Math.abs(newCd - (Number(cfg.centerDirectDb) || 0)) > 1e-9) {
+          cfg.centerDirectDb = newCd;
+          centerDirectChanged = true;
+        }
+      }
+      let profileChanged = false;
+      const newProfile = val("upmix71ProfileSelect");
+      if (newProfile && (newProfile === "exact" || newProfile === "enhanced") && newProfile !== cfg.profile) {
+        cfg.profile = newProfile;
+        cfg.centerSymmetrize = newProfile === "enhanced";
+        profileChanged = true;
+      }
       if (val("upmix71MethodSelect")) cfg.method = val("upmix71MethodSelect");
-      cfg.sideDelaySamples = Math.round(upmix71ClampNum(parseInt(val("upmix71SideDelayInput"), 10), 0, 512, 50));
-      cfg.rearDelaySamples = Math.round(upmix71ClampNum(parseInt(val("upmix71RearDelayInput"), 10), 0, 512, 100));
+      cfg.sideDelaySamples = Math.round(upmix71ClampNum(parseInt(val("upmix71SideDelayInput"), 10), 0, 512, 0));
+      cfg.rearDelaySamples = Math.round(upmix71ClampNum(parseInt(val("upmix71RearDelayInput"), 10), 0, 512, 10));
       const autoChk = document.getElementById("upmix71AutoPreampCheck");
-      cfg.autoPreamp = !!autoChk?.checked;
-      if (!cfg.autoPreamp) cfg.preampDb = upmix71ClampNum(parseFloat(val("upmix71PreampInput")), -24, 12, -5.8);
+      const autoModeSel = val("upmix71AutoModeSelect");
+      if (autoChk && !autoChk.checked) {
+        cfg.autoPreampMode = "off";
+      } else if (autoModeSel && ["all", "low", "mid"].includes(autoModeSel)) {
+        cfg.autoPreampMode = autoModeSel;
+      } else if (cfg.autoPreampMode === "off") {
+        cfg.autoPreampMode = "all";
+      }
+      cfg.autoPreamp = cfg.autoPreampMode !== "off";
+      if (cfg.autoPreampMode === "off") cfg.preampDb = upmix71ClampNum(parseFloat(val("upmix71PreampInput")), -100, 20, 0);
       let dirsChanged = false;
       for (const id of UPMIX71_SPEAKERS) {
         const ch = cfg.channels[id];
-        ch.gainDb = upmix71ClampNum(parseFloat(val(`upmix71Gain_${id}`)), -24, 12, 0);
+        ch.gainDb = upmix71ClampNum(parseFloat(val(`upmix71Gain_${id}`)), -100, 20, 0);
         const az = parseInt(val(`upmix71Az_${id}`), 10);
         const el = parseInt(val(`upmix71El_${id}`), 10);
         if (isFinite(az) && az !== ch.azimuthDeg) { ch.azimuthDeg = az; dirsChanged = true; }
         if (isFinite(el) && el !== ch.elevationDeg) { ch.elevationDeg = el; dirsChanged = true; }
       }
-      return { layoutChanged, dirsChanged };
+      return { layoutChanged: modeChanged, modeChanged, profileChanged, frontDirectChanged, centerDirectChanged, decorrelateChanged, collapseChanged, efficientChanged, dirsChanged };
+    }
+
+    // --- Multichannel file transport (true 5.1/7.1 + downmix modes) ---
+    async function loadUpmix71McFile(file) {
+      if (!file) return;
+      try {
+        ensureAudioContextInitialized();
+        const ctx = audioEngine.ctx;
+        const buf = await file.arrayBuffer();
+        upmix71McBuffer = await ctx.decodeAudioData(buf.slice(0));
+        const metaEl = document.getElementById("upmix71McMeta");
+        if (metaEl) metaEl.textContent = `${file.name} · ${upmix71McBuffer.numberOfChannels}ch · ${upmix71McBuffer.sampleRate} Hz · ${(upmix71McBuffer.duration).toFixed(1)}s`;
+        showToast(`Multichannel file loaded: ${upmix71McBuffer.numberOfChannels}ch`, "success");
+      } catch (err) {
+        showToast(`Multichannel decode failed: ${err.message || err}`, "error");
+      }
+      upmix71RefreshStatus();
+    }
+    async function playUpmix71Mc() {
+      if (!upmix71IsMultichannelMode()) {
+        showToast("Multichannel playback requires a 5.1/7.1/downmix mode (stereo modes use the main player).", "warn");
+        return;
+      }
+      if (!upmix71McBuffer) { showToast("Load a multichannel file first.", "warn"); return; }
+      if (!state.upmix71.enabled) {
+        const ok = await setUpmix71Enabled(true);
+        if (!ok) return;
+      }
+      stopUpmix71McTransport();
+      const ctx = audioEngine.ctx;
+      if (!ctx || !upmix71Stage) { showToast("Surround stage not ready.", "warn"); return; }
+      const src = ctx.createBufferSource();
+      src.buffer = upmix71McBuffer;
+      src.loop = true;
+      src.connect(upmix71Stage.input);
+      src.start(0);
+      upmix71McSourceNode = src;
+      upmix71RefreshStatus();
     }
 
     function upmix71InitPanel() {
@@ -1040,10 +2040,39 @@
       else if (aside && panel.parentElement !== aside) aside.appendChild(panel);
       upmix71BuildChannelRows();
       const onPanelEdit = () => {
-        const { dirsChanged } = upmix71ReadPanelToState();
+        // Native <select> fires `input` before `change`; syncing from state
+        // on that input would reset the select to the derived preset before
+        // the change handler can read the user's pick (dropdown appears
+        // stuck). Handle a fresh preset selection here, before any sync.
+        const presetSel = document.getElementById("upmix71LayoutPresetSelect");
+        const presetVal = presetSel?.value || "";
+        if (presetVal && presetVal !== upmix71CurrentLayoutPresetName(state.upmix71)) {
+          applyUpmix71LayoutPreset(presetVal);
+          return;
+        }
+        const { dirsChanged, modeChanged, profileChanged, frontDirectChanged, centerDirectChanged, decorrelateChanged, collapseChanged, efficientChanged } = upmix71ReadPanelToState();
         upmix71ApplyParamsLive();
         upmix71RefreshPeaksAndMs();
         upmix71BuildDiagram();
+        syncUpmix71PanelFromState();
+        if (modeChanged) {
+          if (!upmix71IsMultichannelMode()) stopUpmix71McTransport();
+          syncUpmix71Wiring();
+          if (typeof recalculateAll === "function") recalculateAll();
+        }
+        if (profileChanged || frontDirectChanged || centerDirectChanged || decorrelateChanged) {
+          upmix71IrCache = null;
+          upmix71PathSpectra = null;
+          upmix71AggCache = null;
+          upmix71ScheduleHrirRefresh();
+          if (typeof recalculateAll === "function") recalculateAll();
+        }
+        if ((collapseChanged || efficientChanged) && state.upmix71.enabled) {
+          ensureUpmix71Stage().then(() => {
+            syncUpmix71Wiring();
+            upmix71RefreshStatus();
+          }).catch((err) => console.warn("upmix71 stage rebuild failed:", err));
+        }
         if (dirsChanged) {
           // BRIR sets bake directions at generation; HRIR mode refreshes live.
           if (state.upmix71.source === "brir") upmix71RefreshStatus();
@@ -1065,6 +2094,18 @@
         upmix71BuildDiagram();
       });
       document.getElementById("upmix71EnableBtn")?.addEventListener("click", () => { setUpmix71Enabled(!state.upmix71.enabled); });
+      document.getElementById("upmix71McFileInput")?.addEventListener("change", (e) => {
+        const f = e.target.files?.[0];
+        if (f) loadUpmix71McFile(f);
+        e.target.value = "";
+      });
+      document.getElementById("upmix71McPlayBtn")?.addEventListener("click", () => { playUpmix71Mc(); });
+      document.getElementById("upmix71McStopBtn")?.addEventListener("click", () => { stopUpmix71McTransport(); upmix71RefreshStatus(); });
+      document.getElementById("upmix71CalibrateBtn")?.addEventListener("click", () => { calibrateUpmix71Delays(); });
+      document.getElementById("upmix71LayoutPresetSelect")?.addEventListener("change", (e) => {
+        const name = e.target.value;
+        if (name && name !== upmix71CurrentLayoutPresetName(state.upmix71)) applyUpmix71LayoutPreset(name);
+      });
       document.getElementById("upmix71LiveToggleBtn")?.addEventListener("click", () => { setUpmix71Enabled(!state.upmix71.enabled); });
       document.getElementById("upmix71SourceSelect")?.addEventListener("change", async (e) => {
         state.upmix71.source = e.target.value === "brir" ? "brir" : "hrir";
@@ -1131,11 +2172,16 @@
         const prevSource = state.upmix71.source;
         const prevMeta = state.upmix71.brirSetMeta;
         state.upmix71 = {
-          enabled: wasEnabled, source: prevSource, brirSetMeta: prevMeta, layout: "7.1", method: "B",
+          enabled: wasEnabled, source: prevSource, brirSetMeta: prevMeta,
+          mode: "upmix71", layout: "7.1", profile: "enhanced", centerSymmetrize: true, method: "B",
           sideDelaySamples: 0, rearDelaySamples: 10,
-          autoPreamp: true, preampDb: -5.8,
+          autoPreamp: true, autoPreampMode: "all", preampDb: 0, frontDirectDb: 0, centerDirectDb: 0, decorrelateTail: true,
+          efficientCore: false, collapsePaths: true, calibDelays: [0, 0, 0, 0, 0, 0, 0, 0], _migratedV2: true,
           channels: JSON.parse(JSON.stringify(UPMIX71_DEFAULTS))
         };
+        upmix71IrCache = null;
+        upmix71PathSpectra = null;
+        upmix71AggCache = null;
         syncUpmix71PanelFromState();
         if (wasEnabled) {
           const built = await ensureUpmix71Stage().catch(() => null);
@@ -1207,6 +2253,73 @@
       signedToAshAzimuth: upmix71SignedToAshAzimuth,
       peakDb: computeUpmix71PeakDb,
       computeMatrix: computeUpmix71Matrix,
+      computeRouting: computeUpmix71Routing,
+      routingInfo() {
+        const r = computeUpmix71Routing(state.upmix71);
+        return { mode: r.mode, matrix: Array.from(r.matrix), gains: Array.from(r.gains), delays: Array.from(r.delays), preampDb: computeUpmix71AutoPreampDb(), params: Array.from(computeUpmix71Params(audioEngine.ctx?.sampleRate || 48000, 256)) };
+      },
+      splitSurroundPreset,
+      symmetrizeCenter: symmetrizeCenterPairInFloats,
+      measureDirectWindow,
+      measureTailBoundary,
+      applyTailDecorrelationSegs,
+      blendNeighborPair,
+      applyFrontDirectAttenuationSegs,
+      applyCenterDirectAttenuationSegs,
+      computeCollapsedRender,
+      getStageRenderData,
+      computeCalibTrims: computeUpmix71CalibTrims,
+      calibrateDelays: calibrateUpmix71Delays,
+      applyLayoutPreset: applyUpmix71LayoutPreset,
+      layoutPresets: UPMIX71_LAYOUT_PRESETS,
+      frontDirectInfo() {
+        const set = upmix71IrCache || (typeof getUpmix71BrirSet === "function" ? getUpmix71BrirSet() : null);
+        if (!set || !set.floats) return null;
+        const fs = set.rate || set.fs || 48000;
+        const searchN = Math.max(32, Math.min(set.taps, Math.round(0.010 * fs)));
+        const out = {};
+        for (let s = 0; s < 3; s++) {
+          for (let ear = 0; ear < 2; ear++) {
+            const p = s * 2 + ear;
+            const seg = set.floats.subarray(p * set.taps, (p + 1) * set.taps);
+            const win = measureDirectWindow(Float64Array.from(seg, (v) => Math.abs(v)), searchN);
+            let ew = 0, et = 0;
+            for (let i = 0; i < seg.length; i++) { et += seg[i] * seg[i]; if (i >= win.lo && i <= win.hi) ew += seg[i] * seg[i]; }
+            out[p] = { peak: win.peak, lo: win.lo, hi: win.hi, directEnergyRatio: et > 0 ? ew / et : 0 };
+          }
+        }
+        return out;
+      },
+      diagnoseCenter() {
+        const cfg = state.upmix71;
+        const out = { mode: upmix71ModeOf(cfg), profile: cfg.profile, speakers: {} };
+        const sofa = ashState.loadedListenerSofa;
+        for (const id of UPMIX71_SPEAKERS) {
+          const ch = cfg.channels[id];
+          const azN = upmix71SignedToAshAzimuth(ch.azimuthDeg);
+          const rec = { requestedAz: azN, requestedEl: ch.elevationDeg, sector7: (() => { try { return ashRoomSectorIdx(azN, 7); } catch (_) { return null; } })() };
+          if (sofa && typeof sofaFindNearestDirectionAsh === "function" && sofa.sourcePositions) {
+            try {
+              const idx = sofaFindNearestDirectionAsh(sofa.sourcePositions, sofa.nMeasurements, azN, ch.elevationDeg, null);
+              rec.nearestIdx = idx;
+              rec.nearestAz = sofa.sourcePositions[idx * 3];
+              rec.nearestEl = sofa.sourcePositions[idx * 3 + 1];
+            } catch (_) {}
+          }
+          out.speakers[id] = rec;
+        }
+        const set = typeof getUpmix71BrirSet === "function" ? getUpmix71BrirSet() : null;
+        if (set) {
+          out.paths = {};
+          for (let p = 0; p < 16; p++) {
+            const seg = set.floats.subarray(p * set.taps, (p + 1) * set.taps);
+            let e = 0, pk = 0, pi = -1;
+            for (let i = 0; i < seg.length; i++) { const v = seg[i]; e += v * v; const a = Math.abs(v); if (a > pk) { pk = a; pi = i; } }
+            out.paths[p] = { energyDb: e > 0 ? 10 * Math.log10(e) : -120, peakTap: pi, peak: pk };
+          }
+        }
+        return out;
+      },
       computeParams: computeUpmix71Params,
       buildMirrorStage: buildUpmix71MirrorStage,
       buildWasmStage: buildUpmix71WasmStage,
@@ -1228,7 +2341,15 @@
       },
       stageInfo() {
         return upmix71Stage
-          ? { backend: upmix71Stage.backend, wired: upmix71Wired, taps: upmix71Stage.taps || null, key: upmix71Stage.key || null }
+          ? {
+              backend: upmix71Stage.backend,
+              variant: upmix71Stage.variant || null,
+              partition: upmix71Stage.partition || null,
+              collapsed: !!upmix71Stage.collapsed,
+              wired: upmix71Wired,
+              taps: upmix71Stage.taps || null,
+              key: upmix71Stage.key || null
+            }
           : null;
       }
     };

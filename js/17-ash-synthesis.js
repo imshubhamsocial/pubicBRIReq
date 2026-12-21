@@ -577,10 +577,16 @@
         // The no-opts path below is unchanged (golden-gated).
         if (captureDirs) {
           const pairs = [];
+          const pairGainsDb = Array.isArray(opts?.capturePairGainsDb) ? opts.capturePairGainsDb : null;
+          let dirIdx = 0;
           for (const dir of captureDirs) {
             const elevDeg = clampNum(Number(dir.elevDeg), -60, 60, 0);
             const azDeg = clampNum(Number(dir.azimDeg), 0, 355, 0);
             const azIdx = Math.trunc(azDeg / 5) * 5;
+            // Per-pair gain (js/29 passes the ASH-studio fde FL/FR gains so the
+            // captured fronts match the baked 4ch channels; default 0 dB).
+            const pairGain = pairGainsDb ? db2mag(Number(pairGainsDb[dirIdx]) || 0) : 1.0;
+            dirIdx++;
             const rawPair = rawDirBrir(elevDeg, azIdx);
             const earChs = [];
             for (let ear = 0; ear < 2; ear++) {
@@ -590,10 +596,11 @@
               const conv = convolveFftPlanned(sig.subarray(0, cropSamples), eqPlan);
               let out = new Float64Array(cropSamples);
               out.set(conv.subarray(0, Math.min(cropSamples, conv.length)));
-              if (!inPostGrid(elevDeg, azIdx)) out.fill(0);
+              // Same order as the TS path: legacy EQ, then post-grid zeroing.
               out = applyLegacyEq(out);
+              if (!inPostGrid(elevDeg, azIdx)) out.fill(0);
               const scaled = new Float32Array(cropSamples);
-              for (let i = 0; i < cropSamples; i++) scaled[i] = out[i] * exportScale;
+              for (let i = 0; i < cropSamples; i++) scaled[i] = out[i] * exportScale * pairGain;
               if (exportFs !== fs) {
                 const rs = resampleSignalExactLenAsh(Float64Array.from(scaled), fs, exportFs);
                 const o = new Float32Array(rs.length);
@@ -605,7 +612,7 @@
             }
             pairs.push(earChs);
           }
-          captureResult = { fs: exportFs, taps: pairs[0][0].length, pairs };
+          captureResult = { fs: exportFs, taps: pairs[0][0].length, pairs, exportScale, peakGlobal, cropSamples };
         }
 
         state.sampleRate = exportFs;
