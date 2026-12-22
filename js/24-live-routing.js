@@ -1380,7 +1380,7 @@
       } else if (ei.kind === "worklet") {
         const ctxExtraMs = ctx ? (((ctx.baseLatency || 0) + (ctx.outputLatency || 0)) * 1000) : 0;
         const totMs = (ei.latencyMs || 0) + ctxExtraMs;
-        setLiveDetail("liveDetailEngine", `EffeTune WASM ${ei.version} (${ei.variant}) · ${ei.effects} eff · lat ${ei.latencyMs ? ei.latencyMs.toFixed(1) + " ms" : "0 ms"} · tot ~${totMs.toFixed(1)} ms${ei.irFrames ? ` · IR ${ei.irFrames}` : ""}`);
+        setLiveDetail("liveDetailEngine", `briq WASM ${ei.version} (${ei.variant}) · ${ei.effects} eff · lat ${ei.latencyMs ? ei.latencyMs.toFixed(1) + " ms" : "0 ms"} · tot ~${totMs.toFixed(1)} ms${ei.irFrames ? ` · IR ${ei.irFrames}` : ""}`);
       } else {
         setLiveDetail("liveDetailEngine", `WebAudio fallback${ei.reason ? ` — ${ei.reason}` : ""}`);
       }

@@ -42,7 +42,7 @@ respectfully if a request rests on a wrong premise.
 | Legend toggles, zoom/pan/hover | `js/10-graph-interaction.js` |
 | Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/15-mushra-audition.js` |
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/12-audio-engine.js`, IR prep in `js/03-brir-fft-and-parsers.js` |
-| Realtime WASM engine (upstream `@effetune/dsp` converter/loader, ETA1 assets) | `js/27-effetune-worklet.js`, vendored dist in `vendor/@effetune/dsp/` (pinned; see its `VERSION.txt`) |
+| Realtime WASM engine (briq program compiler + worklet bridge) | `js/27-briq-worklet.js`, `js/27a-briq-program.js`, processor `js/27b-briq-processor.js`; Rust core `native/briq/`, built to `vendor/briq/` |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
 | ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
 | ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/23-ash-worker-pool.js` (loaded after 17; `22` is the worker script, **not** a page `<script>`) |
@@ -82,22 +82,26 @@ respectfully if a request rests on a wrong premise.
    via `analyzeBrirSpectraAndTelemetry`, and as bootstrap for the
    synchronous analyzer octave smoothing in `js/04` until the async
    main-thread ash-core instance is ready.)
-2. **EffeTune playback semantics (dual engine):** IR preparation
+2. **Playback semantics (dual engine):** IR preparation
    (`prepareBrirEffeTune`, `js/03`) mirrors upstream `prepareIr`
    (leading-silence slice, energy normalization, preset `dw/de/dl/pd/dc/co/dt/tr`).
-   Realtime playback/live runs the upstream WASM core (`js/27`, vendored
-   `@effetune/dsp` 0.23.0 under `vendor/`) via `pipelineToEffetuneChain` +
-   ETA1 assets from that same preparation; ANY load/conversion failure falls
+   Realtime playback/live runs the briq Rust/WASM core (`js/27`, built from
+   `native/briq/` into `vendor/briq/`) via `pipelineToBriqChain` + the f32 IR
+   channels from that same preparation; ANY load/conversion failure falls
    back to the WebAudio mirror branch (`js/12` `buildDspBranch`, RBJ PEQs with
    shelf-Q clamp 2.0, balance law), which also remains the engine for analyzer
    math (`js/04`). MUSHRA renders/audition use the worklet path first
-   (`renderEffetuneOffline`, js/27) with mirror fallback. Param-only preset
+   (`renderBriqOffline`, js/27) with mirror fallback. Param-only preset
    edits patch the live node via `setParam` (no recreation); structural/IR/
    latency changes rebuild. The Live tab Details shows the
    active engine + latency (`liveDetailEngine`); `window.__forceWebAudioEngine`
    forces the mirror. `tests/worklet-equivalence.py` gates worklet-vs-mirror
    residual (≤ −80 dB rel); `tests/equivalence.py` gates the mirror itself.
-   The reference chain in `test_suite/` is the ground truth.
+   `tests/briq.mjs` gates the briq core against the frozen reference-engine
+   goldens (`tests/effetune-golden.json`, captured by `tests/effetune-probe.py`
+   before the vendor engine was removed); `tests/engine-benchmark.py` measures
+   render/create/size against a baseline tree. The reference chain in
+   `test_suite/` is the ground truth.
 3. **Theme contract:** cookie `theme_preference` (`auto|light|dark`, 365 d);
    `<html data-theme>` is always resolved to `dark`/`light`, never `auto`.
    The tab-bar button cycles Auto → Light → Dark.

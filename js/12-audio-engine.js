@@ -789,7 +789,7 @@
         mushraOverride && typeof getMushraAuditionGainDb === "function"
           ? getMushraAuditionGainDb()
           : 0.0;
-      // Realtime engine: upstream EffeTune WASM worklet when available
+      // Realtime engine: briq WASM worklet when available
       // (js/27, incl. MUSHRA audition); any failure uses the WebAudio branch.
       let nextBranch = null;
       // Param-only fast path: patch the active worklet node in place.

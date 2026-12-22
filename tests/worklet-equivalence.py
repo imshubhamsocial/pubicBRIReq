@@ -2,7 +2,7 @@
 """Worklet-engine equivalence harness.
 
 Renders the factory preset + reference BRIR through both realtime engines
-(js/12 WebAudio branch and js/27 upstream EffeTune WASM worklet) in
+(js/12 WebAudio mirror branch and the js/27 briq WASM worklet) in
 OfflineAudioContexts and null-compares them (worklet output shifted by its
 reported latency). PASS requires RMS residual <= --max-residual-db-rel
 (default -80 dB) and max abs diff <= --max-abs-diff (default 1e-6).
@@ -49,6 +49,30 @@ async () => {
   const lat = audioEngine.engineInfo?.latencySamples || 0;
   branchB.workletNode?.close();
 
+  // C: same worklet engine in a 512-frame render quantum. Hosts may render
+  // 128..512 frame quanta (Chrome picks by rate/latencyHint); the processor
+  // must chunk them through the core without dropping frames.
+  const offC = new OfflineAudioContext({ numberOfChannels: 2, length: len, sampleRate: fs, renderQuantumSize: 512 });
+  const branchC = await tryBuildWorkletBranch(offC, null);
+  if (!branchC) return { error: "worklet branch unavailable (q512)", engine: audioEngine.engineInfo };
+  const latC = branchC.workletNode?.latencySamples || 0;
+  const srcC = mkSrc(offC); srcC.connect(branchC.input); branchC.output.gain.value = 1.0; branchC.output.connect(offC.destination);
+  srcC.start(0);
+  const rendC = await offC.startRendering();
+  branchC.workletNode?.close();
+  const C = [rendC.getChannelData(0), rendC.getChannelData(1)];
+  let mxC = 0, ssC = 0, bsC = 0;
+  for (let i = 0; i < len; i++) {
+    const j = i + latC;
+    if (j >= len) continue;
+    for (let c = 0; c < 2; c++) {
+      const d = A[c][i] - C[c][j];
+      mxC = Math.max(mxC, Math.abs(d)); ssC += d * d; bsC += A[c][i] * A[c][i];
+    }
+  }
+  const rmsC = Math.sqrt(ssC / (2 * len)), brmsC = Math.sqrt(bsC / (2 * len));
+  const quantum512 = { maxAbsDiff: mxC, relDb: rmsC > 0 ? 20 * Math.log10(rmsC / brmsC) : -Infinity, latencySamples: latC };
+
   let mx = 0, ss = 0, bs = 0, cnt = 0;
   for (let i = 0; i < len; i++) {
     const j = i + lat;
@@ -68,6 +92,7 @@ async () => {
     rmsDiff: rms,
     baseRms: brms,
     relDb: rms > 0 ? 20 * Math.log10(rms / brms) : -Infinity,
+    quantum512,
   };
 }
 """
@@ -176,6 +201,10 @@ def main():
     if res["maxAbsDiff"] > args.max_abs_diff:
         print("FAIL: max abs diff above gate"); return 1
 
+    q = res.get("quantum512") or {}
+    print(f"quantum512: relDb={q.get('relDb', 0):.1f} maxAbsDiff={q.get('maxAbsDiff', 0):.3e} lat={q.get('latencySamples')}")
+    if not q or q["relDb"] > args.max_residual_db_rel or q["maxAbsDiff"] > args.max_abs_diff:
+        print("FAIL: 512-frame quantum residual above gate"); return 1
     print(f"mushraRender: relDb={mres['relDb']:.1f} maxAbsDiff={mres['maxAbsDiff']:.3e} "
           f"lufsDelta={mres['lufsDelta']:.3f} (wk {mres['wkLufs']:.2f} vs mirror {mres['mirLufs']:.2f}) "
           f"lens wk={mres['wkLen']} mirror={mres['mirLen']}")

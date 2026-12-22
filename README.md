@@ -5,7 +5,7 @@
   <img src="https://img.shields.io/badge/version-1.0.0-blue.svg" alt="Version 1.0.0">
   <img src="https://img.shields.io/badge/build-none-brightgreen.svg" alt="No build step">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
-  <img src="https://img.shields.io/badge/DSP-EffeTune%20WASM%200.23.0-purple.svg" alt="EffeTune WASM DSP">
+  <img src="https://img.shields.io/badge/DSP-briq%20Rust%2FWASM-dea584.svg" alt="briq Rust/WASM DSP">
   <img src="https://img.shields.io/badge/data-ASH%20Toolset-orange.svg" alt="ASH-Toolset data">
 </p>
 
@@ -68,7 +68,7 @@ Everything on one graph: compensated headphone response, EffeTune preset / Equal
 - **Draw your EQ** right on the canvas (drag · right-click dot = filter type · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
 - **15-band PEQ workbench** + pipeline utilities (Volume, Tilt, Crossfeed, Stereo Blend, Balance), SUM Config for BRIR channel summing
 - Four independent slots: compensated headphone FR · `.effetune_preset` · 4ch BRIR `.wav` · Equalizer APO `.txt`
-- **Upstream EffeTune WASM worklet engine** (pinned `@effetune/dsp@0.23.0`) does realtime playback and MUSHRA renders; any failure falls back to the bit-verified WebAudio mirror — residual gates in `tests/` prove the two agree to ≈ −127 dB
+- **briq Rust/WASM worklet engine** (`native/briq`, published to `vendor/briq/`) does realtime playback and MUSHRA renders; any failure falls back to the bit-verified WebAudio mirror — residual gates in `tests/` prove the two agree to ≈ −127 dB, and the core is golden-verified against the previous reference engine at ≤ −127 dB
 - Export: EffeTune preset, APO `.txt`, synthesized 4ch IR WAV, graph PNG, CSV
 
 ## ASH binaural studio
@@ -143,7 +143,9 @@ js/                 Classic scripts sharing one global scope (see AGENTS.md)
   17-ash-synthesis.js            ASH 4ch BRIR synthesis (upstream order) + WAV export
   22-ash-worker.js / 23-ash-worker-pool.js  Worker synthesis (bit-identical, pooled)
   24-live-routing.js             Live input, output sink recovery, details/power
-  27-effetune-worklet.js         Upstream WASM engine bridge (vendor/@effetune/dsp/)
+  27-briq-worklet.js             briq WASM engine bridge (native/briq, vendor/briq/)
+  27a-briq-program.js           Chain document -> briq program compiler
+  27b-briq-processor.js         briq AudioWorklet processor (not a page script)
   18-ui-tabs.js / 19-theme.js    Tabs/popovers · Dark/light/auto theme
 tests/              equivalence, worklet-equivalence and live-regression gates
 golden/             Upstream ASH golden BRIRs + expectations (see golden/README.md)

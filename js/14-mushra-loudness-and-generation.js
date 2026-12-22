@@ -121,9 +121,9 @@
     async function renderPresetAndMeasureLufs(decodedBuffer, presetObj, brirOverride = null) {
       // Primary: upstream WASM engine offline render (js/27), latency-aligned.
       // Any failure falls through to the WebAudio mirror branch below.
-      if (typeof renderEffetuneOffline === "function") {
+      if (typeof renderBriqOffline === "function") {
         let wkRendered = null;
-        try { wkRendered = await renderEffetuneOffline(decodedBuffer, presetObj, brirOverride); } catch (_) { wkRendered = null; }
+        try { wkRendered = await renderBriqOffline(decodedBuffer, presetObj, brirOverride); } catch (_) { wkRendered = null; }
         if (wkRendered) {
           const chs = wkRendered.numberOfChannels > 1
             ? [wkRendered.getChannelData(0), wkRendered.getChannelData(1)]
