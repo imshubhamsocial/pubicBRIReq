@@ -982,7 +982,8 @@
           const a = Math.abs(liveRoutingState.analyserBuf[i]);
           if (a > peak) peak = a;
         }
-        if (dbEl) {
+        if (dbEl && ts - (liveRoutingState.lastMeterTextTs || 0) >= 100) {
+          liveRoutingState.lastMeterTextTs = ts;
           const db = peak > 1e-6 ? 20.0 * Math.log10(peak) : -96;
           dbEl.textContent = `in ${db <= -90 ? "-∞" : db.toFixed(1) + " dBFS"}`;
         }

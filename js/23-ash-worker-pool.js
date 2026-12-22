@@ -1194,8 +1194,11 @@ function prefetchAshEqSub() {
     if (typeof fetchAshLfBrir === "function" && xo >= 8 && gv("ashLfExtSelect") && gv("ashLfExtSelect") !== "none") {
       fetchAshLfBrir(gv("ashLfExtSelect")).catch(() => {});
     }
-    if (typeof fetchAshNpyMatrix === "function") {
-      fetchAshNpyMatrix("data/interim/hrir/intrp/hrir_averaged_reference.npy").catch(() => {});
+    // Warm only the raw bytes (IDB-cached): fetchAshNpyMatrix would pin the
+    // parsed 3.5 MB matrix in ashState.npyCache for the page lifetime.
+    // Synthesis parses on demand (overlapped with worker stages).
+    if (typeof fetchAshArrayBuffer === "function" && typeof ASH_GITHUB_RAW_BASE !== "undefined") {
+      fetchAshArrayBuffer(`${ASH_GITHUB_RAW_BASE}data/interim/hrir/intrp/hrir_averaged_reference.npy`).catch(() => {});
     }
   } catch (_) {}
 }

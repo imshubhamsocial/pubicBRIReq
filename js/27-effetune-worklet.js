@@ -82,20 +82,21 @@
     }
 
     // Offline renders (MUSHRA batches) keep the artifact cache for reuse
-    // across stimuli; clear it 30 s after the last render if no live
-    // worklet node is holding the engine, so the ~5.3 MB bytes do not sit
-    // resident between sessions.
+    // across stimuli; clear it after the last render (immediately when a
+    // live node exists — it retains the compiled module itself — else
+    // after a 10 s idle window), so the ~5.3 MB bytes do not sit resident
+    // between sessions.
     let effetuneOfflineClearTimer = null;
     function scheduleEffetuneArtifactClear(mod) {
+      const hasLiveNode = () => {
+        try { return typeof audioEngine !== "undefined" && !!audioEngine.activeBranch?.workletNode; } catch (_) { return false; }
+      };
+      if (hasLiveNode()) { clearEffetuneArtifactCache(mod); return; }
       try { clearTimeout(effetuneOfflineClearTimer); } catch (_) {}
       try {
         effetuneOfflineClearTimer = setTimeout(() => {
-          try {
-            if (typeof audioEngine === "undefined" || !audioEngine.activeBranch?.workletNode) {
-              clearEffetuneArtifactCache(mod);
-            }
-          } catch (_) {}
-        }, 30000);
+          if (!hasLiveNode()) clearEffetuneArtifactCache(mod);
+        }, 10000);
       } catch (_) {}
     }
 

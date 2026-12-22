@@ -18,7 +18,7 @@
  * Keep APP_ASSET_V in sync with the `?v=` cache-buster on the script tags
  * in index.html; bump both together on every JS/WASM change.
  */
-const APP_ASSET_V = "20261221-73";
+const APP_ASSET_V = "20261221-74";
 const APP_CACHE = `mybrir-app-${APP_ASSET_V}`;
 // "ash-core-v2" is owned by js/23/js/22 (fetch-controlled WASM cache) and
 // must survive service-worker updates.

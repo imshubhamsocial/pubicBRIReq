@@ -106,6 +106,9 @@
         const arrBuf = await track.file.arrayBuffer();
         const decoded = await ctx.decodeAudioData(arrBuf);
         track.decodedBuffer = decoded;
+        // Single-decoded-buffer policy (mirrors js/13 track switching):
+        // decoded PCM is large native memory; other tracks re-decode on use.
+        audioEngine.tracks.forEach((t, i) => { if (i !== trackIdx) t.decodedBuffer = null; });
         return decoded;
       })();
       try {

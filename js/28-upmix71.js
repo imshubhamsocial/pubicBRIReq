@@ -1844,6 +1844,16 @@
         upmix71FloatCache = null;
         try { if (typeof releaseUpmix71BrirSetData === "function") releaseUpmix71BrirSetData(); } catch (_) {}
         syncUpmix71Wiring();
+        // External edges are disconnected above; now release the stage and
+        // post-chain objects entirely (their worklet processor buffers are
+        // freed on GC) instead of holding them resident while disabled.
+        try { upmix71Stage?.dispose?.(); } catch (_) {}
+        upmix71Stage = null;
+        upmix71Wired = false;
+        upmix71WiredPost = undefined;
+        try { upmix71PostChain?.dispose?.(); } catch (_) {}
+        upmix71PostChain = null;
+        upmix71PostKey = null;
         if (typeof recalculateAll === "function") recalculateAll();
         upmix71RefreshStatus();
         return true;

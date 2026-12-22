@@ -920,19 +920,28 @@
         // (transform scaleX = compositor-only, no layout). Clip LED below
         // is event-rare and still written for both.
         const meterTab = window.__uiActiveTab || "analyze";
+        // Bars (compositor-only transforms) update every meter tick; the
+        // numeric readouts write at ~10 fps — text mutations feed the
+        // Tailwind observer/layout, the dominant steady-state main cost.
+        const writeMeterText = ts - (audioEngine.lastMeterTextTs || 0) >= 100;
+        if (writeMeterText) audioEngine.lastMeterTextTs = ts;
         if (meterTab === "analyze") {
           barL.style.transform = `scaleX(${pctL / 100})`;
           barR.style.transform = `scaleX(${pctR / 100})`;
-          dbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
-          dbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+          if (writeMeterText) {
+            dbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
+            dbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+          }
         } else if (meterTab === "live") {
           if (liveBarL) liveBarL.style.transform = `scaleX(${pctL / 100})`;
           if (liveBarR) liveBarR.style.transform = `scaleX(${pctR / 100})`;
-          if (liveDbL) liveDbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
-          if (liveDbR) liveDbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+          if (writeMeterText) {
+            if (liveDbL) liveDbL.textContent = dbfsL <= -90 ? "-∞" : dbfsL.toFixed(1);
+            if (liveDbR) liveDbR.textContent = dbfsR <= -90 ? "-∞" : dbfsR.toFixed(1);
+          }
         }
 
-        if (peakL >= 0.99 || peakR >= 0.99) {
+        if ((peakL >= 0.99 || peakR >= 0.99) && !audioEngine.clipped) {
           audioEngine.clipped = true;
           clipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition";
           if (liveClipLed) liveClipLed.className = "lg-pill px-2.5 py-1 text-[10px] font-mono font-bold bg-rose-500/40 border-rose-300/60 text-rose-100 shrink-0 transition cursor-pointer";
@@ -942,11 +951,11 @@
         syncFftTap();
         syncMeterTap();
 
-        // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~30 fps).
+        // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~20 fps).
         // Gated on the Analyze tab being visible: a full graph redraw at
         // 30 fps is the dominant tab CPU while the Live/MUSHRA tab is shown.
         // Meters above keep running; returning to Analyze redraws via js/18.
-        if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 33
+        if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 50
           && (window.__uiActiveTab || "analyze") === "analyze") {
           audioEngine.lastFftDrawTs = ts;
           if (isPlaying) {
