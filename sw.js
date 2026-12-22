@@ -18,14 +18,42 @@
  * Keep APP_ASSET_V in sync with the `?v=` cache-buster on the script tags
  * in index.html; bump both together on every JS/WASM change.
  */
-const APP_ASSET_V = "20261221-74";
+const APP_ASSET_V = "20261221-75";
 const APP_CACHE = `mybrir-app-${APP_ASSET_V}`;
 // "ash-core-v2" is owned by js/23/js/22 (fetch-controlled WASM cache) and
 // must survive service-worker updates.
 const KEEP_CACHES = [APP_CACHE, "ash-core-v2"];
 
+// Precache the generation-critical shell (all versioned page scripts, the
+// ASH worker script, both ash-core WASM variants) at install time so the
+// first Generate on a repeat visit never pays network latency. Disk-only:
+// Cache Storage entries stream to disk in the SW process, which the
+// browser terminates when idle; page heap is unaffected. Per-URL failures
+// are tolerated (allSettled) so one missing asset cannot abort install.
+const PRECACHE_PATHS = [
+  "js/01-targets-and-state.js", "js/02-dsp-utilities.js", "js/03-brir-fft-and-parsers.js",
+  "js/04-calculation-engine.js", "js/05-pipeline-rendering.js", "js/06-peq-workbench.js",
+  "js/07-graph-rendering.js", "js/08-ui-wiring.js", "js/09-main-corrections.js",
+  "js/10-graph-interaction.js", "js/11-export-handlers.js", "js/12-audio-engine.js",
+  "js/13-audio-controls.js", "js/24-live-routing.js", "js/27-effetune-worklet.js",
+  "js/14-mushra-loudness-and-generation.js", "js/15-mushra-audition.js",
+  "js/16a-ash-catalog.js", "js/16-ash-toolset.js", "js/17-ash-synthesis.js",
+  "js/23-ash-worker-pool.js", "js/18-ui-tabs.js", "js/19-theme.js",
+  "js/20-undo-redo.js", "js/26-preset-library.js", "js/21-intro-screen.js",
+  "js/28-upmix71.js", "js/29-upmix71-synth.js", "js/22-ash-worker.js",
+  "vendor/ash-core/ash-core.wasm", "vendor/ash-core/ash-core-simd.wasm"
+];
+
 self.addEventListener("install", (event) => {
-  event.waitUntil(self.skipWaiting());
+  event.waitUntil((async () => {
+    try {
+      const cache = await caches.open(APP_CACHE);
+      await Promise.allSettled(
+        PRECACHE_PATHS.map((p) => cache.add(new URL(`${p}?v=${APP_ASSET_V}`, self.location.href).href))
+      );
+    } catch (_) {}
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener("activate", (event) => {

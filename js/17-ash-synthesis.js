@@ -712,6 +712,7 @@
     ashState.datasets = ASH_CURATED_DATASETS;
     populateAshSpaceSelect();
     populateAshDatasetSelect();
+    try { if (typeof warmAshCoreModule === "function") warmAshCoreModule(); } catch (_) {}
     fetchSelectedRoomFile().then(() => {
       try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
       try { if (typeof releaseRoomSectors === "function") releaseRoomSectors(ashState.loadedRoomIr); } catch (_) {}

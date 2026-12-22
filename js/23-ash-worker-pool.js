@@ -133,6 +133,29 @@ function initAshMainCore() {
   }
   return ashMainCoreState.ready;
 }
+function dropAshMainInstance() {
+  if (!ashMainCoreState.ex) return;
+  ashMainCoreState.ex = null;
+  ashMainCoreState.scratchIn = null;
+  ashMainCoreState.scratchOut = null;
+  ashMainCoreState.scratchCap = 0;
+}
+
+// Warm the compiled Module early (listener-load time) without holding an
+// Instance: fetch+compile overlaps the dataset load, workers spawned later
+// receive the shared Module, and the Instance is dropped as soon as it is
+// ready (re-instantiated cheaply at first synthesis). Idle cost is the
+// shared compiled code only — less than per-worker compiles.
+function warmAshCoreModule() {
+  if (ashMainCoreState.mod || ashMainCoreState.ready) return ashMainCoreState.ready;
+  const p = initAshMainCore();
+  try {
+    p.finally(() => {
+      if ((ashWorkerPool.activeSessions || 0) === 0) dropAshMainInstance();
+    });
+  } catch (_) {}
+  return p;
+}
 function convolveF32MainWasm(a, b, outLen) {
   const ex = ashMainCoreState.ex;
   if (!ex || typeof ex.convolve_f32 !== "function") return null;
@@ -411,16 +434,11 @@ function createAshWorkerSession(maxWorkers) {
           try { rec.w.postMessage({ id: 0, type: "reset" }); } catch (_) {}
         }
         // Idle-memory lifecycle: drop the main-thread Instance (its linear
-        // memory is the resident cost; the compiled Module is kept above
-        // for worker sharing and cheap re-instantiation next session).
+        // memory is the resident cost; the compiled Module is kept for
+        // worker sharing and cheap re-instantiation next session).
         // Analyzer smoothing/helpers fall back to their JS kernels while
         // no instance is live.
-        if (ashMainCoreState.ex) {
-          ashMainCoreState.ex = null;
-          ashMainCoreState.scratchIn = null;
-          ashMainCoreState.scratchOut = null;
-          ashMainCoreState.scratchCap = 0;
-        }
+        dropAshMainInstance();
         // Return worker JS heaps + WASM linear memory after a short idle
         // window instead of holding the whole pool resident forever.
         scheduleAshPoolTeardown();
@@ -1233,14 +1251,19 @@ try {
     synBtnPre.addEventListener("focus", () => prewarmAshWorkers(), { passive: true });
   }
 } catch (_) {}
-if (typeof requestIdleCallback === "function") requestIdleCallback(() => prewarmAshWorkers(), { timeout: 1500 });
-else setTimeout(prewarmAshWorkers, 600);
+// Spawn the warm pair immediately (not idle-gated): importScripts +
+// instantiate then overlap listener/room staging instead of gating the
+// first Generate. The 3 s linger scheduled inside prewarmAshWorkers still
+// bounds idle residency when no session follows.
+try { prewarmAshWorkers(); } catch (_) {}
 // Prefetch EQ/LF assets for the current selections immediately (small,
 // deduped and IDB-cached) so their latency overlaps page settling and any
 // later listener staging instead of gating on the worker prewarm.
 try { prefetchAshEqSub(); } catch (_) {}
-// The main-thread core is NOT started at load (idle memory): it initializes
-// lazily in createAshWorkerSession, and the analyzer's synchronous
-// recalculateAll uses the retained JS smoothing kernel until then.
+// The main-thread Instance is not held at load (idle memory): the compiled
+// Module warms at listener-load time (warmAshCoreModule, Instance dropped
+// immediately), the Instance is created in createAshWorkerSession, and the
+// analyzer's synchronous recalculateAll uses the retained JS smoothing
+// kernel whenever no instance is live.
 // Release all worker memory when the page goes away.
 try { document.addEventListener("pagehide", () => terminateAshWorkerPool()); } catch (_) {}
