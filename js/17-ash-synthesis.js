@@ -233,6 +233,7 @@
         let sectorChs = null; // [nSec][2] of Float64Array(nFft), ASH NPY rooms
         let customRoomChs = null; // [4] for custom WAV/SOFA rooms (documented deviation)
         if (measRt60Ms > 0) {
+          if (typeof ensureRoomSectorsLoaded === "function") await ensureRoomSectorsLoaded(room);
           if (room.sectors && room.sectors.length) {
             sectorChs = room.sectors.map((pair) => pair.map((ch) => {
               const a = new Float32Array(nFft);
@@ -634,6 +635,9 @@
         // resident Float32Arrays until the next generation reloads them.
         try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedListenerSofa); } catch (_) {}
         try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
+        // Room sectors reload on demand next synth; skipped for capture
+        // synths (js/29 reads sector count for its meta after capture).
+        try { if (typeof releaseRoomSectors === "function" && !captureDirs) releaseRoomSectors(ashState.loadedRoomIr); } catch (_) {}
       }
     }
 
@@ -710,6 +714,7 @@
     populateAshDatasetSelect();
     fetchSelectedRoomFile().then(() => {
       try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
+      try { if (typeof releaseRoomSectors === "function") releaseRoomSectors(ashState.loadedRoomIr); } catch (_) {}
     }).catch(() => {});
     fetchAshCatalog(false).then(() => fetchSelectedListenerSofa()).then(() => {
       // Startup auto-load leaves only the descriptor resident; generation

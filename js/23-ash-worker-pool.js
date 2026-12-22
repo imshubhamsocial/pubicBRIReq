@@ -249,14 +249,15 @@ function applyOctaveSmoothingWasm(dbArr, octaves, domain = "power") {
   }
 }
 
-// Worker-count budget: leave one core for the main thread and cap at 8
-// (the pre-WASM pool size). Each idle worker still costs a JS heap plus a
-// WASM instance even before any SOFA/room data is staged, so spawning
-// hc-1 workers on many-thread machines ballooned resident memory far
-// past ~200 MB. Prewarm spawns only 2; sessions top up on demand, and
-// the pool is terminated after 45 s idle (see scheduleAshPoolTeardown).
+// Worker-count budget: leave one core for the main thread and cap at 6.
+// Each worker costs a JS heap plus a WASM instance whose linear memory
+// only grows to its session high-water mark, so peak process footprint
+// scales with the cap (measured: cap 6 synth time within noise of cap 8
+// at typical grid sizes). Prewarm spawns only 2; sessions top up on
+// demand, and the pool is terminated after 3 s idle (see
+// scheduleAshPoolTeardown).
 function ashWorkerTargetCount() {
-  return Math.max(1, Math.min(8, (navigator.hardwareConcurrency || 2) - 1));
+  return Math.max(1, Math.min(6, (navigator.hardwareConcurrency || 2) - 1));
 }
 let ashPoolIdleTimer = null;
 function cancelAshPoolTeardown() {
@@ -277,12 +278,16 @@ function terminateAshWorkerPool() {
 }
 function scheduleAshPoolTeardown() {
   cancelAshPoolTeardown();
+  // Short 3 s linger: worker WASM arenas only grow, so holding the pool
+  // resident costs hundreds of MB of process footprint. Cold respawn is
+  // now disk-instant (Cache Storage / service worker) and session spawn
+  // overlaps listener staging, so back-to-back generations stay fast.
   ashPoolIdleTimer = setTimeout(() => {
     ashPoolIdleTimer = null;
     // A live session owns the pool — retry later instead of killing it.
     if ((ashWorkerPool.activeSessions || 0) > 0) { scheduleAshPoolTeardown(); return; }
     terminateAshWorkerPool();
-  }, 10000);
+  }, 3000);
 }
 function spawnAshWorker() {
   const url = `js/22-ash-worker.js${ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : ""}`;
@@ -1201,7 +1206,7 @@ function prefetchAshEqSub() {
 // never generate. Sessions top the pool up to the full target on demand.
 // Also triggered by Generate-button intent (pointerdown/focus) so a click
 // that lands before the idle callback still overlaps the spawn. The pool
-// lifecycle is unchanged (10 s idle teardown): speed after a hard reload
+// lifecycle is a short 3 s idle teardown): speed after a hard reload
 // comes from the disk caches (Cache Storage / service worker / IDB), not
 // from retaining workers.
 function prewarmAshWorkers() {

@@ -280,6 +280,7 @@
       };
       state.upmix71.source = "brir";
       await persistUpmix71BrirSet();
+      try { if (typeof releaseRoomSectors === "function") releaseRoomSectors(ashState.loadedRoomIr); } catch (_) {}
       return upmix71BrirSetData;
     }
 

@@ -126,9 +126,10 @@
       if (el && value !== undefined && value !== null) el.value = String(value);
     }
 
-    function applyUndoSnapshot(snap) {
+    async function applyUndoSnapshot(snap) {
       undoApplying = true;
       try {
+        if (!snap.chRef && snap.brirBlobId) await ensureSnapChRef(snap);
         for (const k of UNDO_JSON_KEYS) {
           if (k in snap.j) state[k] = undoCloneValue(snap.j[k]);
         }
@@ -189,7 +190,7 @@
       syncUndoButtons();
     }
 
-    function performUndo() {
+    async function performUndo() {
       const entry = undoStack.pop();
       if (!entry) {
         showToast("Nothing to undo.", "info");
@@ -197,12 +198,12 @@
       }
       redoStack.push({ snap: snapshotUndoState(), label: entry.label });
       if (redoStack.length > UNDO_STACK_MAX) redoStack.shift();
-      applyUndoSnapshot(entry.snap);
+      try { await applyUndoSnapshot(entry.snap); } catch (err) { console.warn("Undo apply failed:", err); }
       schedulePersistHistory();
       showToast(`Undid: ${entry.label}`, "info");
     }
 
-    function performRedo() {
+    async function performRedo() {
       const entry = redoStack.pop();
       if (!entry) {
         showToast("Nothing to redo.", "info");
@@ -210,7 +211,7 @@
       }
       undoStack.push({ snap: snapshotUndoState(), label: entry.label });
       if (undoStack.length > UNDO_STACK_MAX) undoStack.shift();
-      applyUndoSnapshot(entry.snap);
+      try { await applyUndoSnapshot(entry.snap); } catch (err) { console.warn("Redo apply failed:", err); }
       schedulePersistHistory();
       showToast(`Redid: ${entry.label}`, "info");
     }
@@ -436,6 +437,8 @@
             }
             brirBlobId = rec.id;
             chLens = snap.chRef.map((c) => c.length);
+            snap.brirBlobId = rec.id;
+            snap.chLens = chLens;
           }
           return { j: undoCloneValue(snap.j), b: undoCloneValue(snap.b), brirBlobId, chLens };
         };
@@ -463,6 +466,7 @@
           if (used.has(rec.id)) await persistIdbPut("brirBlobs", rec.id, rec.buf);
         }
         await persistIdbPut("kv", "historyV1", { undo: undoSer, redo: redoSer, current: currentSer, savedAt: Date.now() });
+        trimUndoSnapChRefMemory();
       } catch (err) {
         console.warn("Undo history persist failed:", err);
       }
@@ -487,8 +491,42 @@
           if (chCache && chRef) chCache.set(s.brirBlobId, chRef);
         }
       }
-      return { j: s.j || {}, b: s.b || {}, chRef };
+      return { j: s.j || {}, b: s.b || {}, chRef, brirBlobId: s.brirBlobId || null, chLens: Array.isArray(s.chLens) ? s.chLens : null };
     }
+    // Idle-memory lifecycle: history snapshots persist their channels to
+    // the IDB blob store, so only the newest snaps (within a byte budget)
+    // keep channel arrays resident; older snaps reload from their blob
+    // on undo/redo (ensureSnapChRef). The poll baseline (undoLastSnap) is
+    // never trimmed — it is not part of either stack.
+    const UNDO_INMEM_CHREF_MAX_BYTES = 8 * 1024 * 1024;
+    function trimUndoSnapChRefMemory() {
+      let used = 0;
+      const visit = (stack) => {
+        for (let i = stack.length - 1; i >= 0; i--) {
+          const snap = stack[i]?.snap;
+          if (!snap?.chRef) continue;
+          const bytes = snap.chRef.reduce((a, c) => a + (c.byteLength || 0), 0);
+          if (used + bytes <= UNDO_INMEM_CHREF_MAX_BYTES) used += bytes;
+          else if (snap.brirBlobId) snap.chRef = null;
+        }
+      };
+      try { visit(undoStack); visit(redoStack); } catch (_) {}
+    }
+    async function ensureSnapChRef(snap) {
+      if (!snap || snap.chRef || !snap.brirBlobId) return snap?.chRef || null;
+      try {
+        const buf = await persistIdbGet("brirBlobs", snap.brirBlobId);
+        if (buf && Array.isArray(snap.chLens) && snap.chLens.length) {
+          const all = new Float32Array(buf.slice(0));
+          const chRef = [];
+          let off = 0;
+          for (const len of snap.chLens) { chRef.push(all.slice(off, off + len)); off += len; }
+          if (chRef.length) { snap.chRef = chRef; return chRef; }
+        }
+      } catch (_) {}
+      return snap.chRef || null;
+    }
+
     async function loadPersistedHistory() {
       const rec = await persistIdbGet("kv", "historyV1");
       if (!rec) return null;
@@ -658,7 +696,8 @@
           for (const e of hist.redo) redoStack.push(e);
           if (undoStack.length > UNDO_STACK_MAX) undoStack.splice(0, undoStack.length - UNDO_STACK_MAX);
           if (redoStack.length > UNDO_STACK_MAX) redoStack.splice(0, redoStack.length - UNDO_STACK_MAX);
-          if (hist.current) applyUndoSnapshot(hist.current);
+          trimUndoSnapChRefMemory();
+          if (hist.current) await applyUndoSnapshot(hist.current);
         }
         if (settings?.listener) await restorePersistedListener(settings.listener);
       } catch (err) {

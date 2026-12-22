@@ -259,6 +259,26 @@
       return sofa;
     }
 
+    // Room-sector lifecycle (same pattern as listener IR): NPY room sectors
+    // (~6 MiB as Float64) are only needed during synthesis staging and are
+    // re-derivable from the parsed room cache.
+    async function ensureRoomSectorsLoaded(roomIr) {
+      if (!roomIr || roomIr.sectors) return roomIr;
+      try {
+        if (roomIr.ashParsedKey) {
+          const got = await ashParsedRoomGet(roomIr.ashParsedKey);
+          if (got) {
+            roomIr.sectors = got.sectors || null;
+            if (!roomIr.channels && got.fourCh) roomIr.channels = got.fourCh;
+          }
+        }
+      } catch (_) {}
+      return roomIr;
+    }
+    function releaseRoomSectors(roomIr) {
+      if (roomIr && roomIr.sectors && roomIr.ashParsedKey) roomIr.sectors = null;
+    }
+
     // Single fetch path for all ASH datasets: IndexedDB cache (pinned URLs are
     // immutable), then direct, then configured CORS proxies. Throws on failure
     // so synthesis fails closed instead of silently dropping a dataset.
@@ -1037,7 +1057,7 @@
                 roomNpy = npyRoomToFourCh(parseNpyArrayBuffer(buf));
                 ashParsedRoomPut(roomKey, roomNpy);
               }
-              ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null };
+              ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null, ashParsedKey: roomKey };
               pill.textContent = `ASH NPY (${roomNpy.numFrames} smp)`;
               showToast(`Fetched ASH-Toolset room: ${sp.name}`, "success");
               return;
