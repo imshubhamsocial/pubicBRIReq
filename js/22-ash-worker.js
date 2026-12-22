@@ -104,11 +104,30 @@ function ashInitWasm(precompiledMod) {
         if (ashWasmState.externalMod) {
           instance = await WebAssembly.instantiate(ashWasmState.externalMod, {});
         } else {
+          // Fallback path when the shared compiled module has not arrived
+          // yet: same disk-backed Cache Storage cache the main thread uses
+          // (js/23), so this copy is local after the first visit too.
           const file = ashDetectSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
           const url = new URL(`../vendor/ash-core/${file}${_ashWorkerSfx}`, self.location.href).href;
-          const res = await fetch(url);
-          if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
-          const bytes = await res.arrayBuffer();
+          let bytes = null;
+          try {
+            if (typeof caches !== "undefined") {
+              const cache = await caches.open("ash-core-v2");
+              const hit = await cache.match(url);
+              if (hit) bytes = await hit.arrayBuffer();
+              else {
+                const res = await fetch(url);
+                if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
+                try { await cache.put(url, res.clone()); } catch (_) {}
+                bytes = await res.arrayBuffer();
+              }
+            }
+          } catch (_) { bytes = null; }
+          if (!bytes) {
+            const res = await fetch(url);
+            if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
+            bytes = await res.arrayBuffer();
+          }
           const inst = await WebAssembly.instantiate(bytes, {});
           instance = inst.instance;
         }

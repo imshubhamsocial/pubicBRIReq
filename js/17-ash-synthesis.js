@@ -79,6 +79,24 @@
         const lfXover = parseFloat(document.getElementById("ashLfXoverSlider").value) || 0;
         const roomTarget = document.getElementById("ashRoomTargetSelect").value;
 
+        // ---- Start the worker session and EQ/LF prefetches up front so
+        // worker spawn + importScripts + cache latency overlap listener /
+        // room staging instead of serializing after it (cold first
+        // Generate after a hard reload). The finally block releases the
+        // session on the early returns below. Prefetch failures still
+        // surface (fail-closed) when awaited at their stages.
+        workerSession = typeof createAshWorkerSession === "function" ? createAshWorkerSession() : null;
+        if (!workerSession || workerSession.failed) throw new Error("ASH WASM worker session unavailable (ash-core required)");
+        const eqFirPrefetch = {
+          room: fetchAshEqFir("room", roomTarget),
+          pinna: fetchAshEqFir("pinna", document.getElementById("ashDriverEarSelect").value),
+          elf: fetchAshEqFir("elf", document.getElementById("ashLoudnessSelect").value),
+          lfComp: fetchAshHpRolloffFir(document.getElementById("ashHpRolloffCheck").checked)
+        };
+        for (const p of Object.values(eqFirPrefetch)) p.catch(() => {});
+        const lfBrirPrefetch = lfXover >= 8 && lfExt !== "none" ? fetchAshLfBrir(lfExt) : null;
+        if (lfBrirPrefetch) lfBrirPrefetch.catch(() => {});
+
         // ---- Ensure listener + room data are loaded for current selections
         await updateProg(3, "Loading listener HRTF dataset...");
         const lType = document.getElementById("ashListenerTypeSelect").value;
@@ -121,21 +139,8 @@
         const isAnechoicSpace = /anechoic/i.test(spaceRec?.name || room.name || "");
         const hrirPreprocessed = Boolean(sofa.ashPreprocessed);
         const lfSuppression = lfNoiseSupp && !isAnechoicSpace && !hrirPreprocessed;
-        // Prefetch EQ/LF datasets now so the network/IndexedDB latency
-        // overlaps the worker compute stages instead of stalling at the
-        // EQ stage. Failures still surface (fail-closed) when awaited.
-        const eqFirPrefetch = {
-          room: fetchAshEqFir("room", roomTarget),
-          pinna: fetchAshEqFir("pinna", document.getElementById("ashDriverEarSelect").value),
-          elf: fetchAshEqFir("elf", document.getElementById("ashLoudnessSelect").value),
-          lfComp: fetchAshHpRolloffFir(document.getElementById("ashHpRolloffCheck").checked)
-        };
-        for (const p of Object.values(eqFirPrefetch)) p.catch(() => {});
-        const lfBrirPrefetch = lfXover >= 8 && lfExt !== "none" ? fetchAshLfBrir(lfExt) : null;
-        if (lfBrirPrefetch) lfBrirPrefetch.catch(() => {});
-
-        workerSession = typeof createAshWorkerSession === "function" ? createAshWorkerSession() : null;
-        if (!workerSession || workerSession.failed) throw new Error("ASH WASM worker session unavailable (ash-core required)");
+        // Worker session + EQ/LF prefetches were started above, before
+        // listener/room staging, so all of it overlaps the grid build.
         const built = await buildAshHrirGridDataset(sofa, {
           dirFixUi: document.getElementById("ashDirCorrectionSelect").value,
           lfSuppression,

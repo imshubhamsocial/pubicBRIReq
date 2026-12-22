@@ -46,6 +46,7 @@ respectfully if a request rests on a wrong premise.
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
 | ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
 | ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/23-ash-worker-pool.js` (loaded after 17; `22` is the worker script, **not** a page `<script>`) |
+| App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root, registered inline in `index.html`) |
 | ASH worker glue — instantiates the ash-core WASM core (mandatory; no JS DSP kernels in the worker), imports page scripts (02/03/14/16a/16) only for staging/design helpers | `js/22-ash-worker.js` |
 | ASH WASM core (Rust, ABI 2: packed rFFT/convolution, DF stages, SOS/filtfilt, Gaussian + octave spectrum shaping, min-phase/parametric EQ design, room-band normalization, sub-BRIR alignment, spectra mapping, LUFS, analyzer octave smoothing; rebuild via `native/ash-core/build.sh` → `vendor/ash-core/`) | `native/ash-core/src/`, glue in `js/22-ash-worker.js`, session + main-thread instance in `js/23-ash-worker-pool.js` |
 | Advanced-settings controls (`adv*` IDs read in 17) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/18-ui-tabs.js` |

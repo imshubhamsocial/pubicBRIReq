@@ -43,6 +43,7 @@ The speedups above are contributions to the project by **tempora** (the 1.0.0 op
 - **Linearity decomposition** of DF calibration, post-peak and capture: per-worker room + LF/EQ bases precomputed once, exact SOS ring-down on 256-sample HRIRs, small-FFT EQ convolution, O(1) suffix-max tail peak scans.
 - **Parallel scheduling**: direction-tiled DF calibration and post-peak over a replicated grid, sharded SOFA uploads, room sectors split by azimuth across workers, stateless shaping tasks round-robin.
 - **Memory & lifecycle**: zero-copy direct-write WASM buffers, lazy grid allocation, 8-worker cap, idle pool teardown with active-session refcount, Float32 listener IR storage.
+- **Deterministic cold start**: versioned scripts/WASM are served from a disk app-shell cache (service worker + Cache Storage), catalog listeners/rooms from a parsed-dataset IndexedDB cache, and worker spawning overlaps dataset staging — so the first BRIR generation after a reload is as fast as a warm one regardless of CDN state, with no change to the 10 s worker teardown or resident memory.
 - **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the analyzer's octave smoothing runs in a main-thread WASM instance.
 
 ## Quick start

@@ -1348,10 +1348,16 @@
       const file = variant === "512" ? "vendor/upmix71/upmix71-512.wasm" : "vendor/upmix71/upmix71.wasm";
       if (!upmix71WasmBytesPromises[file]) {
         const url = new URL(file, document.baseURI).href + `?v=${UPMIX71_ASSET_V}`;
-        upmix71WasmBytesPromises[file] = fetch(url).then((r) => {
-          if (!r.ok) throw new Error(`${file} fetch ${r.status}`);
-          return r.arrayBuffer();
-        });
+        // Cache Storage when available (deployment revalidates every load);
+        // the memoized bytes are dropped once the worklet has its copy, so
+        // nothing stays pinned in the JS heap.
+        const flight = (typeof fetchWasmBytes === "function"
+          ? fetchWasmBytes(url).then((buf) => { upmix71WasmBytesPromises[file] = null; return buf; })
+          : fetch(url).then((r) => {
+              if (!r.ok) throw new Error(`${file} fetch ${r.status}`);
+              return r.arrayBuffer();
+            }));
+        upmix71WasmBytesPromises[file] = flight;
       }
       return upmix71WasmBytesPromises[file];
     }

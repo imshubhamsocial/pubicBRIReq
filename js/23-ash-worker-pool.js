@@ -19,6 +19,7 @@ const ASH_WORKER_SCRIPT_VERSION = (() => {
 })();
 
 const ashWorkerPool = { recs: null, nextId: 1 };
+let ashPrewarmed = false;
 
 // Main-thread ash-core instance for the synchronous analyzer path
 // (js/04 octave smoothing; recalculateAll is synchronous app-wide, so a
@@ -39,6 +40,42 @@ function ashDetectMainSimd() {
     ]));
   } catch (_) { return false; }
 }
+// Disk-backed WASM cache (Cache Storage). The deployment serves assets
+// with `must-revalidate`, so a plain fetch revalidates on every load and
+// its timing varies with CDN/network state; cache entries bypass that and
+// survive hard reloads (they are storage, not HTTP cache). Deliberately
+// NOT paired with worker retention: on a hit the bytes are streamed from
+// the cached Response into WebAssembly.compileStreaming and no ArrayBuffer
+// copy is kept in the JS heap. The ?v= cache-buster plus the in-WASM ABI
+// check guard against stale entries.
+const ASH_CORE_CACHE_NAME = "ash-core-v2";
+async function openWasmCache() {
+  try {
+    if (typeof caches === "undefined") return null;
+    return await caches.open(ASH_CORE_CACHE_NAME);
+  } catch (_) {
+    return null;
+  }
+}
+// Returns a Response (from cache or network), or throws on network failure.
+async function fetchWasmResponse(url) {
+  const cache = await openWasmCache();
+  if (cache) {
+    try {
+      const hit = await cache.match(url);
+      if (hit) return hit;
+    } catch (_) {}
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`WASM fetch failed (${res.status})`);
+  if (cache) { try { await cache.put(url, res.clone()); } catch (_) {} }
+  return res;
+}
+async function fetchWasmBytes(url) {
+  const res = await fetchWasmResponse(url);
+  return await res.arrayBuffer();
+}
+
 function initAshMainCore() {
   if (ashMainCoreState.ex) return Promise.resolve(ashMainCoreState.ex);
   if (ashMainCoreState.failed) return Promise.resolve(null);
@@ -48,13 +85,14 @@ function initAshMainCore() {
         const file = ashDetectMainSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
         const qs = ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
         const url = new URL(`vendor/ash-core/${file}${qs}`, document.baseURI).href;
-        const res = await fetch(url);
-        if (!res.ok) throw new Error(`ash-core fetch failed (${res.status})`);
+        const res = await fetchWasmResponse(url);
         let mod;
         if (typeof WebAssembly.compileStreaming === "function") {
           try { mod = await WebAssembly.compileStreaming(res.clone()); } catch (_) { mod = null; }
         }
         if (!mod) {
+          // Drop the byte buffer immediately after compiling: the module
+          // (V8 code space) is all we keep.
           const bytes = await res.arrayBuffer();
           mod = await WebAssembly.compile(bytes);
         }
@@ -211,6 +249,7 @@ function cancelAshPoolTeardown() {
 }
 function terminateAshWorkerPool() {
   cancelAshPoolTeardown();
+  ashPrewarmed = false;
   const recs = ashWorkerPool.recs;
   ashWorkerPool.recs = null;
   if (!recs) return;
@@ -1128,7 +1167,14 @@ function prefetchAshEqSub() {
 // ping so importScripts + JIT + WASM compile happen before the first
 // synthesis, without holding the full pool resident for users who may
 // never generate. Sessions top the pool up to the full target on demand.
+// Also triggered by Generate-button intent (pointerdown/focus) so a click
+// that lands before the idle callback still overlaps the spawn. The pool
+// lifecycle is unchanged (10 s idle teardown): speed after a hard reload
+// comes from the disk caches (Cache Storage / service worker / IDB), not
+// from retaining workers.
 function prewarmAshWorkers() {
+  if (ashPrewarmed && ashWorkerPool.recs && ashWorkerPool.recs.some((r) => !r.failed)) return;
+  ashPrewarmed = true;
   prefetchAshEqSub();
   initAshMainCore().finally(() => {
     try {
@@ -1139,8 +1185,19 @@ function prewarmAshWorkers() {
     } catch (_) {}
   });
 }
-if (typeof requestIdleCallback === "function") requestIdleCallback(() => prewarmAshWorkers(), { timeout: 4000 });
-else setTimeout(prewarmAshWorkers, 1000);
+try {
+  const synBtnPre = document.getElementById("ashSynthesizeBtn");
+  if (synBtnPre) {
+    synBtnPre.addEventListener("pointerdown", () => prewarmAshWorkers(), { passive: true });
+    synBtnPre.addEventListener("focus", () => prewarmAshWorkers(), { passive: true });
+  }
+} catch (_) {}
+if (typeof requestIdleCallback === "function") requestIdleCallback(() => prewarmAshWorkers(), { timeout: 1500 });
+else setTimeout(prewarmAshWorkers, 600);
+// Prefetch EQ/LF assets for the current selections immediately (small,
+// deduped and IDB-cached) so their latency overlaps page settling and any
+// later listener staging instead of gating on the worker prewarm.
+try { prefetchAshEqSub(); } catch (_) {}
 // Start the main-thread core immediately (not idle-gated): the analyzer's
 // synchronous recalculateAll delegates to it as soon as it is ready.
 initAshMainCore();

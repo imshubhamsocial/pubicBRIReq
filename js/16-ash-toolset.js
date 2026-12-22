@@ -69,6 +69,152 @@
       } catch (_) {}
     }
 
+    // Parsed-dataset cache (disk, IndexedDB): repeat loads of a catalog
+    // listener/room reuse the already-parsed Float32 IR, skipping both the
+    // network fetch and the h5wasm SOFA parse (CDN load + HDF5 + Float64
+    // conversion) that otherwise repeats on every page load. Entries are
+    // keyed by pinned immutable URL (+ kind/flip), LRU-capped by count.
+    // This is disk state only — nothing here retains buffers in the JS heap
+    // beyond the one copy a generation is actively staging.
+    const ASH_PARSED_IDB_NAME = "pubicAshParsedV1";
+    const ASH_PARSED_MAX_ENTRIES = 6;
+    function ashParsedOpen() {
+      return new Promise((resolve, reject) => {
+        if (!window.indexedDB) return reject(new Error("IndexedDB unavailable"));
+        const rq = indexedDB.open(ASH_PARSED_IDB_NAME, 1);
+        rq.onupgradeneeded = () => { rq.result.createObjectStore("datasets"); };
+        rq.onsuccess = () => resolve(rq.result);
+        rq.onerror = () => reject(rq.error);
+      });
+    }
+    async function ashParsedGet(key) {
+      try {
+        const db = await ashParsedOpen();
+        const hit = await new Promise((resolve, reject) => {
+          const tx = db.transaction("datasets", "readonly");
+          const rq = tx.objectStore("datasets").get(key);
+          rq.onsuccess = () => resolve(rq.result || null);
+          rq.onerror = () => reject(rq.error);
+        });
+        db.close();
+        return hit && hit.v === 1 ? hit : null;
+      } catch (_) { return null; }
+    }
+    async function ashParsedPrune() {
+      try {
+        const db = await ashParsedOpen();
+        const rows = [];
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction("datasets", "readonly");
+          const cur = tx.objectStore("datasets").openCursor();
+          cur.onsuccess = () => {
+            const c = cur.result;
+            if (c) { rows.push({ key: c.key, ts: c.value?.ts || 0 }); c.continue(); }
+            else resolve();
+          };
+          cur.onerror = () => reject(cur.error);
+        });
+        if (rows.length > ASH_PARSED_MAX_ENTRIES) {
+          rows.sort((a, b) => b.ts - a.ts);
+          const drop = rows.slice(ASH_PARSED_MAX_ENTRIES).map((r) => r.key);
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction("datasets", "readwrite");
+            const store = tx.objectStore("datasets");
+            for (const k of drop) store.delete(k);
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(tx.error);
+          });
+        }
+        db.close();
+      } catch (_) {}
+    }
+    async function ashParsedPut(key, entry) {
+      if (!entry) return;
+      entry.ts = Date.now();
+      try {
+        const db = await ashParsedOpen();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction("datasets", "readwrite");
+          tx.objectStore("datasets").put(entry, key);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        db.close();
+      } catch (_) { return; }
+      ashParsedPrune().catch(() => {});
+    }
+    function ashPackTA(arr) {
+      if (!arr || !arr.buffer || typeof arr.byteLength !== "number") return null;
+      let t = null;
+      if (arr instanceof Float32Array) t = "f32";
+      else if (arr instanceof Float64Array) t = "f64";
+      else if (arr instanceof Int32Array) t = "i32";
+      else if (arr instanceof Int16Array) t = "i16";
+      else if (arr instanceof Uint16Array) t = "u16";
+      else if (arr instanceof Uint8Array) t = "u8";
+      else return null;
+      return { t, b: arr.buffer.slice(arr.byteOffset, arr.byteOffset + arr.byteLength) };
+    }
+    function ashUnpackTA(p) {
+      if (!p || !p.b) return null;
+      switch (p.t) {
+        case "f32": return new Float32Array(p.b);
+        case "f64": return new Float64Array(p.b);
+        case "i32": return new Int32Array(p.b);
+        case "i16": return new Int16Array(p.b);
+        case "u16": return new Uint16Array(p.b);
+        default: return new Uint8Array(p.b);
+      }
+    }
+    function ashSerializeSofa(sofa) {
+      if (!sofa || !sofa.irFlat) return null;
+      return {
+        v: 1, kind: "sofa", name: sofa.name || "", fs: sofa.fs,
+        nMeasurements: sofa.nMeasurements, nReceivers: sofa.nReceivers, irLen: sofa.irLen,
+        ir: ashPackTA(sofa.irFlat), pos: ashPackTA(sofa.sourcePositions),
+        delays: ashPackTA(sofa.delays), delayShape: sofa.delayShape ? Array.from(sofa.delayShape) : null,
+        pre: !!sofa.ashPreprocessed
+      };
+    }
+    function ashDeserializeSofa(e) {
+      if (!e || e.kind !== "sofa" || !e.ir) return null;
+      const irFlat = ashUnpackTA(e.ir);
+      if (!irFlat) return null;
+      return {
+        name: e.name || "", fs: e.fs, nMeasurements: e.nMeasurements,
+        nReceivers: e.nReceivers, irLen: e.irLen, irFlat,
+        sourcePositions: ashUnpackTA(e.pos), delays: ashUnpackTA(e.delays),
+        delayShape: e.delayShape || null, ashPreprocessed: !!e.pre
+      };
+    }
+    async function ashParsedSofaGet(key) { return ashDeserializeSofa(await ashParsedGet(key)); }
+    function ashParsedSofaPut(key, sofa) {
+      const e = ashSerializeSofa(sofa);
+      if (e) ashParsedPut(key, e).catch(() => {});
+    }
+    function ashSerializeRoom(r) {
+      if (!r || !r.fourCh) return null;
+      return {
+        v: 1, kind: "roomnpy", fs: r.fs, numFrames: r.numFrames,
+        four: r.fourCh.map(ashPackTA),
+        sec: (r.sectors || []).map((p) => (p ? [ashPackTA(p[0]), ashPackTA(p[1])] : null))
+      };
+    }
+    function ashDeserializeRoom(e) {
+      if (!e || e.kind !== "roomnpy" || !Array.isArray(e.four)) return null;
+      const fourCh = e.four.map(ashUnpackTA);
+      if (!fourCh.length || fourCh.some((c) => !c)) return null;
+      return {
+        fs: e.fs, numFrames: e.numFrames, fourCh,
+        sectors: (e.sec || []).map((p) => (p ? [ashUnpackTA(p[0]), ashUnpackTA(p[1])] : p))
+      };
+    }
+    async function ashParsedRoomGet(key) { return ashDeserializeRoom(await ashParsedGet(key)); }
+    function ashParsedRoomPut(key, r) {
+      const e = ashSerializeRoom(r);
+      if (e) ashParsedPut(key, e).catch(() => {});
+    }
+
     // Single fetch path for all ASH datasets: IndexedDB cache (pinned URLs are
     // immutable), then direct, then configured CORS proxies. Throws on failure
     // so synthesis fails closed instead of silently dropping a dataset.
@@ -814,21 +960,33 @@
         pill.textContent = "Fetching room...";
         try {
           {
-            const { buf } = await fetchAshArrayBuffer(encodeURI(url));
-            if (url.toLowerCase().endsWith(".npy")) {
-              const npy = parseNpyArrayBuffer(buf);
-              const roomNpy = npyRoomToFourCh(npy);
+            const lowerUrl = url.toLowerCase();
+            if (lowerUrl.endsWith(".npy")) {
+              const roomKey = `room|${encodeURI(url)}|v1`;
+              let roomNpy = await ashParsedRoomGet(roomKey);
+              if (!roomNpy) {
+                const { buf } = await fetchAshArrayBuffer(encodeURI(url));
+                roomNpy = npyRoomToFourCh(parseNpyArrayBuffer(buf));
+                ashParsedRoomPut(roomKey, roomNpy);
+              }
               ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null };
               pill.textContent = `ASH NPY (${roomNpy.numFrames} smp)`;
               showToast(`Fetched ASH-Toolset room: ${sp.name}`, "success");
               return;
-            } else if (url.toLowerCase().endsWith(".sofa")) {
-              const sofa = await parseSofaArrayBuffer(buf, sp.name);
+            } else if (lowerUrl.endsWith(".sofa")) {
+              const sofaKey = `roomsofa|${encodeURI(url)}|v1`;
+              let sofa = await ashParsedSofaGet(sofaKey);
+              if (!sofa) {
+                const { buf } = await fetchAshArrayBuffer(encodeURI(url));
+                sofa = await parseSofaArrayBuffer(buf, sp.name);
+                ashParsedSofaPut(sofaKey, sofa);
+              }
               ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: sofa.fs, rt60: sp.rt60, sofa };
               pill.textContent = `SOFA Room (${sofa.nMeasurements} pts)`;
               showToast(`Fetched room SOFA: ${sp.name}`, "success");
               return;
-            } else if (url.toLowerCase().endsWith(".wav")) {
+            } else if (lowerUrl.endsWith(".wav")) {
+              const { buf } = await fetchAshArrayBuffer(encodeURI(url));
               const wav = parseWavBuffer(buf);
               ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: wav.sampleRate, rt60: sp.rt60, channels: wav.fourCh };
               pill.textContent = `WAV Room (${wav.numFrames} smp)`;
@@ -881,16 +1039,30 @@
       let lastErr = null;
       for (const cand of candidates) {
         try {
-          const { buf, viaProxy, fromCache } = await fetchAshArrayBuffer(encodeURI(cand.url));
-          const sofa = cand.kind === "npy"
-            ? npyHrirToSofaData(parseNpyArrayBuffer(buf), listener.name)
-            : await parseSofaArrayBuffer(buf, listener.name);
+          // Parsed-dataset IDB hit: no network, no h5wasm load/parse. The
+          // key includes the polarity flip (baked into the stored IR).
+          const parsedKey = `listener|${encodeURI(cand.url)}|${cand.kind}|${listener.flipPolarity ? 1 : 0}|v1`;
+          let sofa = await ashParsedSofaGet(parsedKey);
+          const wasParsedHit = !!sofa;
+          let viaProxy = false;
+          let fromCache = false;
+          if (sofa) {
+            fromCache = true;
+            if (listener.flipPolarity) sofa.catalogFlipApplied = true;
+          } else {
+            const fetched = await fetchAshArrayBuffer(encodeURI(cand.url));
+            viaProxy = fetched.viaProxy;
+            fromCache = fetched.fromCache;
+            sofa = cand.kind === "npy"
+              ? npyHrirToSofaData(parseNpyArrayBuffer(fetched.buf), listener.name)
+              : await parseSofaArrayBuffer(fetched.buf, listener.name);
+            if (listener.flipPolarity && sofa.irFlat) {
+              for (let i = 0; i < sofa.irFlat.length; i++) sofa.irFlat[i] = -sofa.irFlat[i];
+              sofa.catalogFlipApplied = true;
+            }
+          }
           sofa.loadedViaProxy = viaProxy;
           sofa.loadedFromCache = fromCache;
-          if (listener.flipPolarity && sofa.irFlat) {
-            for (let i = 0; i < sofa.irFlat.length; i++) sofa.irFlat[i] = -sofa.irFlat[i];
-            sofa.catalogFlipApplied = true;
-          }
           sofa.ashPreprocessed = cand.kind === "npy";
           sofa.loadedKind = cand.kind;
           sofa.loadedListenerKey = `${listener.id}|${cand.kind}`;
@@ -902,6 +1074,7 @@
             : "SOFA build";
           metaBox.textContent = `${tag} Loaded: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz | ${prov}${sofa.loadedViaProxy ? " via CORS proxy" : ""}${listener.flipPolarity ? " | polarity flipped" : ""}`;
           showToast(`Loaded listener: ${listener.name}`, "success");
+          if (!wasParsedHit) ashParsedSofaPut(parsedKey, sofa);
           return;
         } catch (err) {
           lastErr = err;
