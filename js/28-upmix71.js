@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261221-51";
+    const UPMIX71_ASSET_V = "20261222-2";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -294,7 +294,7 @@
       return worst > 0 ? 20.0 * Math.log10(worst) : 0;
     }
 
-    // 128-word parameter block (ABI 4) shared by the WASM core and mirror:
+    // 128-word parameter block (ABI 5) shared by the WASM core and mirror:
     // 0..63 routing matrix [spk][slot], 64..71 gains, 72..79 delays,
     // 80 preamp lin, 81 exact-profile flag, 82 taps, 83..90 fractional
     // delays, 91..95 LFE lowpass (RBJ LP 120 Hz) coefficients.
@@ -1347,8 +1347,27 @@
     // WASM worklet stage (primary)
     // ------------------------------------------------------------------
     const upmix71WasmBytesPromises = {};
+    let upmix71SimdOkCache = null;
+    function upmix71WasmSimdOk() {
+      // Same probe briq uses (js/27): minimal module returning v128.const.
+      if (upmix71SimdOkCache !== null) return upmix71SimdOkCache;
+      try {
+        upmix71SimdOkCache = WebAssembly.validate(new Uint8Array([
+          0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+          0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7b,
+          0x03, 0x02, 0x01, 0x00,
+          0x0a, 0x16, 0x01, 0x14, 0x00, 0xfd, 0x0c,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x0b
+        ]));
+      } catch (_) { upmix71SimdOkCache = false; }
+      return upmix71SimdOkCache;
+    }
     function upmix71FetchWasmBytes(variant = "128") {
-      const file = variant === "512" ? "vendor/upmix71/upmix71-512.wasm" : "vendor/upmix71/upmix71.wasm";
+      const file = variant === "512"
+        ? "vendor/upmix71/upmix71-512.wasm"
+        : (upmix71WasmSimdOk() ? "vendor/upmix71/upmix71-128simd.wasm" : "vendor/upmix71/upmix71.wasm");
       if (!upmix71WasmBytesPromises[file]) {
         const url = new URL(file, document.baseURI).href + `?v=${UPMIX71_ASSET_V}`;
         // Cache Storage when available (deployment revalidates every load);
@@ -1397,12 +1416,10 @@
           node.port.postMessage({ type: "setParams", data }, [data.buffer]);
         },
         setIr(floats16xtaps, params) {
-          const taps = Math.floor(floats16xtaps.length / 16);
-          const padded = new Float32Array(16 * 65536);
-          for (let i = 0; i < 16; i++) {
-            padded.set(floats16xtaps.subarray(i * taps, (i + 1) * taps), i * 65536);
-          }
-          node.port.postMessage({ type: "uploadIRs", data: padded }, [padded.buffer]);
+          // Exact-size upload (ABI 5): transferable copy, 16*taps floats;
+          // the cached render buffer itself stays intact.
+          const data = Float32Array.from(floats16xtaps);
+          node.port.postMessage({ type: "uploadIRs", data }, [data.buffer]);
           const pdata = Float32Array.from(params);
           node.port.postMessage({ type: "setParams", data: pdata }, [pdata.buffer]);
           node.port.postMessage({ type: "loadIR" });

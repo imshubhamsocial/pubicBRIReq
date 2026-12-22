@@ -2,11 +2,11 @@
  * ============================================================================
  * 28a. VIRTUAL SURROUND WORKLET PROCESSOR (not a page <script>)
  * ============================================================================
- * Loads vendor/upmix71/upmix71.wasm (Rust core v3, native/upmix71/):
- * partitioned FFT convolution of the 16-path BRIR/HRTF set with an 8x8
- * routing matrix (upstream ASH/E-APO modes, js/28). Node is 8-in / 2-out
- * discrete; missing input channels are zero-filled staging slots.
- * Protocol: init{wasmBytes} -> uploadIRs{data:16*65536} -> setParams{data:128}
+ * Loads vendor/upmix71/upmix71*.wasm (Rust core ABI 5, native/upmix71/,
+ * rustfft): partitioned FFT convolution of the 16-path BRIR/HRTF set with
+ * an 8x8 routing matrix (upstream ASH/E-APO modes, js/28). Node is 8-in /
+ * 2-out discrete; missing input channels are zero-filled staging slots.
+ * Protocol: init{wasmBytes} -> uploadIRs{data:16*taps} -> setParams{data:128}
  *           -> loadIR -> setParams... (params taps word must precede loadIR)
  * ============================================================================ */
 class Upmix71Processor extends AudioWorkletProcessor {
@@ -35,41 +35,34 @@ class Upmix71Processor extends AudioWorkletProcessor {
       if (!msg.wasmBytes) throw new Error("wasm bytes missing");
       const { instance } = await WebAssembly.instantiate(msg.wasmBytes, {});
       const ex = instance.exports;
-      if (ex.abi_version() !== 4) throw new Error("upmix71 ABI version mismatch (want 4)");
+      if (ex.abi_version() !== 5) throw new Error("upmix71 ABI version mismatch (want 5)");
       this.core = ex;
       this.mem32 = new Float32Array(ex.memory.buffer);
-      this.irWords = ex.irbuf_ptr() / 4;
       this.paramWords = ex.params_ptr() / 4;
       this.stageWords = ex.staging_ptr() / 4;
       this.maxFrames = ex.max_frames();
-      const fftN = ex.fft_n ? ex.fft_n() : 256;
-      const bits = Math.log2(fftN);
-      const rev = new Uint32Array(fftN), tw = new Float32Array(fftN);
-      for (let i = 0; i < fftN; i++) {
-        let r = 0, x = i;
-        for (let b = 0; b < bits; b++) { r = (r << 1) | (x & 1); x >>= 1; }
-        rev[i] = r;
-      }
-      for (let k = 0; k < fftN / 2; k++) {
-        const a = -2 * Math.PI * k / fftN;
-        tw[2 * k] = Math.cos(a); tw[2 * k + 1] = Math.sin(a);
-      }
-      new Uint32Array(ex.memory.buffer, ex.rev_ptr(), fftN).set(rev);
-      this.mem32.set(tw, ex.tw_ptr() / 4);
-      this.partitionSize = ex.partition_size ? ex.partition_size() : fftN / 2;
+      this.partitionSize = ex.partition_size ? ex.partition_size() : 128;
       ex.init(sampleRate);
       this.ready = true;
-      this.port.postMessage({ type: "ready", abi: 4, partition: this.partitionSize });
+      this.port.postMessage({ type: "ready", abi: 5, partition: this.partitionSize });
     } catch (err) {
       this.port.postMessage({ type: "initError", message: String(err && err.message || err) });
     }
   }
 
   applyOne(msg) {
+    // ir_reserve can grow WASM memory (detaching the old buffer): refresh
+    // the view before every message so following writes land correctly.
+    this.mem32 = new Float32Array(this.core.memory.buffer);
     const mem = this.mem32;
     try {
       if (msg.type === "uploadIRs") {
-        if (msg.data && msg.data.length === 16 * 65536) mem.set(msg.data, this.irWords);
+        if (msg.data && msg.data.length && this.core.ir_reserve) {
+          const ptr = this.core.ir_reserve(msg.data.length);
+          if (!ptr) throw new Error("upmix71 ir_reserve failed");
+          new Float32Array(this.core.memory.buffer, ptr, msg.data.length).set(msg.data);
+          this.mem32 = new Float32Array(this.core.memory.buffer);
+        }
       } else if (msg.type === "setParams") {
         if (msg.data && msg.data.length === 128) mem.set(msg.data, this.paramWords);
       } else if (msg.type === "loadIR") {

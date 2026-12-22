@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// upmix71 WASM core v3 oracle test: instantiate vendor/upmix71/upmix71.wasm
-// (partitioned overlap-save, ABI 3: 8x8 routing, C+SUB, snap-init gains) in
+// upmix71 WASM core oracle test: instantiate vendor/upmix71/upmix71.wasm
+// (partitioned overlap-save over real FFTs, ABI 5: 8x8 routing, C+SUB, snap-init gains) in
 // Node, run deterministic blocks, compare against an independent
 // DIRECT-convolution JS reference of the same documented math
 // (routing -> ring delays -> dezippered/snap gains -> per-path FIR -> preamp).
@@ -32,10 +32,6 @@ function regenIrs(taps, decay) {
     for (let k = 0; k < TAPS; k++) irs[p * TAPS + k] = r2() * Math.exp(-k / decay) * 0.35;
     irs[p * TAPS + ((p * 37) % 200)] += 0.8 - 0.03 * p;
   }
-  const mem = new Float32Array(ex.memory.buffer);
-  const upload = new Float32Array(PATHS * MAXTAPS);
-  for (let p = 0; p < PATHS; p++) upload.set(irs.subarray(p * TAPS, (p + 1) * TAPS), p * MAXTAPS);
-  mem.set(upload, ex.irbuf_ptr() / 4);
 }
 
 // ABI4 params: 0..63 matrix [spk][slot], 64..71 gains, 72..79 delays,
@@ -113,48 +109,35 @@ function makeOracle(params) {
   };
 }
 
-// --- wasm instance + twiddle/rev upload (contract mirrors processor JS) ---
+// --- wasm instance (contract mirrors processor JS; ABI 5) ---
+// NOTE: ir_reserve can grow WASM memory and detach cached views, so every
+// memory access below fetches a fresh Float32Array over the live buffer.
+const memOf = (inst) => new Float32Array(inst.ex.memory.buffer);
 async function makeInstance(relPath) {
   const bytes = readFileSync(join(ROOT, relPath));
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;
-  if (ex.abi_version() !== 4) throw new Error(`ABI version mismatch (expected 4) in ${relPath}`);
-  const mem32 = new Float32Array(ex.memory.buffer);
-  const mem32u = new Uint32Array(ex.memory.buffer);
-  const fftN = ex.fft_n();
-  const bits = Math.log2(fftN);
-  const rev = new Uint32Array(fftN), tw = new Float32Array(fftN);
-  for (let i = 0; i < fftN; i++) {
-    let r = 0, x = i;
-    for (let b = 0; b < bits; b++) { r = (r << 1) | (x & 1); x >>= 1; }
-    rev[i] = r;
-  }
-  for (let k = 0; k < fftN / 2; k++) {
-    const a = -2 * Math.PI * k / fftN;
-    tw[2 * k] = Math.cos(a); tw[2 * k + 1] = Math.sin(a);
-  }
-  mem32u.set(rev, ex.rev_ptr() / 4);
-  mem32.set(tw, ex.tw_ptr() / 4);
-  return { ex, mem32, fftN, part: ex.partition_size() };
+  if (ex.abi_version() !== 5) throw new Error(`ABI version mismatch (expected 5) in ${relPath}`);
+  return { ex, part: ex.partition_size() };
 }
 function uploadIrs(inst) {
-  const upload = new Float32Array(PATHS * MAXTAPS);
-  for (let p = 0; p < PATHS; p++) upload.set(irs.subarray(p * TAPS, (p + 1) * TAPS), p * MAXTAPS);
-  inst.mem32.set(upload, inst.ex.irbuf_ptr() / 4);
+  const ptr = inst.ex.ir_reserve(PATHS * TAPS);
+  if (!ptr) throw new Error("ir_reserve returned null");
+  new Float32Array(inst.ex.memory.buffer, ptr, PATHS * TAPS).set(irs);
 }
 const inst128 = await makeInstance("vendor/upmix71/upmix71.wasm");
 const ex = inst128.ex;
-const mem32 = inst128.mem32;
 uploadIrs(inst128);
 
 function runWasm(params, blocks) {
   ex.init(SR);
-  mem32.set(params, ex.params_ptr() / 4);
+  memOf(inst128).set(params, ex.params_ptr() / 4);
   ex.load_ir(); // builds spectra + resets streaming state (snap-init)
   const st = ex.staging_ptr() / 4, mf = ex.max_frames();
   const oracle = makeOracle(params);
   let maxAbs = 0, sumSqErr = 0, sumSqRef = 0;
   for (const inSlots of blocks) {
+    const mem32 = memOf(inst128);
     const n = inSlots[0].length;
     for (let c = 0; c < SLOTS; c++) mem32.set(inSlots[c], st + c * mf);
     ex.process(ex.staging_ptr(), ex.staging_ptr() + 8 * mf * 4, ex.staging_ptr() + 9 * mf * 4, n);
@@ -245,6 +228,7 @@ for (const [label, params, blocks] of cases) {
 // Long-tail pruning case: 8192 taps decaying fast — partitions past the
 // -90 dB threshold are pruned in-core; residual must stay inaudible.
 regenIrs(8192, 500);
+uploadIrs(inst128);
 {
   const { maxAbs, relDb } = runWasm(makeParams(stereoMatrix(COEFFS_B), { exact: 1 }), stereoBlocks());
   const ok = maxAbs < 5e-4 && relDb < -90;
@@ -260,18 +244,19 @@ regenIrs(8192, 500);
   uploadIrs(inst);
   const params = makeParams(stereoMatrix(COEFFS_B), { exact: 1 });
   inst.ex.init(SR);
-  inst.mem32.set(params, inst.ex.params_ptr() / 4);
+  memOf(inst).set(params, inst.ex.params_ptr() / 4);
   inst.ex.load_ir();
   const oracle = makeOracle(params);
   const st = inst.ex.staging_ptr() / 4, mf = inst.ex.max_frames();
   const blocks = mcBlocks512();
   const gotL = [], gotR = [], refL = [], refR = [];
   for (const inSlots of blocks) {
+    const mem32 = memOf(inst);
     const n = inSlots[0].length;
-    for (let c = 0; c < SLOTS; c++) inst.mem32.set(inSlots[c], st + c * mf);
+    for (let c = 0; c < SLOTS; c++) mem32.set(inSlots[c], st + c * mf);
     inst.ex.process(inst.ex.staging_ptr(), inst.ex.staging_ptr() + 8 * mf * 4, inst.ex.staging_ptr() + 9 * mf * 4, n);
-    gotL.push(...inst.mem32.subarray(st + 8 * mf, st + 8 * mf + n));
-    gotR.push(...inst.mem32.subarray(st + 9 * mf, st + 9 * mf + n));
+    gotL.push(...mem32.subarray(st + 8 * mf, st + 8 * mf + n));
+    gotR.push(...mem32.subarray(st + 9 * mf, st + 9 * mf + n));
     const [a, b] = oracle(inSlots);
     refL.push(...a); refR.push(...b);
   }

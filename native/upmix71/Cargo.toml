@@ -1,11 +1,22 @@
 [package]
 name = "upmix71-core"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
-description = "Experimental virtual-7.1 upmix + binaural fold core (AudioWorklet WASM)"
+description = "Virtual-7.1 upmix + binaural fold core (rustfft, AudioWorklet WASM)"
 
 [lib]
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm_simd = ["rustfft/wasm_simd", "realfft/wasm_simd"]
+
+[dependencies]
+rustfft = { version = "6.4", default-features = false }
+realfft = { version = "3.5", default-features = false }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(upmix512)'] }
 
 [profile.release]
 opt-level = 3
