@@ -104,7 +104,7 @@ async () => {
   srcA.connect(branchA.input); branchA.output.gain.value = 1.0; branchA.output.connect(offA.destination);
   srcA.start(0);
   const rendA = await offA.startRendering();
-  const mirLufs = computeIntegratedLufs(rendA);
+  const mirLufs = await computeIntegratedLufsInWorker([rendA.getChannelData(0), rendA.getChannelData(1)], rendA.sampleRate);
   let mx = 0, ss = 0, bs = 0;
   for (let i = 0; i < len; i++) for (let c = 0; c < 2; c++) {
     const a = rendA.getChannelData(c)[i], bq = wk.buffer.getChannelData(c)[i];

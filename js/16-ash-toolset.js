@@ -1735,7 +1735,7 @@
     // reference CTF) - (selected-directions CTF), dB domain, 1/12-oct smoothed.
     async function adjustCtfBasedOnDirectionsAsh(roundedDirs, onProgress, session = null) {
       const dfNf = 65536, dfHalf = (dfNf >> 1) + 1;
-      const ref = await fetchAshNpyMatrix("data/interim/hrir/intrp/hrir_averaged_reference.npy");
+      let ref = await fetchAshNpyMatrix("data/interim/hrir/intrp/hrir_averaged_reference.npy");
       const s = ref.shape;
       const hasLead = s.length === 5;
       const nElev = hasLead ? s[1] : s[0];
@@ -1752,6 +1752,10 @@
         if (!ctfStaged) {
           await session.setCtfRef(Float32Array.from(ref.values), nCh, nSamp);
           ctfStaged = true;
+          // The cached ctfRefAllDb promise below captures this closure (and
+          // thus `ref`): drop the several-MB matrix now that the workers
+          // hold their staged copy so it does not sit resident all session.
+          ref = null;
         }
         return await session.ctfDbSumDirs(indices);
       };

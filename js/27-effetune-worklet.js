@@ -47,20 +47,38 @@
       if (!workletModulePromise) {
         workletModulePromise = (async () => {
           const assetsUrl = new URL("vendor/@effetune/dsp/dist/assets.js", document.baseURI).href;
-          const [workletMod, assetsMod] = await Promise.all([
+          const artifactsUrl = new URL("vendor/@effetune/dsp/dist/artifacts.js", document.baseURI).href;
+          const [workletMod, assetsMod, artifactsMod] = await Promise.all([
             import("@effetune/dsp/worklet"),
-            import(assetsUrl)
+            import(assetsUrl),
+            import(artifactsUrl).catch(() => null)
           ]);
           if (!workletMod.EffeTuneNode || typeof assetsMod.encodeEta1 !== "function") {
             throw new Error("vendored @effetune/dsp dist incomplete");
           }
-          return { EffeTuneNode: workletMod.EffeTuneNode, encodeEta1: assetsMod.encodeEta1 };
+          return {
+            EffeTuneNode: workletMod.EffeTuneNode,
+            encodeEta1: assetsMod.encodeEta1,
+            // Same module instance the lib loader uses internally (identical
+            // resolved URL), so this clears the loader's own artifact cache.
+            clearArtifactCache: typeof artifactsMod?.clearArtifactCache === "function" ? artifactsMod.clearArtifactCache : null
+          };
         })().catch((err) => {
           workletModuleError = err;
           throw err;
         });
       }
       return workletModulePromise;
+    }
+
+    // The vendored loader caches {module, bytes} (~5.3 MB wasm binary) for
+    // reuse. Measured: clearing after node creation frees the bytes while
+    // the live node keeps rendering (its binding retains only the compiled
+    // module), and the next create recompiles from cache in ~50 ms. Applied
+    // on the live path and on branch dispose only — offline renders keep
+    // the cache so MUSHRA batches don't recompile per stimulus.
+    function clearEffetuneArtifactCache(mod) {
+      try { mod?.clearArtifactCache?.(); } catch (_) {}
     }
 
     const EFFETUNE_PEQ_TYPEMAP = {
@@ -332,6 +350,7 @@
           effects: converted.doc.chain.length,
           irFrames: etaInfo ? etaInfo.frames : 0
         });
+        clearEffetuneArtifactCache(mod);
         return {
           input: node,
           output: postGain,
@@ -342,7 +361,16 @@
           workletNode: node,
           brirRawRef: source?.channels || state.brirRawChannels || null,
           chainDoc: structuredClone(converted.doc),
-          summaryText: `Live DSP [EffeTune WASM]: ${converted.doc.chain.length} effects`
+          summaryText: `Live DSP [EffeTune WASM]: ${converted.doc.chain.length} effects`,
+          // js/12's teardown hooks call dispose() (wedge recovery); the
+          // normal rebuild path disconnects inline. Either way the node and
+          // its ETA resolver closure become unreachable after replacement.
+          dispose() {
+            try { node.close(); } catch (_) {}
+            try { node.disconnect(); } catch (_) {}
+            try { postGain.disconnect(); } catch (_) {}
+            clearEffetuneArtifactCache(mod);
+          }
         };
       } catch (err) {
         return fallback(err?.message || "worklet create failed");

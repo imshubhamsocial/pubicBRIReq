@@ -28,12 +28,27 @@
         lastYieldAt = now;
         return new Promise((r) => setTimeout(r, 0));
       };
-      const updateProg = async (pct, label) => {
+      // Progress DOM writes are throttled to ~10 fps: worker progress ticks
+      // arrive far more often, and every write forced style/layout work on
+      // the main thread (the Tailwind observer re-scans on each mutation —
+      // the top main-thread cost during generation in heap/CPU traces).
+      // The final 100% update always flushes.
+      let lastProgDomAt = 0;
+      let pendingProg = null;
+      const flushProgDom = () => {
+        if (!pendingProg) return;
+        const { pct, label } = pendingProg;
+        pendingProg = null;
+        lastProgDomAt = performance.now();
         if (progWrap) progWrap.classList.remove("hidden");
-        const sec = ((performance.now() - tStart) / 1000).toFixed(1);
+        const sec = ((lastProgDomAt - tStart) / 1000).toFixed(1);
         if (progBar) progBar.style.width = `${Math.min(100, Math.max(0, pct))}%`;
         if (stageTxt) stageTxt.textContent = label;
         if (timerTxt) timerTxt.textContent = `${sec}s (${Math.round(pct)}%)`;
+      };
+      const updateProg = async (pct, label) => {
+        pendingProg = { pct, label };
+        if (pct >= 100 || performance.now() - lastProgDomAt >= 100) flushProgDom();
         try { if (opts && typeof opts.onProgress === "function") opts.onProgress(Math.min(100, Math.max(0, pct)) / 100, label); } catch (_) {}
         await yieldUi();
       };
@@ -78,6 +93,11 @@
         const lfExt = document.getElementById("ashLfExtSelect").value;
         const lfXover = parseFloat(document.getElementById("ashLfXoverSlider").value) || 0;
         const roomTarget = document.getElementById("ashRoomTargetSelect").value;
+
+        // Never overlap the background HRIR-grid build (js/28): both share
+        // the worker pool, whose session reset would corrupt the other
+        // (mirrors the js/29 surround-synth guard).
+        try { if (typeof upmix71GridBuildPromise !== "undefined" && upmix71GridBuildPromise) await upmix71GridBuildPromise; } catch (_) {}
 
         // ---- Start the worker session and EQ/LF prefetches up front so
         // worker spawn + importScripts + cache latency overlap listener /

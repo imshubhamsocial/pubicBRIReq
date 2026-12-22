@@ -79,6 +79,20 @@ async function fetchWasmBytes(url) {
 
 function initAshMainCore() {
   if (ashMainCoreState.ex) return Promise.resolve(ashMainCoreState.ex);
+  // Re-instantiate after an idle drop (session.release): the compiled
+  // Module is kept for worker sharing, only the Instance (linear memory)
+  // was released. Instantiation is ~ms and needs no fetch/compile.
+  if (ashMainCoreState.mod) {
+    try {
+      const instance = new WebAssembly.Instance(ashMainCoreState.mod, {});
+      instance.exports.init();
+      ashMainCoreState.ex = instance.exports;
+      ashMainCoreState.scratchIn = null;
+      ashMainCoreState.scratchOut = null;
+      ashMainCoreState.scratchCap = 0;
+      return Promise.resolve(ashMainCoreState.ex);
+    } catch (_) { /* fall through to the load path */ }
+  }
   if (ashMainCoreState.failed) return Promise.resolve(null);
   if (!ashMainCoreState.ready) {
     ashMainCoreState.ready = (async () => {
@@ -390,6 +404,17 @@ function createAshWorkerSession(maxWorkers) {
         ashWorkerPool.activeSessions = Math.max(0, (ashWorkerPool.activeSessions || 0) - 1);
         for (const rec of session.recs) {
           try { rec.w.postMessage({ id: 0, type: "reset" }); } catch (_) {}
+        }
+        // Idle-memory lifecycle: drop the main-thread Instance (its linear
+        // memory is the resident cost; the compiled Module is kept above
+        // for worker sharing and cheap re-instantiation next session).
+        // Analyzer smoothing/helpers fall back to their JS kernels while
+        // no instance is live.
+        if (ashMainCoreState.ex) {
+          ashMainCoreState.ex = null;
+          ashMainCoreState.scratchIn = null;
+          ashMainCoreState.scratchOut = null;
+          ashMainCoreState.scratchCap = 0;
         }
         // Return worker JS heaps + WASM linear memory after a short idle
         // window instead of holding the whole pool resident forever.
