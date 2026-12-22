@@ -215,6 +215,50 @@
       if (e) ashParsedPut(key, e).catch(() => {});
     }
 
+    // Idle-memory lifecycle for listener/room IRs: the parsed IDB cache (or
+    // the persisted user-SOFA blob) makes the big Float32Array re-derivable,
+    // so it does not need to stay resident between generations. Only
+    // sofas with a known reload source are ever released.
+    function sofaIrReloadable(sofa) {
+      if (!sofa || !sofa.irFlat) return false;
+      if (sofa.ashParsedKey) return true;
+      return String(sofa.loadedListenerKey || "").startsWith("user|");
+    }
+    function releaseSofaIr(sofa) {
+      if (sofaIrReloadable(sofa)) sofa.irFlat = null;
+    }
+    async function ensureSofaIrLoaded(sofa) {
+      if (!sofa || sofa.irFlat) return sofa;
+      try {
+        if (sofa.ashParsedKey) {
+          const got = await ashParsedSofaGet(sofa.ashParsedKey);
+          if (got) {
+            sofa.irFlat = got.irFlat;
+            if (!sofa.sourcePositions && got.sourcePositions) sofa.sourcePositions = got.sourcePositions;
+            return sofa;
+          }
+        }
+      } catch (_) {}
+      try {
+        const rec = typeof persistIdbGet === "function" ? await persistIdbGet("files", "userSofa") : null;
+        const file = rec?.files?.[0];
+        if (file && sofa.name && file.name === sofa.name) {
+          const reparsed = await parseSofaArrayBuffer(await file.blob.arrayBuffer(), file.name);
+          sofa.irFlat = reparsed.irFlat;
+          if (!sofa.sourcePositions && reparsed.sourcePositions) sofa.sourcePositions = reparsed.sourcePositions;
+          return sofa;
+        }
+      } catch (_) {}
+      try {
+        const lt = typeof document !== "undefined" ? document.getElementById("ashListenerTypeSelect")?.value : null;
+        if (sofa === ashState.loadedListenerSofa && typeof fetchSelectedListenerSofa === "function" && lt !== "user_sofa") {
+          await fetchSelectedListenerSofa();
+          if (ashState.loadedListenerSofa?.irFlat) return ashState.loadedListenerSofa;
+        }
+      } catch (_) {}
+      return sofa;
+    }
+
     // Single fetch path for all ASH datasets: IndexedDB cache (pinned URLs are
     // immutable), then direct, then configured CORS proxies. Throws on failure
     // so synthesis fails closed instead of silently dropping a dataset.
@@ -314,6 +358,8 @@
       loadedRoomIr: null, // { id, name, fs, rt60, channels: [Float64Array...] }
       loadedListenerSofa: null, // { name, fs, irs, sourcePositions, nMeasurements, irLen }
       h5ReadyPromise: null,
+      h5RefCount: 0,
+      h5ScriptEl: null,
       npyCache: new Map(), // ASH EQ-FIR / LF-BRIR .npy matrices by repo path
       userRoomTargetFir: null, // Float64Array from user .npy upload (upstream user room targets)
       userSubChs: null // [L,R] Float64Arrays from user .npy upload (upstream AS-import sub responses)
@@ -560,12 +606,34 @@
           }
         };
         s.onerror = () => reject(new Error("Failed to load h5wasm WebAssembly SOFA parser from CDN."));
+        ashState.h5ScriptEl = s;
         document.head.appendChild(s);
       });
       return await ashState.h5ReadyPromise;
     }
 
+    // h5wasm is a one-shot parser (~30 MiB of MEMFS + code + script source
+    // in heap snapshots) that repeat catalog loads no longer need thanks to
+    // the parsed IDB cache. Refcount parses and tear the instance down at
+    // zero so it becomes GC-eligible; the next parse reloads it on demand.
+    function teardownH5Wasm() {
+      ashState.h5ReadyPromise = null;
+      try { delete window.h5wasm; } catch (_) {}
+      try { if (typeof window !== "undefined" && window.h5wasm) window.h5wasm = undefined; } catch (_) {}
+      try { ashState.h5ScriptEl?.remove(); } catch (_) {}
+      ashState.h5ScriptEl = null;
+    }
     async function parseSofaArrayBuffer(arrayBuffer, fileName = "file.sofa") {
+      ashState.h5RefCount = (ashState.h5RefCount || 0) + 1;
+      try {
+        return await parseSofaArrayBufferInner(arrayBuffer, fileName);
+      } finally {
+        ashState.h5RefCount = Math.max(0, (ashState.h5RefCount || 1) - 1);
+        if (!ashState.h5RefCount) teardownH5Wasm();
+      }
+    }
+
+    async function parseSofaArrayBufferInner(arrayBuffer, fileName = "file.sofa") {
       const h5 = await ensureH5WasmLoaded();
       const tmpName = `sofa_${Date.now()}_${Math.random().toString(36).slice(2)}.sofa`;
       h5.FS.writeFile(tmpName, new Uint8Array(arrayBuffer));
@@ -981,6 +1049,7 @@
                 sofa = await parseSofaArrayBuffer(buf, sp.name);
                 ashParsedSofaPut(sofaKey, sofa);
               }
+              sofa.ashParsedKey = sofaKey;
               ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: sofa.fs, rt60: sp.rt60, sofa };
               pill.textContent = `SOFA Room (${sofa.nMeasurements} pts)`;
               showToast(`Fetched room SOFA: ${sp.name}`, "success");
@@ -1066,6 +1135,7 @@
           sofa.ashPreprocessed = cand.kind === "npy";
           sofa.loadedKind = cand.kind;
           sofa.loadedListenerKey = `${listener.id}|${cand.kind}`;
+          sofa.ashParsedKey = parsedKey;
           ashState.loadedListenerSofa = sofa;
           const tag = cand.kind === "npy" ? "NPY" : "SOFA";
           pill.textContent = `${tag} Loaded (${sofa.irLen} smp)`;
@@ -1644,6 +1714,15 @@
     const ASH_TOTAL_SAMPLES_HRIR = 256;
 
     async function buildAshHrirGridDataset(src, opts) {
+      // Released listener IRs (idle-memory lifecycle) reload on demand from
+      // the parsed IDB cache / persisted user blob before staging.
+      if (src && !src.irFlat) {
+        try { await ensureSofaIrLoaded(src); } catch (_) {}
+        if (!src.irFlat && ashState.loadedListenerSofa && ashState.loadedListenerSofa !== src && ashState.loadedListenerSofa.irFlat) {
+          src = ashState.loadedListenerSofa;
+        }
+      }
+      if (!src || !src.irFlat) throw new Error("listener IR unavailable (released and reload failed)");
       // ash-core WASM is mandatory (no JS fallback): the worker session
       // builds the grid; any failure aborts generation via the js/17 catch.
       if (!opts.workerSession || opts.workerSession.failed || typeof buildAshHrirGridDatasetWorker !== "function") {

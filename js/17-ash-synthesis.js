@@ -109,6 +109,8 @@
           const have = ashState.loadedListenerSofa;
           if (listener && (!have || !String(have.loadedListenerKey || "").startsWith(listener.id + "|"))) {
             await fetchSelectedListenerSofa();
+          } else if (have && !have.irFlat && typeof ensureSofaIrLoaded === "function") {
+            await ensureSofaIrLoaded(have);
           }
         }
         const sofa = ashState.loadedListenerSofa;
@@ -232,6 +234,7 @@
             for (let c = 0; c < customRoomChs.length; c++) applyFadeDelayInPlace(customRoomChs[c]);
           } else if (room.sofa) {
             const rs = room.sofa;
+            if (!rs.irFlat && typeof ensureSofaIrLoaded === "function") await ensureSofaIrLoaded(rs);
             const rsPos = rs.sourcePositions;
             const pickPair = (azDeg) => {
               const idx = sofaFindNearestDirectionAsh(rsPos, rs.nMeasurements, azDeg, 0, null);
@@ -606,6 +609,11 @@
       } finally {
         if (synBtn) synBtn.disabled = false;
         if (workerSession) workerSession.release();
+        // Idle-memory lifecycle: listener/room IRs are re-derivable from
+        // the parsed IDB cache (or persisted user blob), so drop the
+        // resident Float32Arrays until the next generation reloads them.
+        try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedListenerSofa); } catch (_) {}
+        try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
       }
     }
 
@@ -680,8 +688,14 @@
     ashState.datasets = ASH_CURATED_DATASETS;
     populateAshSpaceSelect();
     populateAshDatasetSelect();
-    fetchSelectedRoomFile();
-    fetchAshCatalog(false).then(() => { fetchSelectedListenerSofa(); }).catch(() => {});
+    fetchSelectedRoomFile().then(() => {
+      try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
+    }).catch(() => {});
+    fetchAshCatalog(false).then(() => fetchSelectedListenerSofa()).then(() => {
+      // Startup auto-load leaves only the descriptor resident; generation
+      // reloads the IR from the parsed cache on demand (ensureSofaIrLoaded).
+      try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedListenerSofa); } catch (_) {}
+    }).catch(() => {});
 
     // Wire ASH Toolset Dropdown Click / Focus Fetching & Controls
     ["ashSpaceSelect", "ashSpaceCategorySelect", "ashListenerTypeSelect", "ashDatasetSelect", "ashListenerSelect", "ashRoomTargetSelect", "ashDriverEarSelect", "ashLfExtSelect"].forEach((id) => {

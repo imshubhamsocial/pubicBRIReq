@@ -31,6 +31,7 @@
     let upmix71ProcessorOkCtx = null;
     let upmix71TestHrirs = null; // Float32Array(16*256) @44100, tests only
     let upmix71GridCache = null; // { key, grid }
+    let upmix71GridWanted = false; // background grid only on surround intent (idle memory)
     let upmix71FloatCache = null; // { key, floats }
     let upmix71HrirSeq = 0;
     let upmix71HrirTimer = null;
@@ -851,10 +852,11 @@
       return !!document.getElementById("ashSynthesizeBtn")?.disabled;
     }
 
-    // Sole HRIR-grid builder, background-driven only (panel interval after a
-    // listener loads). The ON/OFF toggle never builds: it consumes prepared
-    // data only, so toggling can't start synthesis work or disturb the
-    // shared worker pool while the ASH studio is synthesizing.
+    // Sole HRIR-grid builder, background-driven (panel interval) but gated
+    // on surround intent (enabled or upmix71GridWanted, set by the toggle)
+    // so the prepared grid does not sit resident for users who never enable
+    // surround. The toggle awaits this builder on intent; it still never
+    // builds while the ASH studio is synthesizing (shared-pool safety).
     function buildUpmix71GridBackground() {
       if (upmix71GridBuildPromise) return upmix71GridBuildPromise;
       const flight = (async () => {
@@ -889,6 +891,7 @@
           const usedSession = built.workerSession || session;
           try { usedSession?.release?.(); } catch (_) {}
           if (ashState.loadedListenerSofa === sofa) upmix71GridCache = { key, grid: built.grid };
+          try { if (typeof releaseSofaIr === "function") releaseSofaIr(sofa); } catch (_) {}
           upmix71GridFailCount = 0;
           upmix71GridNextRetryAt = 0;
           return built.grid;
@@ -1834,6 +1837,12 @@
       state.upmix71.enabled = !!on;
       upmix71SyncEnableButtons();
       if (!on) {
+        // Idle-memory lifecycle: prepared surround data is re-derivable
+        // (grid rebuild / BRIR-set IDB restore), so drop it while off.
+        upmix71GridWanted = false;
+        upmix71GridCache = null;
+        upmix71FloatCache = null;
+        try { if (typeof releaseUpmix71BrirSetData === "function") releaseUpmix71BrirSetData(); } catch (_) {}
         syncUpmix71Wiring();
         if (typeof recalculateAll === "function") recalculateAll();
         upmix71RefreshStatus();
@@ -1841,6 +1850,17 @@
       }
       try {
         ensureAudioContextInitialized();
+        upmix71GridWanted = true;
+        // Prepare data on intent (idle builds/restores are gated off):
+        // HRIR grid build, or BRIR-set restore from IDB.
+        try {
+          if (state.upmix71.source === "brir") {
+            if (typeof getUpmix71BrirSet === "function" && !getUpmix71BrirSet()
+              && typeof restoreUpmix71BrirSet === "function") await restoreUpmix71BrirSet();
+          } else if (!upmix71TestHrirs && typeof buildUpmix71GridBackground === "function") {
+            await buildUpmix71GridBackground();
+          }
+        } catch (_) {}
         upmix71SetStatus("Loading HRTF directions…");
         const stage = await ensureUpmix71Stage();
         if (!stage) throw new Error("stage build failed");
@@ -2387,13 +2407,14 @@
         // Background-prep the HRIR grid once a listener is loaded and the
         // ASH studio is idle — toggling never builds (see builder comment).
         if (!upmix71TestHrirs && !upmix71GridBuildPromise && ashState.loadedListenerSofa
+          && (cfg.enabled || upmix71GridWanted)
           && !getUpmix71GridIfReady() && !upmix71StudioSynthRunning()) {
           buildUpmix71GridBackground().then((grid) => {
             if (grid && cfg.enabled && cfg.source === "hrir") upmix71ScheduleHrirRefresh();
             upmix71RefreshStatus();
           }).catch(() => {});
         }
-        if (cfg.brirSetMeta && typeof getUpmix71BrirSet === "function" && !getUpmix71BrirSet()
+        if (cfg.enabled && cfg.brirSetMeta && typeof getUpmix71BrirSet === "function" && !getUpmix71BrirSet()
           && typeof restoreUpmix71BrirSet === "function") {
           const ok = await restoreUpmix71BrirSet();
           if (ok) {

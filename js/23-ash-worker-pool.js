@@ -24,8 +24,9 @@ let ashPrewarmed = false;
 // Main-thread ash-core instance for the synchronous analyzer path
 // (js/04 octave smoothing; recalculateAll is synchronous app-wide, so a
 // worker round-trip would dominate the ~1 ms compute). The JS kernel in
-// js/04 is retained ONLY as bootstrap until this async load completes
-// (and if load fails); once ready, applyOctaveSmoothing delegates here.
+// js/04 is retained ONLY as bootstrap until the lazy first-synthesis load
+// completes (and if load fails); once ready, applyOctaveSmoothingWasm
+// delegates here.
 const ashMainCoreState = { ex: null, mod: null, ready: null, failed: false };
 function ashDetectMainSimd() {
   try {
@@ -357,6 +358,12 @@ function ashWorkerCall(rec, msg, onProgress, transfer) {
 function createAshWorkerSession(maxWorkers) {
   try {
     if (typeof Worker === "undefined") return null;
+    // Main-thread ash-core initializes lazily here (first synthesis), not at
+    // page load: idle pages keep only the disk-cached bytes, and workers
+    // compile their own instance from Cache Storage until the shared
+    // module arrives. Analyzer smoothing uses the retained JS kernel until
+    // the instance exists (js/04 bootstrap path).
+    initAshMainCore();
     const recs = ensureAshWorkerRecords(maxWorkers);
     if (!recs || !recs.length) return null;
     ashWorkerPool.activeSessions = (ashWorkerPool.activeSessions || 0) + 1;
@@ -1176,14 +1183,15 @@ function prewarmAshWorkers() {
   if (ashPrewarmed && ashWorkerPool.recs && ashWorkerPool.recs.some((r) => !r.failed)) return;
   ashPrewarmed = true;
   prefetchAshEqSub();
-  initAshMainCore().finally(() => {
-    try {
-      if (typeof Worker === "undefined") return;
-      const recs = ensureAshWorkerRecords(2);
-      for (const rec of recs) ashWorkerCall(rec, { type: "ping" }).catch(() => {});
-      scheduleAshPoolTeardown(); // don't hold even the warm pair indefinitely
-    } catch (_) {}
-  });
+  // Deliberately no initAshMainCore() here: the main-thread instance stays
+  // unloaded at idle (workers compile their own from Cache Storage for the
+  // ping); createAshWorkerSession performs the lazy init at first synthesis.
+  try {
+    if (typeof Worker === "undefined") return;
+    const recs = ensureAshWorkerRecords(2);
+    for (const rec of recs) ashWorkerCall(rec, { type: "ping" }).catch(() => {});
+    scheduleAshPoolTeardown(); // don't hold even the warm pair indefinitely
+  } catch (_) {}
 }
 try {
   const synBtnPre = document.getElementById("ashSynthesizeBtn");
@@ -1198,8 +1206,8 @@ else setTimeout(prewarmAshWorkers, 600);
 // deduped and IDB-cached) so their latency overlaps page settling and any
 // later listener staging instead of gating on the worker prewarm.
 try { prefetchAshEqSub(); } catch (_) {}
-// Start the main-thread core immediately (not idle-gated): the analyzer's
-// synchronous recalculateAll delegates to it as soon as it is ready.
-initAshMainCore();
+// The main-thread core is NOT started at load (idle memory): it initializes
+// lazily in createAshWorkerSession, and the analyzer's synchronous
+// recalculateAll uses the retained JS smoothing kernel until then.
 // Release all worker memory when the page goes away.
 try { document.addEventListener("pagehide", () => terminateAshWorkerPool()); } catch (_) {}

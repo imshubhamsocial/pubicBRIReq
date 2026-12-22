@@ -23,6 +23,13 @@
       return upmix71BrirSetData;
     }
 
+    // Idle-memory lifecycle: the set is persisted to IDB at generation
+    // (persistUpmix71BrirSet), so the resident floats can be dropped while
+    // surround is off and restored on intent (js/28 enable path).
+    function releaseUpmix71BrirSetData() {
+      upmix71BrirSetData = null;
+    }
+
     // Stable listener identity from the selects (sofa loadedListenerKey
     // formats vary by fetch path and caused false STALE reports).
     function upmix71ListenerIdentity() {
