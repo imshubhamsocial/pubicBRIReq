@@ -46,7 +46,7 @@
   };
   const isOpen = () => !overlay.classList.contains("hidden");
 
-  // Same scroll-lock compensation as the popovers (js/18): pad <html> by the
+  // Same scroll-lock compensation as the popovers (js/ui-tabs.js): pad <html> by the
   // measured layout shift so the page behind does not jump when the
   // scrollbar gutter collapses under overflow:hidden. Forced reflows guard
   // against stale root clientWidth reads right after an overflow change.

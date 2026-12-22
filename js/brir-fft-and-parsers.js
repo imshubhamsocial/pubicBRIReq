@@ -272,6 +272,12 @@
     // getEffeTuneIrStageParams() result or null; freqGridArr is the log grid.
     function computeBrirSpectraData(params) {
       const { rawChs, fs, channelOrder, timeWindow, irParams, freqGridArr } = params;
+      // ash-core main instance (js/ash-worker-pool.js) when ready: windowed FFT spectra +
+      // telemetry in Rust; JS radix-2 path below is the bootstrap fallback.
+      if (typeof analyzeBrirMainWasm === "function") {
+        const wasmData = analyzeBrirMainWasm(rawChs, fs, channelOrder, timeWindow, irParams, freqGridArr);
+        if (wasmData) return wasmData;
+      }
       const L = rawChs[0].length;
       const nFft = nextPowerOf2(Math.max(2 * L, 65536));
 
@@ -549,6 +555,15 @@
         cacheHit.srcs.every((s, i) => s === mappedChs[i])
       ) {
         return cacheHit.result;
+      }
+      // ash-core prepare_ir (js/ash-worker-pool.js) when the main instance is ready; the JS
+      // implementation below remains the bootstrap fallback mirroring it.
+      if (typeof prepareIrMainWasm === "function") {
+        const wasmResult = prepareIrMainWasm(mappedChs, fs, { dc: dcNorm, co: coNorm, dt: dtNorm, tr: trNorm });
+        if (wasmResult) {
+          _prepareBrirEffeTuneCache = { srcs: Array.from(mappedChs), fs, dc: dcNorm, co: coNorm, dt: dtNorm, tr: trNorm, result: wasmResult };
+          return wasmResult;
+        }
       }
       const fullFrames = mappedChs[0].length;
       const maxFrames = fullFrames;

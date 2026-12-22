@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
-const { compileBriqProgram } = require("../js/27a-briq-program.js");
+const { compileBriqProgram } = require("../js/briq-program.js");
 
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const GOLDEN = path.join(ROOT, "tests", "effetune-golden.json");

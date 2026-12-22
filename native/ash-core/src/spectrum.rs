@@ -1,6 +1,6 @@
-//! Spectrum shaping kernels ported from js/16 (smooth_gaussian_octave,
+//! Spectrum shaping kernels ported from js/ash-toolset.js (smooth_gaussian_octave,
 //! level_spectrum_ends, build_min_phase_filter, normalize_brir_band) and
-//! the analyzer fractional-octave smoothing from js/04.
+//! the analyzer fractional-octave smoothing from js/calculation-engine.js.
 
 use crate::dsp::*;
 use crate::fft::*;
@@ -81,7 +81,7 @@ fn interp_to_unit_grid(xs: &[f64], ys: &[f64], out: &mut [f64]) {
     }
 }
 
-/// js/16 `smoothGaussianOctavePrepareAsh` (no `xs` allocation, O(1) unit-grid interp).
+/// js/ash-toolset.js `smoothGaussianOctavePrepareAsh` (no `xs` allocation, O(1) unit-grid interp).
 pub fn smooth_octave_prepare(
     half_mag: &[f64],
     fraction: f64,
@@ -107,7 +107,7 @@ pub fn smooth_octave_prepare(
     (db, log_indices, log_spectrum, sigma)
 }
 
-/// js/16 `smoothGaussianOctaveFinishAsh` (no `idx` allocation, fast exp).
+/// js/ash-toolset.js `smoothGaussianOctaveFinishAsh` (no `idx` allocation, fast exp).
 pub fn smooth_octave_finish(
     db: &[f64],
     log_indices: &[f64],
@@ -125,7 +125,7 @@ pub fn smooth_octave_finish(
     }
 }
 
-/// Whole js/16 `smoothGaussianOctaveAsh`: prepare + reflective Gaussian
+/// Whole js/ash-toolset.js `smoothGaussianOctaveAsh`: prepare + reflective Gaussian
 /// (FFT path for large kernels, direct otherwise) + finish.
 pub fn smooth_gaussian_octave(
     cache: &mut FftCache,
@@ -172,7 +172,7 @@ pub fn smooth_gaussian_octave(
     smooth_octave_finish(&db, &log_indices, &smoothed, out);
 }
 
-/// js/16 `levelSpectrumEndsAsh`.
+/// js/ash-toolset.js `levelSpectrumEndsAsh`.
 #[allow(clippy::too_many_arguments)]
 pub fn level_spectrum_ends(
     cache: &mut FftCache,
@@ -212,7 +212,7 @@ pub fn level_spectrum_ends(
     }
 }
 
-/// js/16 `buildMinPhaseFilterAsh` using 3 real f64 FFTs (`realfft` + `rustfft`
+/// js/ash-toolset.js `buildMinPhaseFilterAsh` using 3 real f64 FFTs (`realfft` + `rustfft`
 /// SIMD128) instead of 3 full complex FFTs (half memory, ~6x–10x faster).
 pub fn build_min_phase_filter(
     cache: &mut Fft64Cache,
@@ -269,7 +269,7 @@ pub fn build_min_phase_filter(
     }
 }
 
-/// js/16 `normalizeBrirBandAsh` measurement half: dB sum over [f0,f1].
+/// js/ash-toolset.js `normalizeBrirBandAsh` measurement half: dB sum over [f0,f1].
 #[allow(clippy::too_many_arguments)]
 pub fn normalize_band_db_sum(
     cache: &mut FftCache,
@@ -305,7 +305,7 @@ pub fn normalize_band_db_sum(
     (sum_db, count)
 }
 
-/// js/04 `applyOctaveSmoothing` (split interior/boundary loops so interior
+/// js/calculation-engine.js `applyOctaveSmoothing` (split interior/boundary loops so interior
 /// avoids weight summation and division and auto-vectorizes cleanly).
 pub fn octave_smoothing(
     input: &[f64],

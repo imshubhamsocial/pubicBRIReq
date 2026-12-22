@@ -1,24 +1,105 @@
 /**
  * ASH synthesis worker. All DSP kernels run in the ash-core WASM core
- * (native/ash-core, vendor/ash-core, ABI 1) — there is intentionally NO
+ * (native/ash-core, vendor/ash-core, ABI 2) — there is intentionally NO
  * JS fallback in the worker: if the core cannot load or a task fails, the
- * error propagates and the page session fails (js/23). The imported page
- * scripts (02/03/14/16a/16) supply only staging/design helpers reused by
- * the glue (SOS/Kaiser design, EffeTune IR prep, auditory window, BS.1770
- * coefficients). The worker only ever receives plain typed-array data and
- * task indices; all DOM/fetch/AudioContext work stays on the main thread.
- * Tasks are partitioned by grid elevation so per-elevation reductions keep
- * the main thread's accumulation order.
+ * error propagates and the page session fails (js/ash-worker-pool.js).
+ * No page scripts are imported: the few staging/design helpers the glue
+ * needs are either local shims below or ash-core exports (Kaiser,
+ * Butterworth, BS.1770). The worker only ever receives plain typed-array
+ * data and task indices; all DOM/fetch/AudioContext work stays on the
+ * main thread. Tasks are partitioned by grid elevation so per-elevation
+ * reductions keep the main thread's accumulation order.
  */
 const _ashWorkerVer = new URLSearchParams(self.location.search).get("v");
 const _ashWorkerSfx = _ashWorkerVer ? `?v=${_ashWorkerVer}` : "";
-importScripts(
-  `02-dsp-utilities.js${_ashWorkerSfx}`,
-  `03-brir-fft-and-parsers.js${_ashWorkerSfx}`,
-  `14-mushra-loudness-and-generation.js${_ashWorkerSfx}`,
-  `16a-ash-catalog.js${_ashWorkerSfx}`,
-  `16-ash-toolset.js${_ashWorkerSfx}`
-);
+
+// Direction-grid constants (mirror js/ash-toolset.js, the page's copy).
+const ASH_GRID_ELEVS = [];
+for (let _e = -60; _e <= 60; _e += 5) ASH_GRID_ELEVS.push(_e);
+const ASH_GRID_AZIMS = [];
+for (let _a = 0; _a < 360; _a += 5) ASH_GRID_AZIMS.push(_a);
+const ASH_TOTAL_SAMPLES_HRIR = 256;
+
+function nextPowerOf2(n) { let p = 1; while (p < n) p <<= 1; return p; }
+// Python round(): ties to even (upstream index math).
+function roundHalfEven(x) {
+  const f = Math.floor(x);
+  const diff = x - f;
+  if (diff > 0.5) return f + 1;
+  if (diff < 0.5) return f;
+  return f % 2 === 0 ? f : f + 1;
+}
+function gcdAsh(a, b) {
+  a = Math.abs(a); b = Math.abs(b);
+  while (b !== 0) { const t = a % b; a = b; b = t; }
+  return a || 1;
+}
+// js/ash-toolset.ashDirFixFromUi (SOFA direction-fix select values).
+function ashDirFixFromUi(uiValue) {
+  switch (uiValue) {
+    case "flip_azimuth": return "flip_azimuth";
+    case "front_back": return "front_back";
+    case "back_cw_start": return "back_cw_start";
+    case "left_start": return "left_start";
+    case "right_start": return "right_start";
+    case "invert_elevation": return "invert_elevation";
+    case "offset_5": return { kind: "offset", az: 5 };
+    case "offset_m5": return { kind: "offset", az: -5 };
+    case "offset_10": return { kind: "offset", az: 10 };
+    case "offset_m10": return { kind: "offset", az: -10 };
+    case "elevation_offset_5": return { kind: "elevation_offset", el: 5 };
+    case "elevation_offset_m5": return { kind: "elevation_offset", el: -5 };
+    case "elevation_offset_10": return { kind: "elevation_offset", el: 10 };
+    case "elevation_offset_m10": return { kind: "elevation_offset", el: -10 };
+    default: return null;
+  }
+}
+
+// Design shims over ash-core exports (names kept so call sites read like
+// the page-script versions they replace). The core is mandatory here.
+function ashWCore() {
+  const ex = ashWasmState.ex;
+  if (!ex) throw new Error("ash-core WASM unavailable for design helper");
+  return ex;
+}
+function firwinKaiserLowpassAsh(numTaps, cutoff, beta) {
+  const ex = ashWCore();
+  if (typeof ex.kaiser_lowpass !== "function") throw new Error("ash-core kaiser_lowpass unavailable");
+  const ptr = ex.alloc_bytes(numTaps * 8);
+  try {
+    ex.kaiser_lowpass(numTaps, cutoff, beta, ptr);
+    return Float64Array.from(new Float64Array(ex.memory.buffer, ptr, numTaps));
+  } finally { ex.free_bytes(ptr, numTaps * 8); }
+}
+function designButterworthSosAsh(cutoff, fs, order, bType) {
+  const ex = ashWCore();
+  if (typeof ex.butterworth_sos !== "function") throw new Error("ash-core butterworth_sos unavailable");
+  const maxSec = Math.ceil(Math.max(1, Math.round(order)) / 2) + 1;
+  const bytes = maxSec * 5 * 8;
+  const ptr = ex.alloc_bytes(bytes);
+  try {
+    const n = ex.butterworth_sos(cutoff, fs, order, bType === "hp" ? 1 : 0, ptr);
+    const flat = new Float64Array(ex.memory.buffer, ptr, n * 5);
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      out.push({ b0: flat[i * 5], b1: flat[i * 5 + 1], b2: flat[i * 5 + 2], a1: flat[i * 5 + 3], a2: flat[i * 5 + 4] });
+    }
+    return out;
+  } finally { ex.free_bytes(ptr, bytes); }
+}
+function computeItuBs1770KWeightingCoeffs(fs) {
+  const ex = ashWCore();
+  if (typeof ex.bs1770_coeffs !== "function") throw new Error("ash-core bs1770_coeffs unavailable");
+  const ptr = ex.alloc_bytes(10 * 8);
+  try {
+    ex.bs1770_coeffs(fs, ptr);
+    const c = new Float64Array(ex.memory.buffer, ptr, 10);
+    return {
+      s1: { b0: c[0], b1: c[1], b2: c[2], a1: c[3], a2: c[4] },
+      s2: { b0: c[5], b1: c[6], b2: c[7], a1: c[8], a2: c[9] }
+    };
+  } finally { ex.free_bytes(ptr, 10 * 8); }
+}
 
 // JS-side staging retained by the glue (the DSP state itself lives in the
 // WASM core): smoothing input for kernel design, CTF reference metadata.
@@ -35,8 +116,8 @@ function ashWReset() {
 // =========================================================================
 // ASH WASM core (native/ash-core, vendor/ash-core, ABI 1) — the only
 // engine in this worker. One single-threaded instance per worker
-// (parallelism stays in the js/23 pool); any load/task failure errors
-// the task so js/23 fails the session and generation aborts.
+// (parallelism stays in the js/ash-worker-pool.js pool); any load/task failure errors
+// the task so js/ash-worker-pool.js fails the session and generation aborts.
 // =========================================================================
 const ashWasmState = { ex: null, ready: null, failed: false, externalMod: null };
 const ashWR = { present: new Set(), roomNfft: 0 };
@@ -106,7 +187,7 @@ function ashInitWasm(precompiledMod) {
         } else {
           // Fallback path when the shared compiled module has not arrived
           // yet: same disk-backed Cache Storage cache the main thread uses
-          // (js/23), so this copy is local after the first visit too.
+          // (js/ash-worker-pool.js), so this copy is local after the first visit too.
           const file = ashDetectSimd() ? "ash-core-simd.wasm" : "ash-core.wasm";
           const url = new URL(`../vendor/ash-core/${file}${_ashWorkerSfx}`, self.location.href).href;
           let bytes = null;
@@ -181,47 +262,6 @@ function ashFixKindOf(fix) {
 }
 function ashSortedPresent() { return [...ashWR.present].sort((a, b) => a - b); }
 
-// Telemetry half of js/03 computeBrirSpectraData (verbatim arithmetic),
-// with spectra supplied by the WASM core.
-function ashWTelemetry(rawChs, idxLL, idxRR, spectra, fs, freqGridArr, nFft) {
-  const L = rawChs[0].length;
-  const findPeakSample = (arr) => { let maxV = 0, maxI = 0; for (let i = 0; i < arr.length; i++) { const a = Math.abs(arr[i]); if (a > maxV) { maxV = a; maxI = i; } } return maxI; };
-  const peakLL = findPeakSample(rawChs[idxLL]);
-  const peakRR = findPeakSample(rawChs[idxRR]);
-  const itdMs = ((peakRR - peakLL) / fs) * 1000.0;
-  const calcC50 = (arr) => {
-    const split = Math.min(arr.length, Math.round(0.050 * fs));
-    let eEarly = 0, eLate = 0;
-    for (let i = 0; i < arr.length; i++) { const sq = arr[i] * arr[i]; if (i < split) eEarly += sq; else eLate += sq; }
-    return eLate > 1e-24 ? 10.0 * Math.log10(Math.max(1e-24, eEarly) / eLate) : 40.0;
-  };
-  const c50L = calcC50(rawChs[idxLL]);
-  const c50R = calcC50(rawChs[idxRR]);
-  const ll = rawChs[idxLL];
-  let totE = 0;
-  for (let i = 0; i < ll.length; i++) totE += ll[i] * ll[i];
-  let remE = totE;
-  let idxM5 = -1, idxM25 = -1;
-  for (let i = 0; i < ll.length; i++) {
-    remE -= ll[i] * ll[i];
-    const db = 10.0 * Math.log10(Math.max(1e-30, remE) / Math.max(1e-30, totE));
-    if (idxM5 < 0 && db <= -5.0) idxM5 = i;
-    if (idxM25 < 0 && db <= -25.0) { idxM25 = i; break; }
-  }
-  const rt60Ms = idxM5 >= 0 && idxM25 > idxM5 ? ((idxM25 - idxM5) / fs) * 3.0 * 1000.0 : (L / fs) * 1000.0;
-  let eL1k = 0, eR1k = 0, cnt1k = 0;
-  for (let i = 0; i < freqGridArr.length; i++) {
-    if (freqGridArr[i] >= 891.0 && freqGridArr[i] <= 1122.0) {
-      eL1k += spectra[0].magSq[i] + spectra[2].magSq[i];
-      eR1k += spectra[3].magSq[i] + spectra[1].magSq[i];
-      cnt1k++;
-    }
-  }
-  const gain1kDb = 10.0 * Math.log10(Math.max(1e-24, (eL1k + eR1k) / Math.max(1, 2 * cnt1k)));
-  const ild1kDb = 10.0 * Math.log10(Math.max(1e-24, eR1k) / Math.max(1e-24, eL1k));
-  return { itdMs, ild1kDb, c50L, c50R, gain1kDb, binRes: fs / nFft, rt60Ms };
-}
-
 async function ashWHandleWasm(m, progress) {
   const ex = ashWasmState.ex;
   const DF_HALF_W = 32769;
@@ -234,7 +274,7 @@ async function ashWHandleWasm(m, progress) {
       return {};
     }
     // Legacy full-upload init, retained ONLY as a compat path for stale
-    // cached workers (e.g. a service worker serving a previous js/22):
+    // cached workers (e.g. a service worker serving a previous js/ash-worker.js):
     // the pool falls back to this when initSofaPositions is unknown.
     case "initSofa": {
       ex.init();
@@ -631,37 +671,68 @@ async function ashWHandleWasm(m, progress) {
       const freqGridArr = m.freqGridArr || m.freqGrid;
       const L = rawChs[0].length;
       const nFft = nextPowerOf2(Math.max(2 * L, 65536));
-      const energy = rawChs.map((ch) => { let e = 0; for (let i = 0; i < ch.length; i++) e += ch[i] * ch[i]; return e; });
-      const outerGreater = (energy[0] + energy[3]) >= (energy[1] + energy[2]);
       const idxLL = 0;
       const idxLR = channelOrder === "LL_LR_RL_RR" ? 1 : 2;
       const idxRL = channelOrder === "LL_LR_RL_RR" ? 2 : 1;
       const idxRR = 3;
       const mappedRaw = [idxLL, idxLR, idxRL, idxRR].map((idx) => rawChs[idx]);
-      const spectraSource = irParams ? prepareBrirEffeTune(mappedRaw, fs, irParams).channels : mappedRaw;
-      const winAll = spectraSource.map((ch) => applyAuditoryWindow(ch, fs, timeWindow));
+      if (typeof ex.prepare_ir !== "function" || typeof ex.analyze_spectra_windowed !== "function" || typeof ex.brir_telemetry !== "function") {
+        throw new Error("ash-core analyzer exports unavailable");
+      }
       const gn = freqGridArr.length;
-      const allocs = winAll.map((w) => awAlloc(ex, Float32Array, w));
-      const gA = awAlloc(ex, Float64Array, freqGridArr);
-      const oA = awOut(ex, Float32Array, 4 * 3 * gn);
+      const allocs = [];
+      const trackA = (a) => { allocs.push(a); return a; };
       try {
-        ex.analyze_spectra(allocs[0].ptr, allocs[1].ptr, allocs[2].ptr, allocs[3].ptr,
-          winAll[0].length, nFft, fs, gA.ptr, gn, oA.ptr);
+        // Mapped raw staged once: spectra source (directly, or via
+        // prepare_ir) and telemetry ears (mapped order LL,LR,RL,RR).
+        const rawAllocs = mappedRaw.map((ch) => trackA(awAlloc(ex, Float32Array, ch)));
+        let srcPtrs, srcLen;
+        if (irParams) {
+          const flat = new Float32Array(4 * L);
+          mappedRaw.forEach((ch, i) => flat.set(ch, i * L));
+          const inA = trackA(awAlloc(ex, Float32Array, flat));
+          const outA = trackA(awOut(ex, Float32Array, 4 * L));
+          const metaA = trackA(awOut(ex, Float64Array, 10));
+          const frames = ex.prepare_ir(inA.ptr, 4, L, fs, irParams.dc ? 1 : 0,
+            irParams.co != null ? Number(irParams.co) : 0,
+            irParams.dt != null ? Number(irParams.dt) : 100,
+            irParams.tr != null ? Number(irParams.tr) : 100, outA.ptr, metaA.ptr);
+          if (!(frames > 0)) throw new Error("prepare_ir failed");
+          srcPtrs = [0, 1, 2, 3].map((c) => outA.ptr + c * frames * 4);
+          srcLen = frames;
+        } else {
+          srcPtrs = rawAllocs.map((a) => a.ptr);
+          srcLen = L;
+        }
+        const gA = trackA(awAlloc(ex, Float64Array, freqGridArr));
+        const oA = trackA(awOut(ex, Float32Array, 4 * 3 * gn));
+        const magA = trackA(awOut(ex, Float32Array, 4 * gn));
+        const telA = trackA(awOut(ex, Float64Array, 10));
+        const mode = timeWindow === "full" ? 0 : timeWindow === "20ms" ? 1 : 2;
+        ex.analyze_spectra_windowed(srcPtrs[0], srcPtrs[1], srcPtrs[2], srcPtrs[3], srcLen, nFft, fs, gA.ptr, gn, mode, oA.ptr);
         const ov = oA.read();
+        const magView = magA.read();
         const spectraList = []; const transfer = [];
         for (let c = 0; c < 4; c++) {
           const base = c * 3 * gn;
           const re = Float64Array.from(ov.subarray(base, base + gn));
           const im = Float64Array.from(ov.subarray(base + gn, base + 2 * gn));
           const magSq = Float64Array.from(ov.subarray(base + 2 * gn, base + 3 * gn));
+          magView.set(ov.subarray(base + 2 * gn, base + 3 * gn), c * gn);
           spectraList.push({ re, im, magSq });
           transfer.push(re.buffer, im.buffer, magSq.buffer);
         }
-        const telemetry = ashWTelemetry(rawChs, idxLL, idxRR, spectraList, fs, freqGridArr, nFft);
+        // Telemetry channels in mapped order (LL at 0, RR at 3); energies
+        // come back in the same order, so the outer/inner test below is
+        // identical to the original-order computation (LL/RR fixed ends,
+        // LR/RL middle pair as a set).
+        ex.brir_telemetry(rawAllocs[0].ptr, rawAllocs[1].ptr, rawAllocs[2].ptr, rawAllocs[3].ptr, L, fs, 0, 3, magA.ptr, gA.ptr, gn, telA.ptr);
+        const t = telA.read();
+        const telemetry = { itdMs: t[0], ild1kDb: t[1], c50L: t[2], c50R: t[3], gain1kDb: t[4], binRes: fs / nFft, rt60Ms: t[5] };
+        const outerGreater = (t[6] + t[9]) >= (t[7] + t[8]);
         return { spectraList, telemetry, nFft, preparedFromPreset: Boolean(irParams), outerGreater, transfer };
       } finally {
         allocs.forEach((a) => awFree(ex, a));
-        awFree(ex, gA); awFree(ex, oA);
       }
     }
     case "lufs": {

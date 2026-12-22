@@ -2,7 +2,7 @@
 //!
 //! Chain per 128-frame quantum: up to 8 input slots -> 8x8 routing matrix
 //! (upstream ASH/E-APO modes: stereo upmix A/B, true 5.1/7.1 with C+SUB,
-//! 7.1 downmix; see js/28 computeUpmix71Routing) -> per-speaker dezippered
+//! 7.1 downmix; see js/upmix71.js computeUpmix71Routing) -> per-speaker dezippered
 //! gains + ring-buffer delays -> partitioned overlap-save convolution
 //! over real FFTs (rustfft/realfft) -> per-ear spectral sum (one inverse
 //! FFT per ear per stage) -> dezippered preamp. Engine variants: the

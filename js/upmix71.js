@@ -5,8 +5,8 @@
      * Stereo chain output is upmixed to virtual speakers (upstream ASH E-APO
      * defaults: L/R ∓30, C 0, sides ∓90, rears ∓135, all el 0), each convolved
      * with its ASH BRIR/HRTF pair and summed to ears. Runs in the custom WASM
-     * worklet (js/28a + vendor/upmix71/) with a WebAudio mirror fallback.
-     * While enabled the loaded BRIR wet path is bypassed (js/12 hooks).
+     * worklet (js/upmix71-worklet.js + vendor/upmix71/) with a WebAudio mirror fallback.
+     * While enabled the loaded BRIR wet path is bypassed (js/audio-engine.js hooks).
      * Matrix factors replicate upstream e_apo_config_creation.py (Method B
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
@@ -60,7 +60,7 @@
     // 0 FL, 1 FR, 2 C, 3 LFE, 4 SL, 5 SR, 6 RL, 7 RR (true51 WAV slots
     // 4/5 are BL/BR and route to RL/RR rows). Matrix is 8 speakers x 8 slots.
     const UPMIX71_MODES = ["2.0", "upmix71", "upmix51", "true51", "true71", "downmix71"];
-    let upmix71PostSpec = null; // { stages, apo } built by js/12 in surround mode
+    let upmix71PostSpec = null; // { stages, apo } built by js/audio-engine.js in surround mode
     let upmix71McBuffer = null; // decoded multichannel file buffer (Phase 5)
     let upmix71McSourceNode = null;
 
@@ -319,7 +319,7 @@
       return p;
     }
 
-    // Neighbor-direction blend for interpolation (js/29 capture): aligns the
+    // Neighbor-direction blend for interpolation (js/upmix71-synth.js capture): aligns the
     // neighbor pair's direct peak to the main pair's per ear (integer shift,
     // comb-free), blends w, then restores each ear's original energy. Used
     // only when the nearest *measured* SOFA direction is >=1.5 deg off the
@@ -944,7 +944,7 @@
 
     // Playback prep: FULL IR (upstream E-APO convolves the whole file; the
     // analyzer time-window is graph-only) resampled to ctx rate with the
-    // upstream Kaiser polyphase resampler (js/16 resampleSignalExactLenAsh,
+    // upstream Kaiser polyphase resampler (js/ash-toolset.js resampleSignalExactLenAsh,
     // scipy resample_poly ('kaiser',5.0) + exact-length fix). Capture forces
     // exportFs = ctx rate, so the common path is a plain copy.
     // Input: contiguous 16*tapsIn @ srcFs. Output: { floats: 16*taps, taps, key }.
@@ -980,7 +980,7 @@
       return { floats, taps, rate, key: `${keyBase}|${rate}|${profileKey}|fd${fdDb}|cd${cdDb}|dec${decorrelate ? 1 : 0}` };
     }
 
-    // Unified IR set for the stage: BRIR set (js/29) when source=brir and a
+    // Unified IR set for the stage: BRIR set (js/upmix71-synth.js) when source=brir and a
     // set is loaded, else anechoic HRIR pairs. Contiguous 16*taps @ ctx rate.
     async function ensureUpmix71IrSet(rate) {
       const cfg = state.upmix71;
@@ -1017,7 +1017,7 @@
     }
 
     // A restored/replaced BRIR set arrives asynchronously (boot restore,
-    // js/20 history restore, generation), independently of the usual
+    // js/undo-redo.js history restore, generation), independently of the usual
     // recalculateAll triggers: invalidate the cached spectra/IR and
     // redraw so the surround-DF graph curve appears reliably (it used to
     // stay missing after a page refresh until the next unrelated edit).
@@ -1034,6 +1034,41 @@
     // per ear with the active upmix matrix/gains under the SUM ear-summation
     // mode (power / coherent / ipsi), 1 kHz-normalized like the 4ch path.
     // ------------------------------------------------------------------
+    // Batch of 4 windowed paths -> log-grid spectra via the ash-core main
+    // instance (rustfft + SIMD, same mapping as the JS radix-2 path).
+    // Inputs are already auditory-windowed by the caller, so the core's
+    // "full" window mode is used (exact copy). Returns null to fall back.
+    let _upmix71SpectraScratch = null;
+    function upmix71WasmSpectra4(chs, fs, nFft, freqGridArr) {
+      const ex = (typeof ashMainCoreState !== "undefined") ? ashMainCoreState.ex : null;
+      if (!ex || typeof ex.analyze_spectra_windowed !== "function") return null;
+      const len = chs[0].length, gn = freqGridArr.length;
+      try {
+        let s = _upmix71SpectraScratch;
+        if (!s || s.ex !== ex) s = _upmix71SpectraScratch = { ex, inPtr: 0, inCap: 0, gridPtr: 0, gridCap: 0, outPtr: 0, outCap: 0 };
+        const needIn = 4 * len * 4, needGrid = gn * 8, needOut = 12 * gn * 4;
+        if (s.inCap < needIn) { if (s.inPtr) ex.free_bytes(s.inPtr, s.inCap); s.inPtr = ex.alloc_bytes(needIn); s.inCap = needIn; }
+        if (s.gridCap < needGrid) { if (s.gridPtr) ex.free_bytes(s.gridPtr, s.gridCap); s.gridPtr = ex.alloc_bytes(needGrid); s.gridCap = needGrid; }
+        if (s.outCap < needOut) { if (s.outPtr) ex.free_bytes(s.outPtr, s.outCap); s.outPtr = ex.alloc_bytes(needOut); s.outCap = needOut; }
+        for (let c = 0; c < 4; c++) new Float32Array(ex.memory.buffer, s.inPtr + c * len * 4, len).set(chs[c]);
+        new Float64Array(ex.memory.buffer, s.gridPtr, gn).set(freqGridArr);
+        ex.analyze_spectra_windowed(s.inPtr, s.inPtr + len * 4, s.inPtr + 2 * len * 4, s.inPtr + 3 * len * 4,
+          len, nFft, fs, s.gridPtr, gn, 0, s.outPtr);
+        const out = [];
+        for (let c = 0; c < 4; c++) {
+          const base = s.outPtr + c * 3 * gn * 4;
+          out.push({
+            re: Float64Array.from(new Float32Array(ex.memory.buffer, base, gn)),
+            im: Float64Array.from(new Float32Array(ex.memory.buffer, base + gn * 4, gn)),
+            magSq: Float64Array.from(new Float32Array(ex.memory.buffer, base + 2 * gn * 4, gn))
+          });
+        }
+        return out;
+      } catch (_) {
+        return null;
+      }
+    }
+
     function computeUpmix71PathSpectra() {
       const set = (typeof getUpmix71BrirSet === "function") ? getUpmix71BrirSet() : null;
       if (!set) return null;
@@ -1052,8 +1087,16 @@
       if (fdDb < -0.01) applyFrontDirectAttenuationSegs(wins, fs, fdDb);
       const cdDb = cfg.profile === "exact" ? 0 : (Number(cfg.centerDirectDb) || 0);
       if (cdDb < -0.01) applyCenterDirectAttenuationSegs(wins, fs, cdDb);
+      // 4 paths per ash-core call (rustfft + SIMD); JS radix-2 fallback
+      // per path when the main instance is unavailable.
       const spectra = [];
-      for (let p = 0; p < 16; p++) {
+      let p = 0;
+      for (; p + 4 <= 16; p += 4) {
+        const batch = upmix71WasmSpectra4([wins[p], wins[p + 1], wins[p + 2], wins[p + 3]], fs, nFft, freqGrid);
+        if (!batch) break;
+        spectra.push(...batch);
+      }
+      for (; p < 16; p++) {
         const re = new Float64Array(nFft), im = new Float64Array(nFft);
         re.set(wins[p]);
         computeRadix2FFT(re, im);
@@ -1204,10 +1247,10 @@
       return upmix71AggCache;
     }
 
-    // Graph BRIR contribution in surround mode (called from js/04): the
+    // Graph BRIR contribution in surround mode (called from js/calculation-engine.js): the
     // audio path is full-wet (BRIR path replaced, no dry parallel), so the
     // graph applies the DF aggregate at wet=1. Relocated post stages and
-    // the APO overlay are applied after this in js/04 (HpCF position).
+    // the APO overlay are applied after this in js/calculation-engine.js (HpCF position).
     function applyUpmix71SurroundToArrays(arrL, arrR) {
       const agg = computeUpmix71AggregateSpectra();
       if (!agg) return false;
@@ -1349,7 +1392,7 @@
     const upmix71WasmBytesPromises = {};
     let upmix71SimdOkCache = null;
     function upmix71WasmSimdOk() {
-      // Same probe briq uses (js/27): minimal module returning v128.const.
+      // Same probe briq uses (js/briq-worklet.js): minimal module returning v128.const.
       if (upmix71SimdOkCache !== null) return upmix71SimdOkCache;
       try {
         upmix71SimdOkCache = WebAssembly.validate(new Uint8Array([
@@ -1386,7 +1429,7 @@
 
     async function ensureUpmix71ProcessorModule(ctx) {
       if (upmix71ProcessorOkCtx === ctx) return;
-      const url = new URL(`js/28a-upmix71-worklet.js?v=${UPMIX71_ASSET_V}`, document.baseURI).href;
+      const url = new URL(`js/upmix71-worklet.js?v=${UPMIX71_ASSET_V}`, document.baseURI).href;
       await ctx.audioWorklet.addModule(url);
       upmix71ProcessorOkCtx = ctx;
     }
@@ -1423,7 +1466,7 @@
           const pdata = Float32Array.from(params);
           node.port.postMessage({ type: "setParams", data: pdata }, [pdata.buffer]);
           node.port.postMessage({ type: "loadIR" });
-          // Resolves when the processor confirms load_ir() ran (see js/28a).
+          // Resolves when the processor confirms load_ir() ran (see js/upmix71-worklet.js).
           return new Promise((resolve) => { stage._irWaiters.push(resolve); });
         },
         dispose() {
@@ -1524,7 +1567,7 @@
 
     // Build (if needed) + wire the stage for a restored `enabled` state.
     // After a page refresh / undo restore, persisted enabled=true reaches
-    // here without any toggle: js/12's rebuild only calls
+    // here without any toggle: js/audio-engine.js's rebuild only calls
     // syncUpmix71Wiring(), which is a no-op until a stage exists, so
     // playback stayed dry (no room effect). Retries are cheap no-ops once
     // wired; IR-not-prepared-yet failures are swallowed for the next retry
@@ -1559,7 +1602,7 @@
     }
 
     // ------------------------------------------------------------------
-    // Graph wiring (called from js/12 rebuild + toggles)
+    // Graph wiring (called from js/audio-engine.js rebuild + toggles)
     // ------------------------------------------------------------------
     function upmix71AppendSummary() {
       const backend = upmix71StageBackend();
@@ -1573,7 +1616,7 @@
     }
 
     // Post-correction chain (upstream HpCF position: AFTER the binaural
-    // sum). Built from js/12's splitSurroundPreset post stages + APO overlay
+    // sum). Built from js/audio-engine.js's splitSurroundPreset post stages + APO overlay
     // snapshot (upmix71PostSpec). WebAudio mirror-style builders.
     let upmix71PostChain = null, upmix71PostKey = null, upmix71WiredPost = undefined;
     function buildUpmix71PostChain(ctx, spec) {
@@ -2356,7 +2399,7 @@
           if (genLabel) genLabel.textContent = lastStatus;
         }, 150);
         try {
-          if (typeof generateUpmix71BrirSet !== "function") throw new Error("synthesis module (js/29) not loaded");
+          if (typeof generateUpmix71BrirSet !== "function") throw new Error("synthesis module (js/upmix71-synth.js) not loaded");
           upmix71SetStatus("Generating room BRIR set…");
           await generateUpmix71BrirSet((t) => { lastStatus = t; upmix71SetStatus(t); });
           upmix71IrCache = null;
@@ -2424,8 +2467,8 @@
       });
       syncUpmix71PanelFromState();
       // Status line follows ASH listener loads (no event exists for fetch
-      // completion). Also retries the BRIR-set restore: at boot, js/29's
-      // restore runs before js/20's async history restore sets brirSetMeta.
+      // completion). Also retries the BRIR-set restore: at boot, js/upmix71-synth.js's
+      // restore runs before js/undo-redo.js's async history restore sets brirSetMeta.
       setInterval(async () => {
         if (!document.getElementById("upmix71Panel")) return;
         if (document.hidden) return; // status/retry/reconciler work is pointless off-screen

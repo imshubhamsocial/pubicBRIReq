@@ -35,7 +35,7 @@ expanded). new128-scalar (no-SIMD fallback) = 2.4–5.6×. new512 vs old512 =
 | load_ir, 26424 taps | ~8.5 ms | ~13 ms ladder (per-stage FFT plans), ~8.5 ms 512 — one-time, not realtime |
 
 The binary grows ~50× (rustfft); only the selected variant is fetched
-(js/28 SIMD probe, briq-style). Memory is exact-sized per tap count instead
+(js/upmix71.js SIMD probe, briq-style). Memory is exact-sized per tap count instead
 of fixed 65536-tap statics.
 
 ## What changed

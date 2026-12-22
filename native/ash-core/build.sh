@@ -11,12 +11,23 @@ command -v cargo >/dev/null || { echo "cargo not found - install rustup first" >
 OUT="../../vendor/ash-core"
 mkdir -p "$OUT"
 
+# Post-process with Binaryen when available (smaller/faster; gated by the
+# tests/ash-core.mjs + ash-wasm.py suites). Scalar must NOT gain simd128.
+opt_wasm() {
+  # $1 = file, $2 = extra wasm-opt flags ("" for scalar)
+  if command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -O3 $2 -o "$1.tmp" "$1" && mv "$1.tmp" "$1"
+  fi
+}
+
 cargo build --release --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/ash_core.wasm "$OUT/ash-core.wasm"
+opt_wasm "$OUT/ash-core.wasm" "--enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 RUSTFLAGS="-C target-feature=+simd128" \
   cargo build --release --target wasm32-unknown-unknown --features wasm_simd
 cp target/wasm32-unknown-unknown/release/ash_core.wasm "$OUT/ash-core-simd.wasm"
+opt_wasm "$OUT/ash-core-simd.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 {
   echo "ash-core WASM core (ASH BRIR synthesis, spectra, LUFS, spectrum shaping, parametric EQ, analyzer smoothing; ABI 2)"

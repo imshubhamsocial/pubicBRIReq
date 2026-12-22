@@ -94,9 +94,9 @@
         const lfXover = parseFloat(document.getElementById("ashLfXoverSlider").value) || 0;
         const roomTarget = document.getElementById("ashRoomTargetSelect").value;
 
-        // Never overlap the background HRIR-grid build (js/28): both share
+        // Never overlap the background HRIR-grid build (js/upmix71.js): both share
         // the worker pool, whose session reset would corrupt the other
-        // (mirrors the js/29 surround-synth guard).
+        // (mirrors the js/upmix71-synth.js surround-synth guard).
         try { if (typeof upmix71GridBuildPromise !== "undefined" && upmix71GridBuildPromise) await upmix71GridBuildPromise; } catch (_) {}
 
         // ---- Start the worker session and EQ/LF prefetches up front so
@@ -557,7 +557,7 @@
           });
         }
 
-        // Opt-in multi-direction capture (js/29 surround set): each extra
+        // Opt-in multi-direction capture (js/upmix71-synth.js surround set): each extra
         // direction runs the identical per-pair chain as the true-stereo
         // channels above (LF division/stage, EQ convolution, legacy EQ,
         // post-grid zeroing, export scaling) at 0 dB pair gain. All shared
@@ -636,7 +636,7 @@
         try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedListenerSofa); } catch (_) {}
         try { if (typeof releaseSofaIr === "function") releaseSofaIr(ashState.loadedRoomIr?.sofa); } catch (_) {}
         // Room sectors reload on demand next synth; skipped for capture
-        // synths (js/29 reads sector count for its meta after capture).
+        // synths (js/upmix71-synth.js reads sector count for its meta after capture).
         try { if (typeof releaseRoomSectors === "function" && !captureDirs) releaseRoomSectors(ashState.loadedRoomIr); } catch (_) {}
       }
     }
@@ -739,7 +739,7 @@
     document.getElementById("ashSpaceCategorySelect").addEventListener("change", populateAshSpaceSelect);
     document.getElementById("ashSpaceSelect").addEventListener("change", fetchSelectedRoomFile);
     // Warm EQ-FIR/sub caches for the current selections while the user is
-    // still choosing settings (js/23 prefetchAshEqSub), so Generate does
+    // still choosing settings (js/ash-worker-pool.js prefetchAshEqSub), so Generate does
     // not stall on fetches with all workers idle at a stage barrier.
     ["ashRoomTargetSelect", "ashDriverEarSelect", "ashLoudnessSelect", "ashLfExtSelect", "ashHpRolloffCheck"].forEach((id) => {
       document.getElementById(id)?.addEventListener("change", () => { try { if (typeof prefetchAshEqSub === "function") prefetchAshEqSub(); } catch (_) {} });

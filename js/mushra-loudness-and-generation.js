@@ -106,7 +106,7 @@
         const arrBuf = await track.file.arrayBuffer();
         const decoded = await ctx.decodeAudioData(arrBuf);
         track.decodedBuffer = decoded;
-        // Single-decoded-buffer policy (mirrors js/13 track switching):
+        // Single-decoded-buffer policy (mirrors js/audio-controls.js track switching):
         // decoded PCM is large native memory; other tracks re-decode on use.
         audioEngine.tracks.forEach((t, i) => { if (i !== trackIdx) t.decodedBuffer = null; });
         return decoded;
@@ -119,7 +119,7 @@
     }
 
     async function renderPresetAndMeasureLufs(decodedBuffer, presetObj, brirOverride = null) {
-      // Primary: upstream WASM engine offline render (js/27), latency-aligned.
+      // Primary: upstream WASM engine offline render (js/briq-worklet.js), latency-aligned.
       // Any failure falls through to the WebAudio mirror branch below.
       if (typeof renderBriqOffline === "function") {
         let wkRendered = null;
@@ -363,7 +363,15 @@
               let c1k = 0;
               for (const s of shelves) c1k += evalFirstOrderIirMagDb(s, 1000.0, fs);
               const trimDb = Math.max(-36, Math.min(36, sl * Math.log2(1000.0 / pivot) - c1k));
-              for (let i = 0; i < N; i++) {
+              let tiltDone = false;
+              if (typeof evalTiltGridDbWasm === "function") {
+                const tiltDb = new Float64Array(N);
+                const coeffFlat = new Float64Array(shelves.length * 3);
+                shelves.forEach((s, i) => { coeffFlat[i * 3] = s.b0; coeffFlat[i * 3 + 1] = s.b1; coeffFlat[i * 3 + 2] = s.a1; });
+                tiltDone = evalTiltGridDbWasm(coeffFlat, trimDb, freqs, fs, tiltDb);
+                if (tiltDone) for (let i = 0; i < N; i++) { arrL[i] += tiltDb[i]; arrR[i] += tiltDb[i]; }
+              }
+              if (!tiltDone) for (let i = 0; i < N; i++) {
                 let db = trimDb;
                 for (const s of shelves) db += evalFirstOrderIirMagDb(s, freqs[i], fs);
                 arrL[i] += db; arrR[i] += db;
@@ -387,12 +395,10 @@
               const gVal = isNoGain ? 0 : (Number(p[`g${b}`]) || 0);
               if (!isNoGain && Math.abs(gVal) < 1e-6) continue;
               const c = computeBiquadCoeffs(t, p[`f${b}`] || 1000, gVal, p[`q${b}`] || 1.0, fs);
-              for (let i = 0; i < N; i++) {
-                const w = (2.0 * Math.PI * freqs[i]) / fs;
-                const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, Math.cos(w), Math.sin(w), Math.cos(2 * w), Math.sin(2 * w))));
-                if (applyL) arrL[i] += db;
-                if (applyR) arrR[i] += db;
-              }
+              accumulateBiquadDbGridFreqs(c, freqs, fs, [
+                ...(applyL ? [arrL] : []),
+                ...(applyR ? [arrR] : [])
+              ]);
             }
           }
         }

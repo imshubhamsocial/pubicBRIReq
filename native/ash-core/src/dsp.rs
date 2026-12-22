@@ -1,4 +1,4 @@
-//! SOS filtering (scipy sosfilt / sosfiltfilt ports, js/16), reflective
+//! SOS filtering (scipy sosfilt / sosfiltfilt ports, js/ash-toolset.js), reflective
 //! Gaussian smoothing, polyphase resampling, and WASM SIMD128 inner kernels
 //! (vectorized power-to-dB, complex multiply, sparse SOS filtfilt, max-abs).
 
@@ -19,7 +19,7 @@ pub fn round_half_even(x: f64) -> f64 {
     }
 }
 
-/// js/16 `ashRoomSectorIdx` (az in degrees, nSrc sectors).
+/// js/ash-toolset.js `ashRoomSectorIdx` (az in degrees, nSrc sectors).
 #[inline]
 pub fn room_sector_idx(az_deg: f32, n_src: usize) -> usize {
     let az = ((az_deg % 360.0) + 360.0) % 360.0;
@@ -74,7 +74,7 @@ pub fn circ_dist_deg(a: f32, b: f32) -> f32 {
     x.min(360.0 - x)
 }
 
-/// scipy sosfilt_zi steady state per section (js/16 formula).
+/// scipy sosfilt_zi steady state per section (js/ash-toolset.js formula).
 pub fn sos_zi_steady(sos: &[f64], x0: f64) -> Vec<(f64, f64)> {
     let nsec = sos.len() / 5;
     let mut zis = Vec::with_capacity(nsec);
@@ -151,7 +151,7 @@ fn sos_filter_backward_inplace(
     }
 }
 
-/// scipy sosfiltfilt (padtype 'even', padlen=min(20000,n-1)), js/16 port.
+/// scipy sosfiltfilt (padtype 'even', padlen=min(20000,n-1)), js/ash-toolset.js port.
 /// Runs backward pass in-place without reversing and stops at `padlen`.
 pub fn sos_filtfilt_inplace(buf: &mut [f32], sos: &[f64], scratch: &mut Vec<f32>) {
     let n = buf.len();
@@ -349,7 +349,7 @@ pub fn biquad_inplace(buf: &mut [f32], c: &[f64]) {
     }
 }
 
-/// DF2T SOS cascade over an f64 buffer (js/16 `sosFilterAsh` semantics).
+/// DF2T SOS cascade over an f64 buffer (js/ash-toolset.js `sosFilterAsh` semantics).
 pub fn sos_filter_f64_inplace(buf: &mut [f64], sos: &[f64]) {
     let nsec = sos.len() / 5;
     for si in 0..nsec {
@@ -378,7 +378,7 @@ pub fn legacy_eq_inplace(buf: &mut [f32], legacy: &[f64]) {
 }
 
 /// Build the reflected ('reflect' = edge-duplicated) extension of `data`
-/// with `radius` samples on each side (js/16 `gaussianReflectKernelExtAsh`).
+/// with `radius` samples on each side (js/ash-toolset.js `gaussianReflectKernelExtAsh`).
 pub fn gaussian_ext(data: &[f32], radius: usize, ext: &mut Vec<f32>) {
     let n = data.len();
     ext.resize(n + 2 * radius, 0.0);
@@ -434,7 +434,7 @@ pub fn gaussian_range(
     }
 }
 
-/// js/16 `resamplePolyAsh` inner loop, branch-free inner bounds.
+/// js/ash-toolset.js `resamplePolyAsh` inner loop, branch-free inner bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn resample_poly(
     x: &[f32],

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // ash-core WASM unit gates: kernel-level equivalence vs the JS reference
-// kernels (js/02,03,14,16 algorithms copied here as oracles), plus a
+// kernels (js/dsp-utilities.js,03,14,16 algorithms copied here as oracles), plus a
 // resident-session smoke test. Run: node tests/ash-core.mjs [--simd]
 // Gate: rel. RMS <= -80 dB (target -90) unless a case is exact by design.
 import { readFileSync } from "fs";
@@ -31,7 +31,7 @@ function allocOut(Type, n) {
 }
 const free = (a) => ex.free_bytes(a.ptr, a.bytes);
 
-// ---------- JS oracle kernels (copied algorithms from js/03, js/16, js/14) ----------
+// ---------- JS oracle kernels (copied algorithms from js/brir-fft-and-parsers.js, js/ash-toolset.js, js/mushra-loudness-and-generation.js) ----------
 function nextPowerOf2(n) { let p = 1; while (p < n) p <<= 1; return p; }
 function computeRadix2FFT(re, im) {
   const n = re.length; let j = 0;
@@ -486,7 +486,7 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
   bench("js gaussian n=32769 sigma145", 3, () => { gaussianSmoothRef(new Float64Array(32769).fill(0.1), 145); });
 }
 
-// ---------- spectrum shaping (js/16 ports) ----------
+// ---------- spectrum shaping (js/ash-toolset.js ports) ----------
 {
   const nB = 32769, dfNf = 65536, fsA = 44100;
   const mag = new Float64Array(nB);
@@ -610,7 +610,7 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
     refFlat.set(refA[0], 0); refFlat.set(refA[1], nfftA);
     check("align_sub_brir", gotA, refFlat, -80);
   }
-  // octave_smoothing (js/04 kernel) + bench
+  // octave_smoothing (js/calculation-engine.js kernel) + bench
   {
     const stepOct = Math.log2(Math.pow(1000, 1 / 1023));
     const arr = new Float64Array(1024);
@@ -692,7 +692,7 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
   for (let i = 0; i < nMeas; i++) { positions[i * 3] = rnd() * 360 - 180; positions[i * 3 + 1] = rnd() * 140 - 70; positions[i * 3 + 2] = 1; }
   const irFlat = new Float32Array(nMeas * 2 * irLen);
   for (let i = 0; i < irFlat.length; i++) irFlat[i] = rnd() * Math.exp(-(i % irLen) / 25);
-  // Non-identity LP: prep must filter ONLY for peak detection (js/22),
+  // Non-identity LP: prep must filter ONLY for peak detection (js/ash-worker.js),
   // stored grid cells stay unfiltered.
   const lpSections = [{ b0: 0.3, b1: 0.4, b2: 0.1, a1: -0.9, a2: 0.2 }];
   const identSos = new Float64Array([0.3, 0.4, 0.1, -0.9, 0.2]);
@@ -930,6 +930,381 @@ const sosFlat = new Float64Array(sosSections.flatMap(s => [s.b0, s.b1, s.b2, s.a
     console.log(`  sharded subset: ${uniq.length}/${nMeas} measurements retained`);
   }
   free(E);
+}
+
+// ---------- analyzer kernels (js/dsp-utilities.js evaluators, js/brir-fft-and-parsers.js prep/telemetry) ----------
+{
+  const GN = 1024, FS = 48000;
+  const freqGrid = new Float64Array(GN);
+  for (let i = 0; i < GN; i++) freqGrid[i] = 20.0 * Math.pow(1000.0, i / (GN - 1));
+  const jsRound = (x) => Math.floor(x + 0.5);
+  function evalBiquadMagSq(c, cosW, sinW, cos2W, sin2W) {
+    const numRe = c.b0 + c.b1 * cosW + c.b2 * cos2W;
+    const numIm = -(c.b1 * sinW + c.b2 * sin2W);
+    const denRe = 1.0 + c.a1 * cosW + c.a2 * cos2W;
+    const denIm = -(c.a1 * sinW + c.a2 * sin2W);
+    return (numRe * numRe + numIm * numIm) / Math.max(1e-30, denRe * denRe + denIm * denIm);
+  }
+  const INV_LN10 = 1.0 / Math.LN10;
+  const fastLog10 = (x) => Math.log(x) * INV_LN10;
+  // RBJ peaking coeffs (js/dsp-utilities.js computeBiquadCoeffs, pk branch)
+  function pkCoeffs(f0, gainDb, q) {
+    const w0 = (2 * Math.PI * f0) / FS, cosW0 = Math.cos(w0), alpha = Math.sin(w0) / (2 * q), A = Math.pow(10, gainDb / 40);
+    const b0 = 1 + alpha * A, b1 = -2 * cosW0, b2 = 1 - alpha * A, a0 = 1 + alpha / A, a1 = -2 * cosW0, a2 = 1 - alpha / A;
+    return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
+  }
+  const c5 = [0.83, -1.21, 0.44, -1.05, 0.31];
+  const cObj = { b0: c5[0], b1: c5[1], b2: c5[2], a1: c5[3], a2: c5[4] };
+  const trig = { cosW: new Float64Array(GN), sinW: new Float64Array(GN), cos2W: new Float64Array(GN), sin2W: new Float64Array(GN) };
+  for (let i = 0; i < GN; i++) { const w = (2 * Math.PI * freqGrid[i]) / FS; trig.cosW[i] = Math.cos(w); trig.sinW[i] = Math.sin(w); trig.cos2W[i] = Math.cos(2 * w); trig.sin2W[i] = Math.sin(2 * w); }
+  const refTrig = new Float64Array(GN);
+  for (let i = 0; i < GN; i++) refTrig[i] = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(cObj, trig.cosW[i], trig.sinW[i], trig.cos2W[i], trig.sin2W[i])));
+  if (typeof ex.eval_biquad_grid_db !== "function") { console.log("FAIL analyzer exports missing"); failures++; }
+  else {
+    const cA = allocWrite(Float64Array, Float64Array.from(c5));
+    const tA = [trig.cosW, trig.sinW, trig.cos2W, trig.sin2W].map((a) => allocWrite(Float64Array, a));
+    const oA = allocOut(Float64Array, GN);
+    ex.eval_biquad_grid_db(cA.ptr, tA[0].ptr, tA[1].ptr, tA[2].ptr, tA[3].ptr, GN, oA.ptr, 0);
+    check("eval_biquad_grid_db (trig)", oA.read().slice(), refTrig, -100);
+    // accumulate mode: preset out with refTrig, one more pass must double it
+    new Float64Array(ex.memory.buffer, oA.ptr, GN).set(refTrig);
+    ex.eval_biquad_grid_db(cA.ptr, tA[0].ptr, tA[1].ptr, tA[2].ptr, tA[3].ptr, GN, oA.ptr, 1);
+    check("eval_biquad_grid_db accumulate", oA.read().slice(), Float64Array.from(refTrig, (v) => v * 2), -100);
+    free(cA); tA.forEach(free); free(oA);
+    // freqs variant (js/peq-workbench.js pattern, Math.cos(2w) oracle)
+    const refF = new Float64Array(GN);
+    for (let i = 0; i < GN; i++) { const w = (2 * Math.PI * freqGrid[i]) / FS; refF[i] = 10.0 * Math.log10(Math.max(1e-30, evalBiquadMagSq(pkCoeffs(1000, 6, 1.4), Math.cos(w), Math.sin(w), Math.cos(2 * w), Math.sin(2 * w)))); }
+    const pk = pkCoeffs(1000, 6, 1.4);
+    const pkArr = allocWrite(Float64Array, Float64Array.from([pk.b0, pk.b1, pk.b2, pk.a1, pk.a2]));
+    const fA = allocWrite(Float64Array, freqGrid);
+    const o2 = allocOut(Float64Array, GN);
+    ex.eval_biquad_grid_db_freqs(pkArr.ptr, fA.ptr, FS, GN, o2.ptr, 0);
+    check("eval_biquad_grid_db_freqs", o2.read().slice(), refF, -100);
+    free(pkArr); free(fA); free(o2);
+    // tilt cascade (js/dsp-utilities.js evalTiltEqGridDb)
+    function firstOrderShelf(fc, gainDb) {
+      const G = Math.pow(10, gainDb / 20), ks = Math.tan((Math.PI * fc) / FS) * Math.sqrt(G), a0 = ks + 1;
+      return { b0: (ks + G) / a0, b1: (ks - G) / a0, a1: (ks - 1) / a0 };
+    }
+    function evalFirstDb(c, f) {
+      const w = (2 * Math.PI * f) / FS, cosW = Math.cos(w), sinW = Math.sin(w);
+      const numRe = c.b0 + c.b1 * cosW, numIm = -c.b1 * sinW, denRe = 1 + c.a1 * cosW, denIm = -c.a1 * sinW;
+      return 10.0 * Math.log10(Math.max(1e-30, (numRe * numRe + numIm * numIm) / Math.max(1e-30, denRe * denRe + denIm * denIm)));
+    }
+    const shelfFreqs = [28, 79, 224, 632, 1789, 5060, 14310];
+    const sl = 2.2, pivot = 800;
+    const shelves = shelfFreqs.map((fc) => firstOrderShelf(fc, Math.max(-24, Math.min(24, 1.5 * sl))));
+    let c1k = 0; for (const s of shelves) c1k += evalFirstDb(s, 1000);
+    const trimDb = Math.max(-36, Math.min(36, sl * Math.log2(1000 / pivot) - c1k));
+    const refTilt = new Float64Array(GN);
+    for (let i = 0; i < GN; i++) { let db = trimDb; for (const s of shelves) db += evalFirstDb(s, freqGrid[i]); refTilt[i] = db; }
+    const tCoeff = allocWrite(Float64Array, Float64Array.from(shelves.flatMap((s) => [s.b0, s.b1, s.a1])));
+    const fA2 = allocWrite(Float64Array, freqGrid);
+    const o3 = allocOut(Float64Array, GN);
+    ex.eval_tilt_grid_db(tCoeff.ptr, 7, fA2.ptr, FS, trimDb, GN, o3.ptr);
+    check("eval_tilt_grid_db", o3.read().slice(), refTilt, -100);
+    free(tCoeff); free(fA2); free(o3);
+    // crossfeed (js/dsp-utilities.js evalCrossfeedGridDb)
+    const lv = -7.8, lf = 634;
+    const xGain = Math.pow(10, lv / 20), K = Math.tan((Math.PI * lf) / FS), xb0 = K / (1 + K), xa1 = (K - 1) / (1 + K);
+    const refXf = new Float64Array(GN);
+    for (let i = 0; i < GN; i++) {
+      const w = (2 * Math.PI * freqGrid[i]) / FS, cosW = Math.cos(w), sinW = Math.sin(w);
+      const numSq = (xb0 + xb0 * cosW) ** 2 + (-xb0 * sinW) ** 2;
+      const denSq = Math.max(1e-30, (1 + xa1 * cosW) ** 2 + (-xa1 * sinW) ** 2);
+      refXf[i] = 10.0 * Math.log10(1.0 + xGain * xGain * (numSq / denSq));
+    }
+    const fA3 = allocWrite(Float64Array, freqGrid);
+    const o4 = allocOut(Float64Array, GN);
+    ex.eval_crossfeed_grid_db(xGain * xGain, xb0, xa1, fA3.ptr, FS, GN, o4.ptr);
+    check("eval_crossfeed_grid_db", o4.read().slice(), refXf, -100);
+    free(fA3); free(o4);
+  }
+  // ---- windowed spectra vs JS oracle (js/brir-fft-and-parsers.js) ----
+  function applyAuditoryWindowRef(samples, mode) {
+    const len = samples.length, out = new Float64Array(len);
+    if (mode === 0) { out.set(samples); return out; }
+    const cutoffSec = mode === 1 ? 0.020 : 0.050, fadeSec = mode === 1 ? 0.003 : 0.005;
+    const cutoff = Math.min(len, jsRound(cutoffSec * FS)), fade = Math.max(1, jsRound(fadeSec * FS)), fadeStart = Math.max(0, cutoff - fade);
+    for (let i = 0; i < cutoff; i++) { if (i < fadeStart) out[i] = samples[i]; else { const u = (i - fadeStart) / fade; out[i] = samples[i] * 0.5 * (1 + Math.cos(Math.PI * u)); } }
+    return out;
+  }
+  function mapToLogGridRef(re, im, nFft) {
+    const halfBins = nFft >> 1, binHz = FS / nFft;
+    const outRe = new Float64Array(GN), outIm = new Float64Array(GN), outMagSq = new Float64Array(GN);
+    for (let i = 0; i < GN; i++) {
+      const fC = freqGrid[i];
+      const fLo = i === 0 ? fC * 0.98 : Math.sqrt(freqGrid[i - 1] * fC);
+      const fHi = i === GN - 1 ? fC * 1.02 : Math.sqrt(fC * freqGrid[i + 1]);
+      const exactBin = fC / binHz, b0 = Math.floor(exactBin), b1 = Math.min(halfBins, b0 + 1), frac = exactBin - b0;
+      const cRe = re[b0] * (1 - frac) + re[b1] * frac, cIm = im[b0] * (1 - frac) + im[b1] * frac;
+      outRe[i] = cRe; outIm[i] = cIm;
+      const loBin = Math.max(1, Math.floor(fLo / binHz)), hiBin = Math.min(halfBins, Math.ceil(fHi / binHz));
+      if (hiBin <= loBin) outMagSq[i] = cRe * cRe + cIm * cIm;
+      else { let s = 0, cnt = 0; for (let b = loBin; b <= hiBin; b++) { s += re[b] * re[b] + im[b] * im[b]; cnt++; } outMagSq[i] = cnt > 0 ? s / cnt : cRe * cRe + cIm * cIm; }
+    }
+    return { re: outRe, im: outIm, magSq: outMagSq };
+  }
+  const specChLen = 8192, specNfft = 65536;
+  const specChs = [];
+  for (let c = 0; c < 4; c++) { const a = new Float32Array(specChLen); for (let i = 0; i < specChLen; i++) a[i] = rnd() * Math.exp(-i / 1500) * (0.2 + 0.15 * c); specChs.push(a); }
+  for (const mode of [0, 1, 2]) {
+    const refs = specChs.map((ch) => {
+      const win = applyAuditoryWindowRef(ch, mode);
+      const re = new Float64Array(specNfft), im = new Float64Array(specNfft);
+      re.set(win.subarray(0, Math.min(win.length, specNfft))); computeRadix2FFT(re, im);
+      return mapToLogGridRef(re, im, specNfft);
+    });
+    const refsFlat = [];
+    for (const c of [0, 1, 2, 3]) refsFlat.push(refs[c].re, refs[c].im, refs[c].magSq);
+    const gotFlat = new Float64Array(12 * GN);
+    if (typeof ex.analyze_spectra_windowed !== "function") { console.log("FAIL analyze_spectra_windowed missing"); failures++; break; }
+    {
+      const ptrs = specChs.map((ch) => allocWrite(Float32Array, ch));
+      const gA = allocWrite(Float64Array, freqGrid);
+      const oA = allocOut(Float32Array, 12 * GN);
+      ex.analyze_spectra_windowed(ptrs[0].ptr, ptrs[1].ptr, ptrs[2].ptr, ptrs[3].ptr, specChLen, specNfft, FS, gA.ptr, GN, mode, oA.ptr);
+      const raw = oA.read().slice();
+      let k = 0; for (const c of [0, 1, 2, 3]) for (const part of [0, 1, 2]) for (let i = 0; i < GN; i++) gotFlat[(c * 3 + part) * GN + i] = raw[k++];
+      // refsFlat order: per channel [re,im,magSq] blocks — same layout
+      ptrs.forEach(free); free(gA); free(oA);
+    }
+    const refAll = new Float64Array(12 * GN);
+    refsFlat.forEach((arr, bi) => refAll.set(arr, bi * GN));
+    check(`analyze_spectra_windowed mode=${mode}`, gotFlat, refAll, -80);
+  }
+  // ---- telemetry vs js/ash-worker.js ashWTelemetry oracle ----
+  {
+    const magSqAll = new Float32Array(4 * GN);
+    for (let c = 0; c < 4; c++) for (let i = 0; i < GN; i++) magSqAll[c * GN + i] = (1 / (1 + i * 0.01)) * (c + 1);
+    const telLen = 8192;
+    const telChs = specChs.map((ch) => { const a = new Float32Array(telLen); a.set(ch.subarray(0, Math.min(telLen, ch.length))); return a; });
+    // oracle
+    const findPeak = (arr) => { let m = 0, mi = 0; for (let i = 0; i < arr.length; i++) { const a = Math.abs(arr[i]); if (a > m) { m = a; mi = i; } } return mi; };
+    const calcC50 = (arr) => { const split = Math.min(arr.length, Math.round(0.05 * FS)); let ee = 0, el = 0; for (let i = 0; i < arr.length; i++) { const sq = arr[i] * arr[i]; if (i < split) ee += sq; else el += sq; } return el > 1e-24 ? 10 * Math.log10(Math.max(1e-24, ee) / el) : 40; };
+    const ll = telChs[0], rr = telChs[3];
+    let totE = 0; for (let i = 0; i < ll.length; i++) totE += ll[i] * ll[i];
+    let remE = totE, i5 = -1, i25 = -1;
+    for (let i = 0; i < ll.length; i++) { remE -= ll[i] * ll[i]; const db = 10 * Math.log10(Math.max(1e-30, remE) / Math.max(1e-30, totE)); if (i5 < 0 && db <= -5) i5 = i; if (i25 < 0 && db <= -25) { i25 = i; break; } }
+    const rt60Ref = i5 >= 0 && i25 > i5 ? ((i25 - i5) / FS) * 3 * 1000 : (telLen / FS) * 1000;
+    let eL = 0, eR = 0, cnt = 0;
+    for (let i = 0; i < GN; i++) if (freqGrid[i] >= 891 && freqGrid[i] <= 1122) { eL += magSqAll[i] + magSqAll[2 * GN + i]; eR += magSqAll[3 * GN + i] + magSqAll[GN + i]; cnt++; }
+    const refTel = [
+      ((findPeak(rr) - findPeak(ll)) / FS) * 1000,
+      10 * Math.log10(Math.max(1e-24, eR) / Math.max(1e-24, eL)),
+      calcC50(ll), calcC50(rr),
+      10 * Math.log10(Math.max(1e-24, (eL + eR) / Math.max(1, 2 * cnt))),
+      rt60Ref,
+      ...telChs.map((ch) => { let e = 0; for (let i = 0; i < ch.length; i++) e += ch[i] * ch[i]; return e; }),
+    ];
+    const ptrs = telChs.map((ch) => allocWrite(Float32Array, ch));
+    const mA = allocWrite(Float32Array, magSqAll);
+    const gA = allocWrite(Float64Array, freqGrid);
+    const oA = allocOut(Float64Array, 10);
+    ex.brir_telemetry(ptrs[0].ptr, ptrs[1].ptr, ptrs[2].ptr, ptrs[3].ptr, telLen, FS, 0, 3, mA.ptr, gA.ptr, GN, oA.ptr);
+    const gotTel = oA.read().slice();
+    ptrs.forEach(free); free(mA); free(gA); free(oA);
+    check("brir_telemetry", gotTel, refTel, -100);
+  }
+  // ---- prepare_ir vs js/brir-fft-and-parsers.js prepareBrirEffeTune oracle ----
+  {
+    function frameEnergiesRef(chans, gains = null) {
+      const e = new Float64Array(chans[0].length);
+      for (let ci = 0; ci < chans.length; ci++) { const g = gains ? gains[ci] : 1, ch = chans[ci]; for (let f = 0; f < ch.length; f++) { const s = ch[f] * g; e[f] += s * s; } }
+      return e;
+    }
+    function detectRef(fe) {
+      let leading = 0; while (leading < fe.length && fe[leading] <= 1e-20) leading++;
+      if (leading === fe.length) return { onsetFrame: 0, leadingSilenceFrames: 0 };
+      const wf = Math.max(8, Math.round(FS * 0.001));
+      const we = new Float64Array(fe.length); let run = 0, peak = 0;
+      for (let f = 0; f < fe.length; f++) { run += fe[f]; if (f >= wf) run -= fe[f - wf]; we[f] = run; if (run > peak) peak = run; }
+      const thr = peak * 0.01; let onset = leading;
+      while (onset < we.length && we[onset] < thr) onset++;
+      if (onset === we.length) onset = leading;
+      return { onsetFrame: onset, leadingSilenceFrames: leading };
+    }
+    const chanEnergiesRef = (chans) => chans.map((ch) => { let e = 0; for (let i = 0; i < ch.length; i++) e += ch[i] * ch[i]; return e; });
+    function normGainsRef(energies, trueStereo) {
+      if (trueStereo) { let t = 0; for (const e of energies) t += e; const g = t > 0 ? Math.sqrt(energies.length / t) : 1; return new Float64Array(energies.length).fill(g); }
+      return Float64Array.from(energies, (e) => (e > 0 ? 1 / Math.sqrt(e) : 1));
+    }
+    function rt60Ref(chans, gains = null) {
+      const energies = frameEnergiesRef(chans, gains);
+      const acc = new Float64Array(energies.length); let total = 0;
+      for (let f = energies.length - 1; f >= 0; f--) { total += energies[f]; acc[f] = total; }
+      if (!(total > 0)) return null;
+      let count = 0, sT = 0, sDb = 0, sTDb = 0, sT2 = 0;
+      for (let f = 0; f < acc.length; f++) { const db = 10 * Math.log10(acc[f] / total); if (db > -5 || db < -35) continue; const t = f / FS; count++; sT += t; sDb += db; sTDb += t * db; sT2 += t * t; }
+      const den = count * sT2 - sT * sT;
+      if (count < 8 || den === 0) return null;
+      const slope = (count * sTDb - sT * sDb) / den;
+      return slope < 0 ? -60 / slope : null;
+    }
+    const decayShapeRef = (frames, dt, rt60) => { if (dt === 100 || !(rt60 > 0)) return null; const extraSlope = (-60 / rt60) * (100 / dt - 1); const endDb = extraSlope * (frames - 1) / FS; return { extraSlope, offsetDb: endDb > 0 ? endDb : 0 }; };
+    const decayGainRef = (shape, f) => shape ? Math.pow(10, (shape.extraSlope * f / FS - shape.offsetDb) / 20) : 1;
+    const fadeOutRef = (i, n) => { const ph = n === 1 ? 1 : i / (n - 1); return 0.5 + 0.5 * Math.cos(Math.PI * ph); };
+    function prepareRef(mappedChs, dc, co, dt, tr) {
+      const fullFrames = mappedChs[0].length, maxFrames = fullFrames, trueStereo = mappedChs.length === 4;
+      const detected = detectRef(frameEnergiesRef(mappedChs));
+      const leading = detected.leadingSilenceFrames;
+      let startFrame = leading;
+      if (dc) { const afterCut = detected.onsetFrame + Math.round((co * FS) / 1000) + 1; if (afterCut > startFrame) startFrame = afterCut; }
+      if (startFrame >= fullFrames) startFrame = fullFrames - 1;
+      let reference = null;
+      if (dc) {
+        const refChs = mappedChs.map((c) => c.subarray(leading));
+        const initialGains = normGainsRef(chanEnergiesRef(refChs), trueStereo);
+        const rt60 = rt60Ref(refChs, initialGains);
+        let outReq = Math.round((refChs[0].length * tr) / 100);
+        if (outReq < 1) outReq = 1; if (outReq > maxFrames) outReq = maxFrames;
+        const shape = decayShapeRef(refChs[0].length, dt, rt60);
+        const truncated = outReq < refChs[0].length;
+        const fadeFrames = truncated ? Math.min(2048, outReq) : 0;
+        const fadeStart = outReq - fadeFrames;
+        const energies = new Float64Array(refChs.length);
+        for (let f = 0; f < outReq; f++) {
+          const dg = decayGainRef(shape, f);
+          let fg = 1; if (truncated && f >= fadeStart) fg = fadeOutRef(f - fadeStart, fadeFrames);
+          for (let ci = 0; ci < refChs.length; ci++) { const s = refChs[ci][f] * initialGains[ci] * dg * fg; energies[ci] += s * s; }
+        }
+        reference = { initialGains, finalGains: normGainsRef(Array.from(energies), trueStereo), shape };
+      }
+      let channels = mappedChs.map((c) => Float64Array.from(c.subarray(startFrame)));
+      if (dc) {
+        const fadeFrames = Math.min(64, channels[0].length);
+        for (let f = 0; f < fadeFrames; f++) { const ph = fadeFrames === 1 ? 1 : f / (fadeFrames - 1); const g = 0.5 - 0.5 * Math.cos(Math.PI * ph); for (const ch of channels) ch[f] *= g; }
+      }
+      const initialGains = reference ? reference.initialGains : normGainsRef(chanEnergiesRef(channels), trueStereo);
+      channels.forEach((ch, i) => { const g = initialGains[i]; if (g !== 1) for (let f = 0; f < ch.length; f++) ch[f] *= g; });
+      const shape = reference ? reference.shape : decayShapeRef(channels[0].length, dt, rt60Ref(channels));
+      const decayOffset = reference ? startFrame - leading : 0;
+      if (shape) for (let f = 0; f < channels[0].length; f++) { const g = decayGainRef(shape, f + decayOffset); for (const ch of channels) ch[f] *= g; }
+      let outputFrames = Math.round((channels[0].length * tr) / 100);
+      if (outputFrames < 1) outputFrames = 1; if (outputFrames > maxFrames) outputFrames = maxFrames;
+      const truncated2 = outputFrames < channels[0].length;
+      if (truncated2) {
+        channels = channels.map((c) => c.slice(0, outputFrames));
+        const fadeFrames = Math.min(2048, channels[0].length);
+        const fadeStart = channels[0].length - fadeFrames;
+        for (let idx = 0; idx < fadeFrames; idx++) { const g = fadeOutRef(idx, fadeFrames); for (const ch of channels) ch[fadeStart + idx] *= g; }
+      }
+      const finalGains = reference ? reference.finalGains : normGainsRef(chanEnergiesRef(channels), trueStereo);
+      channels.forEach((ch, i) => { const g = finalGains[i]; if (g !== 1) for (let f = 0; f < ch.length; f++) ch[f] *= g; });
+      return { channels, leading, startFrame, initialGains, finalGains };
+    }
+    const prepLen = 8192;
+    const mkCh = (delay, amp, decayN) => { const a = new Float32Array(prepLen); for (let i = delay; i < prepLen; i++) a[i] = rnd() * Math.exp(-(i - delay) / decayN) * amp * Math.exp(-i / 4000); return a; };
+    const prepCases = [
+      { nch: 4, dc: 0, co: 0, dt: 100, tr: 100, name: "default" },
+      { nch: 4, dc: 1, co: 5, dt: 60, tr: 80, name: "dc+decay+trim" },
+      { nch: 4, dc: 1, co: -2, dt: 100, tr: 70, name: "dc+trim" },
+      { nch: 4, dc: 0, co: 0, dt: 50, tr: 100, name: "decay-only" },
+      { nch: 2, dc: 1, co: 3, dt: 80, tr: 90, name: "2ch dc" },
+    ];
+    for (const pc of prepCases) {
+      const chs32 = [];
+      for (let c = 0; c < pc.nch; c++) chs32.push(mkCh(120 + c * 17, 0.3 - c * 0.04, 900 + c * 300));
+      const flat = new Float32Array(pc.nch * prepLen);
+      chs32.forEach((ch, c) => flat.set(ch, c * prepLen));
+      const ref = prepareRef(chs32.map((ch) => Float64Array.from(ch)), !!pc.dc, pc.co, pc.dt, pc.tr);
+      const refFlat = new Float64Array(pc.nch * ref.channels[0].length);
+      ref.channels.forEach((ch, c) => refFlat.set(ch, c * ref.channels[0].length));
+      if (typeof ex.prepare_ir !== "function") { console.log("FAIL prepare_ir missing"); failures++; break; }
+      const inA = allocWrite(Float32Array, flat);
+      const outA = allocOut(Float32Array, pc.nch * prepLen);
+      const metaA = allocOut(Float64Array, 2 + 2 * pc.nch);
+      const gotFrames = ex.prepare_ir(inA.ptr, pc.nch, prepLen, FS, pc.dc, pc.co, pc.dt, pc.tr, outA.ptr, metaA.ptr);
+      const meta = metaA.read().slice();
+      const gotCh = [];
+      for (let c = 0; c < pc.nch; c++) gotCh.push(outA.read(Float32Array, pc.nch * prepLen).subarray(c * gotFrames, (c + 1) * gotFrames));
+      const gotFlat = new Float64Array(pc.nch * gotFrames);
+      gotCh.forEach((ch, c) => gotFlat.set(ch, c * gotFrames));
+      free(inA); free(outA); free(metaA);
+      const metaOk = gotFrames === ref.channels[0].length && meta[0] === ref.leading && meta[1] === ref.startFrame;
+      const gainsOk = [...ref.initialGains].every((g, i) => Math.abs(meta[2 + i] - g) <= 1e-9 * Math.max(1, Math.abs(g)))
+        && [...ref.finalGains].every((g, i) => Math.abs(meta[2 + pc.nch + i] - g) <= 1e-9 * Math.max(1, Math.abs(g)));
+      console.log(`${metaOk && gainsOk ? "PASS" : "FAIL"} prepare_ir ${pc.name} meta (frames ${gotFrames}/${ref.channels[0].length}, leading ${meta[0]}/${ref.leading}, start ${meta[1]}/${ref.startFrame}, gainsOk=${gainsOk})`);
+      if (!metaOk || !gainsOk) failures++;
+      check(`prepare_ir ${pc.name}`, gotFlat, refFlat, -80);
+    }
+  }
+}
+
+// ---------- filter designs (js/ash-toolset Kaiser/Butterworth, BS.1770) ----------
+{
+  function besselI0Ref(x) { let sum = 1, term = 1; const x24 = (x * x) / 4; for (let k = 1; k < 60; k++) { term *= x24 / (k * k); sum += term; if (term < sum * 1e-16) break; } return sum; }
+  function firwinRef(numTaps, cutoff, beta) {
+    const alpha = (numTaps - 1) / 2, i0b = besselI0Ref(beta), h = new Float64Array(numTaps);
+    let sum = 0;
+    for (let i = 0; i < numTaps; i++) {
+      const arg = (2 * i) / (numTaps - 1) - 1;
+      const win = besselI0Ref(beta * Math.sqrt(Math.max(0, 1 - arg * arg))) / i0b;
+      const u = cutoff * (i - alpha);
+      const sinc = Math.abs(u) < 1e-15 ? 1 : Math.sin(Math.PI * u) / (Math.PI * u);
+      h[i] = cutoff * sinc * win; sum += h[i];
+    }
+    if (sum !== 0) for (let i = 0; i < numTaps; i++) h[i] /= sum;
+    return h;
+  }
+  function butterworthRef(cutoff, fs, order, bType) {
+    const N = Math.max(1, Math.round(order)), isLp = bType !== "hp";
+    const Wa = 2.0 * fs * Math.tan((Math.PI * cutoff) / fs);
+    const sections = [];
+    const bilinearPole = (pre, pim) => { const nr = 2 * fs + pre, ni = pim, dr = 2 * fs - pre, di = -pim, dd = dr * dr + di * di; return { re: (nr * dr + ni * di) / dd, im: (ni * dr - nr * di) / dd }; };
+    const nPairs = Math.floor(N / 2);
+    for (let k = 1; k <= nPairs; k++) {
+      const ang = Math.PI / 2 + ((2 * k - 1) * Math.PI) / (2 * N);
+      const z = bilinearPole(Wa * Math.cos(ang), Wa * Math.sin(ang));
+      sections.push(isLp ? { b0: 1, b1: 2, b2: 1, a1: -2 * z.re, a2: z.re * z.re + z.im * z.im } : { b0: 1, b1: -2, b2: 1, a1: -2 * z.re, a2: z.re * z.re + z.im * z.im });
+    }
+    if (N % 2 === 1) {
+      const zr = (2 * fs - Wa) / (2 * fs + Wa);
+      sections.push(isLp ? { b0: 1, b1: 1, b2: 0, a1: -zr, a2: 0 } : { b0: 1, b1: -1, b2: 0, a1: -zr, a2: 0 });
+    }
+    const z0inv = isLp ? 1.0 : -1.0;
+    let total = 1.0;
+    for (const s of sections) { const bVal = s.b0 + s.b1 * z0inv + s.b2 * z0inv * z0inv, aVal = 1 + s.a1 * z0inv + s.a2 * z0inv * z0inv; total *= bVal / aVal; }
+    if (total !== 0 && isFinite(total) && sections.length) { const g = 1 / total; sections[0].b0 *= g; sections[0].b1 *= g; sections[0].b2 *= g; }
+    return sections;
+  }
+  function bs1770Ref(fs) {
+    const f0_1 = 1681.974450955533, G_1 = 3.999843853973347, Q_1 = 0.7071752369554196;
+    const K1 = Math.tan((Math.PI * f0_1) / fs), Vh = Math.pow(10.0, G_1 / 20.0), Vb = Math.pow(Vh, 0.4996667741545416);
+    const a0_1 = 1.0 + K1 / Q_1 + K1 * K1;
+    const s1 = { b0: (Vh + (Vb * K1) / Q_1 + K1 * K1) / a0_1, b1: (2.0 * (K1 * K1 - Vh)) / a0_1, b2: (Vh - (Vb * K1) / Q_1 + K1 * K1) / a0_1, a1: (2.0 * (K1 * K1 - 1.0)) / a0_1, a2: (1.0 - K1 / Q_1 + K1 * K1) / a0_1 };
+    const f0_2 = 38.13547087602444, Q_2 = 0.5003270373238773;
+    const K2 = Math.tan((Math.PI * f0_2) / fs), a0_2 = 1.0 + K2 / Q_2 + K2 * K2;
+    const s2 = { b0: 1.0 / a0_2, b1: -2.0 / a0_2, b2: 1.0 / a0_2, a1: (2.0 * (K2 * K2 - 1.0)) / a0_2, a2: (1.0 - K2 / Q_2 + K2 * K2) / a0_2 };
+    return [s1.b0, s1.b1, s1.b2, s1.a1, s1.a2, s2.b0, s2.b1, s2.b2, s2.a1, s2.a2];
+  }
+  if (typeof ex.kaiser_lowpass !== "function") { console.log("FAIL design exports missing"); failures++; }
+  else {
+    for (const [nTaps, cutoff, beta] of [[961, 1 / 48, 5.0], [21, 0.1, 5.0], [129, 1 / 6, 8.6]]) {
+      const ref = firwinRef(nTaps, cutoff, beta);
+      const oA = allocOut(Float64Array, nTaps);
+      const gotN = ex.kaiser_lowpass(nTaps, cutoff, beta, oA.ptr);
+      const got = oA.read().slice(); free(oA);
+      if (gotN !== nTaps) { console.log(`FAIL kaiser_lowpass n=${gotN}`); failures++; }
+      check(`kaiser_lowpass n=${nTaps} beta=${beta}`, got, ref, -100);
+    }
+    for (const [cutoff, fsx, order, ty] of [[10000, 44100, 8, "lp"], [120, 48000, 9, "hp"], [4000, 48000, 4, "lp"], [800, 44100, 1, "hp"], [2000, 48000, 7, "hp"]]) {
+      const refSecs = butterworthRef(cutoff, fsx, order, ty);
+      const maxSec = Math.ceil(order / 2) + 1;
+      const oA = allocOut(Float64Array, maxSec * 5);
+      const gotN = ex.butterworth_sos(cutoff, fsx, order, ty === "hp" ? 1 : 0, oA.ptr);
+      const raw = oA.read().slice(0, gotN * 5); free(oA);
+      const refFlat = refSecs.flatMap((s) => [s.b0, s.b1, s.b2, s.a1, s.a2]);
+      if (gotN !== refSecs.length) { console.log(`FAIL butterworth_sos ${ty} order=${order} nsec ${gotN}/${refSecs.length}`); failures++; }
+      check(`butterworth_sos ${ty} o=${order} fc=${cutoff}`, raw, refFlat, -100);
+    }
+    for (const fsx of [44100, 48000, 96000]) {
+      const oA = allocOut(Float64Array, 10);
+      ex.bs1770_coeffs(fsx, oA.ptr);
+      const got = oA.read().slice(); free(oA);
+      check(`bs1770_coeffs fs=${fsx}`, got, bs1770Ref(fsx), -100);
+    }
+  }
 }
 
 console.log(failures ? `\n${failures} FAILURE(S)` : "\nall ash-core gates passed");

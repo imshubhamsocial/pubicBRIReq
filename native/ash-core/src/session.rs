@@ -425,7 +425,7 @@ impl Session {
             .or_insert_with(|| ConvPlan::build(cache, eq_fir, plan_n))
     }
 
-    /// Full reset + SOFA upload (js/22 `initSofa`).
+    /// Full reset + SOFA upload (js/ash-worker.js `initSofa`).
     #[allow(clippy::too_many_arguments)]
     pub fn sofa_init(
         &mut self,
@@ -618,7 +618,7 @@ impl Session {
         (chans, prep_target as i32 - earliest as i32)
     }
 
-    /// js/22 `buildRows`: zero-alloc fast path for 44.1k SOFAs/NPYs, memoized
+    /// js/ash-worker.js `buildRows`: zero-alloc fast path for 44.1k SOFAs/NPYs, memoized
     /// resampled cache for non-44.1k SOFAs.
     pub fn build_rows(&mut self, eis: &[i32], nearest_out: &mut [i32]) {
         let full = ELEVS * AZIMS * 2 * HRIR;
@@ -745,7 +745,7 @@ impl Session {
         }
     }
 
-    /// js/22 `dfEqRows`: per-elevation dB-mean magnitude (256->65536 pruned rFFT
+    /// js/ash-worker.js `dfEqRows`: per-elevation dB-mean magnitude (256->65536 pruned rFFT
     /// + vectorized SIMD128 `pow_to_db`).
     pub fn df_eq_rows(&mut self, eis: &[i32], out: &mut [f32]) {
         let mut cache = std::mem::take(&mut self.fft_cache);
@@ -772,7 +772,7 @@ impl Session {
         self.fft_cache = cache;
     }
 
-    /// js/22 `applyFir256`: planned FFT convolution per cell, keep first 256.
+    /// js/ash-worker.js `applyFir256`: planned FFT convolution per cell, keep first 256.
     pub fn apply_fir256(&mut self, fir: &[f32], eis: &[i32]) {
         let mut cache = std::mem::take(&mut self.fft_cache);
         let plan_n = next_pow2(HRIR + fir.len() - 1);
@@ -1148,7 +1148,7 @@ impl Session {
         self.sos_scratch = scratch;
     }
 
-    /// js/22 `dfCalib`: per-elevation fused raw-BrIr + LF + rFFT dB means.
+    /// js/ash-worker.js `dfCalib`: per-elevation fused raw-BrIr + LF + rFFT dB means.
     pub fn df_calib(&mut self, eis: &[i32], out: &mut [f32]) {
         let mut tile = vec![0f32; DF_HALF];
         let inv_cnt = 1.0f32 / (AZIMS * 2) as f32;
@@ -1161,7 +1161,7 @@ impl Session {
         }
     }
 
-    /// js/16 `subBrirAlignAsh` (optimized single-pass chunk min/max over both
+    /// js/ash-toolset.js `subBrirAlignAsh` (optimized single-pass chunk min/max over both
     /// polarities without redundant overlap evaluation or inner `rem_euclid`).
     pub fn align_sub_brir(
         &mut self,
@@ -1566,7 +1566,7 @@ impl Session {
         peak
     }
 
-    /// js/22 `postPeakBatch`: data layout per item `[az_deg, L(256), R(256)]`.
+    /// js/ash-worker.js `postPeakBatch`: data layout per item `[az_deg, L(256), R(256)]`.
     pub fn post_peak_items(&mut self, data: &[f32], n_items: usize) -> f32 {
         self.ensure_room_eq();
         let stride = 1 + 2 * HRIR;
@@ -1710,7 +1710,7 @@ impl Session {
         peak
     }
 
-    /// Capture pairs (js/17 captureDirs loop, worker-resident) using linearity decomposition.
+    /// Capture pairs (js/ash-synthesis.js captureDirs loop, worker-resident) using linearity decomposition.
     pub fn compute_pairs(
         &mut self,
         meta: &[f32],

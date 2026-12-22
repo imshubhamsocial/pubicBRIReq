@@ -2,7 +2,7 @@
 """Worklet-engine equivalence harness.
 
 Renders the factory preset + reference BRIR through both realtime engines
-(js/12 WebAudio mirror branch and the js/27 briq WASM worklet) in
+(js/audio-engine.js WebAudio mirror branch and the js/briq-worklet.js briq WASM worklet) in
 OfflineAudioContexts and null-compares them (worklet output shifted by its
 reported latency). PASS requires RMS residual <= --max-residual-db-rel
 (default -80 dB) and max abs diff <= --max-abs-diff (default 1e-6).
@@ -34,7 +34,7 @@ async () => {
   const rendA = await offA.startRendering();
   const A = [rendA.getChannelData(0), rendA.getChannelData(1)];
 
-  // B: upstream WASM worklet via the app integration (js/27)
+  // B: upstream WASM worklet via the app integration (js/briq-worklet.js)
   const offB = new OfflineAudioContext(2, len, fs);
   const t0 = performance.now();
   const branchB = await tryBuildWorkletBranch(offB, null);
@@ -106,7 +106,7 @@ async (brirName) => {
 }
 """
 
-# MUSHRA stimulus render (js/14 renderPresetAndMeasureLufs, worklet path)
+# MUSHRA stimulus render (js/mushra-loudness-and-generation.js renderPresetAndMeasureLufs, worklet path)
 # vs the same render forced through the mirror branch: residual + LUFS drift.
 MUSHRA_JS = r"""
 async () => {

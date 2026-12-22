@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Virtual-7.1 upmix gates (experimental, js/28):
+"""Virtual-7.1 upmix gates (experimental, js/upmix71.js):
   1. WASM worklet stage vs WebAudio mirror stage offline-equivalence
      (RMS residual must be <= -80 dB rel, settled-parameter renders).
   2. UI smoke: enable with synthetic test HRTFs -> stage wired, BRIR bypass
@@ -130,7 +130,7 @@ async () => {
 
 ORACLE_JS = r"""
 async () => {
-  // E-APO semantics oracle: direct time-domain convolution of the js/28
+  // E-APO semantics oracle: direct time-domain convolution of the js/upmix71.js
   // routing (window.__upmix71.routingInfo) vs mirror + WASM stage renders.
   const fs = 48000, len = 4096, TAPS = 256;
   const floats = new Float32Array(16 * TAPS);

@@ -11,13 +11,24 @@ command -v cargo >/dev/null || { echo "cargo not found - install rustup first" >
 OUT="../../vendor/briq"
 mkdir -p "$OUT"
 
+# Post-process with Binaryen when available (smaller/faster; gated by the
+# tests/ suites). Scalar must NOT gain simd128.
+opt_wasm() {
+  # $1 = file, $2 = extra wasm-opt flags ("" for scalar)
+  if command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -O3 $2 -o "$1.tmp" "$1" && mv "$1.tmp" "$1"
+  fi
+}
+
 STACK="-C link-arg=-zstack-size=262144"
 RUSTFLAGS="$STACK" cargo build --release --target wasm32-unknown-unknown
 cp target/wasm32-unknown-unknown/release/briq.wasm "$OUT/briq.wasm"
+opt_wasm "$OUT/briq.wasm" "--enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 RUSTFLAGS="-C target-feature=+simd128 $STACK" \
   cargo build --release --target wasm32-unknown-unknown --features wasm_simd
 cp target/wasm32-unknown-unknown/release/briq.wasm "$OUT/briq-simd.wasm"
+opt_wasm "$OUT/briq-simd.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 {
   echo "briq WASM DSP core (BRIR convolution, PEQ, tilt, crossfeed, blend, balance, volume, matrix, delays)"

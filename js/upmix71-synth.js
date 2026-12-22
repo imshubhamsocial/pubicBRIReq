@@ -4,8 +4,8 @@
      * ============================================================================
      * Generates the 16-path (8 virtual speakers x 2 ears) room BRIR set by
      * capturing speaker pairs from the existing upstream-1:1 synthesiser
-     * (js/17 synthesizeAsh4chBrir) — the same combo pattern MUSHRA uses
-     * (js/14 synthesizeAshComboBrir). No DSP is duplicated: DF calibration,
+     * (js/ash-synthesis.js synthesizeAsh4chBrir) — the same combo pattern MUSHRA uses
+     * (js/mushra-loudness-and-generation.js synthesizeAshComboBrir). No DSP is duplicated: DF calibration,
      * room/sector/SOFA handling, EQ chain, crop and export scaling are
      * literally the 4ch path's, and speaker-independent stages (DF grid,
      * max_amp, crop) make the four captures mutually coherent. Deviation:
@@ -25,7 +25,7 @@
 
     // Idle-memory lifecycle: the set is persisted to IDB at generation
     // (persistUpmix71BrirSet), so the resident floats can be dropped while
-    // surround is off and restored on intent (js/28 enable path).
+    // surround is off and restored on intent (js/upmix71.js enable path).
     function releaseUpmix71BrirSetData() {
       upmix71BrirSetData = null;
     }
@@ -85,7 +85,7 @@
 
     let upmix71RestorePromise = null;
     function restoreUpmix71BrirSet() {
-      // Guarded: boot restore races js/20 undo-history restore (which is what
+      // Guarded: boot restore races js/undo-redo.js undo-history restore (which is what
       // populates brirSetMeta), so callers may retry; one flight at a time.
       if (upmix71RestorePromise) return upmix71RestorePromise;
       const flight = (async () => {
@@ -116,7 +116,7 @@
 
     async function generateUpmix71BrirSet(onStatus = null) {
       const cfg = state.upmix71;
-      // Single-pass capture (js/17 opts.captureDirs): grid/DF/EQ/crop/peak
+      // Single-pass capture (js/ash-synthesis.js opts.captureDirs): grid/DF/EQ/crop/peak
       // run once; all 7 directions are captured from that shared pipeline.
       const dirOf = (id) => ({
         azimDeg: Math.round(upmix71SignedToAshAzimuth(cfg.channels[id].azimuthDeg) / 5) * 5 % 360,
@@ -125,7 +125,7 @@
       const captureDirs = ["FL", "FR", "C", "SL", "SR", "RL", "RR"].map(dirOf);
       // Direction interpolation plan: if the nearest *measured* SOFA direction
       // is >=1.5 deg off a requested grid direction, also capture the grid
-      // neighbor on the other side and blend (js/28 blendNeighborPair).
+      // neighbor on the other side and blend (js/upmix71.js blendNeighborPair).
       // Exact measured directions (common) plan w=0 and capture is unchanged.
       const interpPlan = captureDirs.map((d, i) => {
         const plan = { idx: i, w: 0, offsetDeg: 0, neighborAzimDeg: d.azimDeg };
@@ -185,7 +185,7 @@
           rateSel.value = String(ctxRate);
         }
         if (onStatus) onStatus("Synthesizing 7-speaker BRIR set (full ASH pipeline)…");
-        // Never overlap the background HRIR-grid build (js/28): both share
+        // Never overlap the background HRIR-grid build (js/upmix71.js): both share
         // the worker pool, whose session reset would corrupt the other.
         try { if (typeof upmix71GridBuildPromise !== "undefined" && upmix71GridBuildPromise) await upmix71GridBuildPromise; } catch (_) {}
         const capture = await synthesizeAsh4chBrir({
@@ -284,8 +284,8 @@
       return upmix71BrirSetData;
     }
 
-    // Boot restore (js/28 panel sync happens on its own init; re-sync after,
-    // and redraw the graph: the set may arrive after js/20's boot recalc).
+    // Boot restore (js/upmix71.js panel sync happens on its own init; re-sync after,
+    // and redraw the graph: the set may arrive after js/undo-redo.js's boot recalc).
     restoreUpmix71BrirSet().then((ok) => {
       if (!ok) return;
       if (typeof syncUpmix71PanelFromState === "function") syncUpmix71PanelFromState();

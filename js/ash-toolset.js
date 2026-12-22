@@ -1509,7 +1509,7 @@
     // Throws on fetch failure (fail-closed): upstream generation would error
     // on a missing dict entry, and silently dropping an EQ component changes
     // the sound. Returns null only for local-only keys with no upstream row
-    // (bk1974/tilt1db legacy room targets, handled by biquads in js/17).
+    // (bk1974/tilt1db legacy room targets, handled by biquads in js/ash-synthesis.js).
     async function fetchAshEqFir(kind, key) {
       if (kind === "room") {
         if (key === "user") {
@@ -1744,7 +1744,7 @@
       }
       if (!src || !src.irFlat) throw new Error("listener IR unavailable (released and reload failed)");
       // ash-core WASM is mandatory (no JS fallback): the worker session
-      // builds the grid; any failure aborts generation via the js/17 catch.
+      // builds the grid; any failure aborts generation via the js/ash-synthesis.js catch.
       if (!opts.workerSession || opts.workerSession.failed || typeof buildAshHrirGridDatasetWorker !== "function") {
         throw new Error("ASH WASM worker session unavailable (ash-core required)");
       }

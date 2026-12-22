@@ -130,23 +130,23 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 ```
 index.html          All markup + CSS (theme tokens, panels) + script load order
 js/                 Classic scripts sharing one global scope (see AGENTS.md)
-  01-targets-and-state.js        Speaker targets, ±2.5 dB bounds, app state
-  03-brir-fft-and-parsers.js     4ch BRIR WAV parser, FFT, EffeTune prepareIr port
-  04-calculation-engine.js       Smoothing + full analyzer chain, target RMSE
-  06-peq-workbench.js            15-band PEQ & APO workbench
-  07-graph-rendering.js          Canvas graph (curves, target, bounds band)
-  09-main-corrections.js         Auto EQ / main-corrections solving
-  12-audio-engine.js             Playback graph, media/live input buses, mirror DSP
-  14-mushra-loudness-and-generation.js  MUSHRA generation + BS.1770 matching
-  15-mushra-audition.js          MUSHRA deck/reveal
-  16-ash-toolset.js / 16a-ash-catalog.js  ASH fetchers + built-in catalog snapshot
-  17-ash-synthesis.js            ASH 4ch BRIR synthesis (upstream order) + WAV export
-  22-ash-worker.js / 23-ash-worker-pool.js  Worker synthesis (bit-identical, pooled)
-  24-live-routing.js             Live input, output sink recovery, details/power
-  27-briq-worklet.js             briq WASM engine bridge (native/briq, vendor/briq/)
-  27a-briq-program.js           Chain document -> briq program compiler
-  27b-briq-processor.js         briq AudioWorklet processor (not a page script)
-  18-ui-tabs.js / 19-theme.js    Tabs/popovers · Dark/light/auto theme
+  targets-and-state.js        Speaker targets, ±2.5 dB bounds, app state
+  brir-fft-and-parsers.js     4ch BRIR WAV parser, FFT, EffeTune prepareIr port
+  calculation-engine.js       Smoothing + full analyzer chain, target RMSE
+  peq-workbench.js            15-band PEQ & APO workbench
+  graph-rendering.js          Canvas graph (curves, target, bounds band)
+  main-corrections.js         Auto EQ / main-corrections solving
+  audio-engine.js             Playback graph, media/live input buses, mirror DSP
+  mushra-loudness-and-generation.js  MUSHRA generation + BS.1770 matching
+  mushra-audition.js          MUSHRA deck/reveal
+  ash-toolset.js / ash-catalog.js  ASH fetchers + built-in catalog snapshot
+  ash-synthesis.js            ASH 4ch BRIR synthesis (upstream order) + WAV export
+  ash-worker.js / ash-worker-pool.js  Worker synthesis (bit-identical, pooled)
+  live-routing.js             Live input, output sink recovery, details/power
+  briq-worklet.js             briq WASM engine bridge (native/briq, vendor/briq/)
+  briq-program.js           Chain document -> briq program compiler
+  briq-processor.js         briq AudioWorklet processor (not a page script)
+  ui-tabs.js / theme.js    Tabs/popovers · Dark/light/auto theme
 tests/              equivalence, worklet-equivalence and live-regression gates
 golden/             Upstream ASH golden BRIRs + expectations (see golden/README.md)
 ```

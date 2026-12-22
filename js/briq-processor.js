@@ -3,13 +3,13 @@
  * 27b. briq WORKLET PROCESSOR (not a page <script>)
  * ============================================================================
  * Hosts the briq DSP core (native/briq, vendor/briq/*.wasm) inside a single
- * AudioWorklet node. Protocol from js/27:
+ * AudioWorklet node. Protocol from js/briq-worklet.js:
  *   init  {wasmBytes, program, ir}  -> ready {latencySamples} | initError
  *   patch {op, values: Float64Array}
  *   reset {}
  *   close {}
  * The program (ops + f64 params) is compiled on the main thread by
- * js/27a-briq-program.js; the IR is channel-major f32 already prepared at the
+ * js/briq-program.js; the IR is channel-major f32 already prepared at the
  * context sample rate.
  * ============================================================================
  */

@@ -230,12 +230,12 @@
       dwPercent: 100,
       brirSumMode: "power",
       channelOrder: "LL_LR_RL_RR",
-      // Experimental virtual-7.1 upmix (js/28): post-DSP output stage folding
+      // Experimental virtual-7.1 upmix (js/upmix71.js): post-DSP output stage folding
       // 7 virtual speakers binaurally; mutually exclusive with the BRIR wet
       // path while enabled. Defaults mirror the reference E-APO layout.
       upmix71: {
         enabled: false,
-        source: "hrir", // "hrir" (anechoic preview) | "brir" (synthesized room set, js/29)
+        source: "hrir", // "hrir" (anechoic preview) | "brir" (synthesized room set, js/upmix71-synth.js)
         brirSetMeta: null, // { key, fs, taps, spaceId, listenerName, generatedAt }
         // Upstream ASH/E-APO audio-channel modes (e_apo_config_creation):
         // "2.0" | "upmix71" (2.0->7.1) | "upmix51" (2.0->5.1 enhancement) |
@@ -257,7 +257,7 @@
         collapsePaths: true, // stereo modes: collapse 8 speakers to 2 basis convolutions (Enhanced)
         calibDelays: [0, 0, 0, 0, 0, 0, 0, 0], // per-speaker fractional onset-alignment trims (samples)
         // Upstream ASH E-APO defaults (constants.py e_apo_*); azimuths signed
-        // (negative = left), converted to ASH grid numbering in js/28.
+        // (negative = left), converted to ASH grid numbering in js/upmix71.js.
         channels: {
           FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
           FR:  { gainDb: 0.0, muted: false, azimuthDeg: 30, elevationDeg: 0 },

@@ -119,6 +119,10 @@
     }
     window.addEventListener("resize", () => renderCanvas());
     window.addEventListener("load", () => {
+      // Retain the main-thread ash-core instance from boot so the
+      // synchronous analyzer path (js/calculation-engine.js) runs its WASM kernels instead of
+      // the JS bootstrap; idle cost is one instance + on-demand scratch.
+      try { if (typeof initAshMainCore === "function") initAshMainCore(); } catch (_) {}
       syncSlotCardVisuals();
       renderUtilityPipelineList();
       renderPeqWorkbench();

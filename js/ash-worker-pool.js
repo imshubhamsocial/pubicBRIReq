@@ -1,5 +1,5 @@
 /**
- * Main-thread side of the ASH worker pool (js/22-ash-worker.js).
+ * Main-thread side of the ASH worker pool (js/ash-worker.js).
  *
  * Workers import the same DSP kernels the page uses, keep their grid rows
  * resident between stages, and are partitioned by elevation so that the
@@ -22,9 +22,9 @@ const ashWorkerPool = { recs: null, nextId: 1 };
 let ashPrewarmed = false;
 
 // Main-thread ash-core instance for the synchronous analyzer path
-// (js/04 octave smoothing; recalculateAll is synchronous app-wide, so a
+// (js/calculation-engine.js octave smoothing; recalculateAll is synchronous app-wide, so a
 // worker round-trip would dominate the ~1 ms compute). The JS kernel in
-// js/04 is retained ONLY as bootstrap until the lazy first-synthesis load
+// js/calculation-engine.js is retained ONLY as bootstrap until the lazy first-synthesis load
 // completes (and if load fails); once ready, applyOctaveSmoothingWasm
 // delegates here.
 const ashMainCoreState = { ex: null, mod: null, ready: null, failed: false };
@@ -139,6 +139,7 @@ function dropAshMainInstance() {
   ashMainCoreState.scratchIn = null;
   ashMainCoreState.scratchOut = null;
   ashMainCoreState.scratchCap = 0;
+  ashMainCoreState.analyzerScratch = null;
 }
 
 // Warm the compiled Module early (listener-load time) without holding an
@@ -272,6 +273,220 @@ function applyOctaveSmoothingWasm(dbArr, octaves, domain = "power") {
   }
 }
 
+// ---- Analyzer kernels (ash-core additive exports, js/dsp-utilities.js + js/brir-fft-and-parsers.js ports) ----
+// Synchronous main-thread wrappers: return false/null when the instance or
+// exports are unavailable (older cached core, still loading) so callers fall
+// back to the retained JS kernels (bootstrap contract, as octave smoothing).
+// Scratch/trig tables are cached by array identity in grow-only WASM slots.
+function ashAnalyzerState(ex) {
+  let s = ashMainCoreState.analyzerScratch;
+  if (!s || s.ex !== ex) {
+    s = ashMainCoreState.analyzerScratch = { ex, slots: {}, trigKey: null, trigPtrs: null, freqKey: null, freqLen: 0, freqPtr: 0 };
+  }
+  return s;
+}
+function ashScratchSlot(ex, name, need) {
+  const s = ashAnalyzerState(ex);
+  let slot = s.slots[name];
+  if (!slot || slot.cap < need) {
+    if (slot) { try { ex.free_bytes(slot.ptr, slot.cap); } catch (_) {} }
+    slot = s.slots[name] = { ptr: ex.alloc_bytes(need), cap: need };
+  }
+  return slot.ptr;
+}
+function ashTrigPtrs(ex, cosW, sinW, cos2W, sin2W, n) {
+  const s = ashAnalyzerState(ex);
+  const key = s.trigKey;
+  if (key && key[0] === cosW && key[1] === sinW && key[2] === cos2W && key[3] === sin2W && key[4] === n) return s.trigPtrs;
+  if (s.trigPtrs) { for (const p of s.trigPtrs) { try { ex.free_bytes(p.ptr, p.cap); } catch (_) {} } }
+  const arrs = [cosW, sinW, cos2W, sin2W];
+  s.trigPtrs = arrs.map((a) => {
+    const ptr = ex.alloc_bytes(n * 8);
+    new Float64Array(ex.memory.buffer, ptr, n).set(a.subarray(0, n));
+    return { ptr, cap: n * 8 };
+  });
+  s.trigKey = [cosW, sinW, cos2W, sin2W, n];
+  return s.trigPtrs;
+}
+function ashFreqPtr(ex, freqs) {
+  const s = ashAnalyzerState(ex);
+  if (s.freqKey === freqs && s.freqLen === freqs.length) return s.freqPtr;
+  if (s.freqPtr) { try { ex.free_bytes(s.freqPtr, s.freqCap); } catch (_) {} }
+  const ptr = ex.alloc_bytes(freqs.length * 8);
+  new Float64Array(ex.memory.buffer, ptr, freqs.length).set(freqs);
+  s.freqKey = freqs; s.freqLen = freqs.length; s.freqPtr = ptr; s.freqCap = freqs.length * 8;
+  return ptr;
+}
+function evalBiquadGridDbWasm(c, cosW, sinW, cos2W, sin2W, out, accumulate) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.eval_biquad_grid_db !== "function") return false;
+  try {
+    const n = out.length;
+    const t = ashTrigPtrs(ex, cosW, sinW, cos2W, sin2W, n);
+    const cPtr = ashScratchSlot(ex, "bqCoeff", 40);
+    const oPtr = ashScratchSlot(ex, "bqOut", n * 8);
+    new Float64Array(ex.memory.buffer, cPtr, 5).set([c.b0, c.b1, c.b2, c.a1, c.a2]);
+    if (accumulate) new Float64Array(ex.memory.buffer, oPtr, n).set(out);
+    ex.eval_biquad_grid_db(cPtr, t[0].ptr, t[1].ptr, t[2].ptr, t[3].ptr, n, oPtr, accumulate ? 1 : 0);
+    out.set(new Float64Array(ex.memory.buffer, oPtr, n));
+    return true;
+  } catch (_) { return false; }
+}
+function evalBiquadGridDbFreqsWasm(c, freqs, fs, out, accumulate) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.eval_biquad_grid_db_freqs !== "function") return false;
+  try {
+    const n = out.length;
+    const fPtr = ashFreqPtr(ex, freqs);
+    const cPtr = ashScratchSlot(ex, "bqCoeff", 40);
+    const oPtr = ashScratchSlot(ex, "bqOut", n * 8);
+    new Float64Array(ex.memory.buffer, cPtr, 5).set([c.b0, c.b1, c.b2, c.a1, c.a2]);
+    if (accumulate) new Float64Array(ex.memory.buffer, oPtr, n).set(out);
+    ex.eval_biquad_grid_db_freqs(cPtr, fPtr, fs, n, oPtr, accumulate ? 1 : 0);
+    out.set(new Float64Array(ex.memory.buffer, oPtr, n));
+    return true;
+  } catch (_) { return false; }
+}
+function evalTiltGridDbWasm(coeffFlat, trimDb, freqs, fs, out) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.eval_tilt_grid_db !== "function") return false;
+  try {
+    const n = out.length;
+    const fPtr = ashFreqPtr(ex, freqs);
+    const cPtr = ashScratchSlot(ex, "tiltCoeff", coeffFlat.length * 8);
+    const oPtr = ashScratchSlot(ex, "tiltOut", n * 8);
+    new Float64Array(ex.memory.buffer, cPtr, coeffFlat.length).set(coeffFlat);
+    ex.eval_tilt_grid_db(cPtr, coeffFlat.length / 3, fPtr, fs, trimDb, n, oPtr);
+    out.set(new Float64Array(ex.memory.buffer, oPtr, n));
+    return true;
+  } catch (_) { return false; }
+}
+function evalCrossfeedGridDbWasm(xGainSq, b0, a1, freqs, fs, out) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.eval_crossfeed_grid_db !== "function") return false;
+  try {
+    const n = out.length;
+    const fPtr = ashFreqPtr(ex, freqs);
+    const oPtr = ashScratchSlot(ex, "xfOut", n * 8);
+    ex.eval_crossfeed_grid_db(xGainSq, b0, a1, fPtr, fs, n, oPtr);
+    out.set(new Float64Array(ex.memory.buffer, oPtr, n));
+    return true;
+  } catch (_) { return false; }
+}
+function prepareIrMainWasm(mappedChs, fs, irParams) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.prepare_ir !== "function" || !mappedChs || !mappedChs.length) return null;
+  const nch = mappedChs.length, len = mappedChs[0].length;
+  if (!len) return null;
+  const totalBytes = nch * len * 4;
+  let inPtr = 0, outPtr = 0, metaPtr = 0;
+  try {
+    inPtr = ex.alloc_bytes(totalBytes);
+    outPtr = ex.alloc_bytes(totalBytes);
+    metaPtr = ex.alloc_bytes((2 + 2 * nch) * 8);
+    for (let c = 0; c < nch; c++) {
+      new Float32Array(ex.memory.buffer, inPtr + c * len * 4, len).set(mappedChs[c].subarray(0, len));
+    }
+    const frames = ex.prepare_ir(
+      inPtr, nch, len, fs,
+      irParams?.dc ? 1 : 0,
+      irParams?.co != null ? Number(irParams.co) : 0,
+      irParams?.dt != null ? Number(irParams.dt) : 100,
+      irParams?.tr != null ? Number(irParams.tr) : 100,
+      outPtr, metaPtr
+    );
+    if (!(frames > 0)) return null;
+    const mem = ex.memory.buffer;
+    const channels = [];
+    for (let c = 0; c < nch; c++) channels.push(Float32Array.from(new Float32Array(mem, outPtr + c * frames * 4, frames)));
+    const meta = new Float64Array(mem, metaPtr, 2 + 2 * nch);
+    return {
+      channels,
+      leadingSilenceFrames: meta[0],
+      startFrame: meta[1],
+      initialGains: Float64Array.from(meta.subarray(2, 2 + nch)),
+      finalGains: Float64Array.from(meta.subarray(2 + nch, 2 + 2 * nch))
+    };
+  } catch (_) {
+    return null;
+  } finally {
+    if (inPtr) { try { ex.free_bytes(inPtr, totalBytes); } catch (_) {} }
+    if (outPtr) { try { ex.free_bytes(outPtr, totalBytes); } catch (_) {} }
+    if (metaPtr) { try { ex.free_bytes(metaPtr, (2 + 2 * nch) * 8); } catch (_) {} }
+  }
+}
+function analyzeBrirMainWasm(rawChs, fs, channelOrder, timeWindow, irParams, freqGridArr) {
+  const ex = ashMainCoreState.ex;
+  if (!ex || typeof ex.analyze_spectra_windowed !== "function" || typeof ex.brir_telemetry !== "function") return null;
+  if (!rawChs || rawChs.length < 4 || !freqGridArr || !freqGridArr.length) return null;
+  const gn = freqGridArr.length;
+  const len = rawChs[0].length;
+  const idxLR = channelOrder === "LL_LR_RL_RR" ? 1 : 2;
+  const idxRL = channelOrder === "LL_LR_RL_RR" ? 2 : 1;
+  const mapIndices = [0, idxLR, idxRL, 3];
+  const mappedRaw = mapIndices.map((i) => rawChs[i]);
+  let srcChs = mappedRaw;
+  if (irParams) {
+    const prep = prepareIrMainWasm(mappedRaw, fs, irParams);
+    if (!prep) return null;
+    srcChs = prep.channels;
+  }
+  const srcLen = srcChs[0].length;
+  let nFft = 65536;
+  while (nFft < Math.max(2 * len, 65536)) nFft <<= 1;
+  const mode = timeWindow === "full" ? 0 : timeWindow === "20ms" ? 1 : 2;
+  const allocs = [];
+  const stage = (arr) => {
+    const ptr = ex.alloc_bytes(arr.length * 4);
+    allocs.push({ ptr, bytes: arr.length * 4 });
+    return ptr;
+  };
+  try {
+    const srcPtrs = srcChs.map(stage);
+    const rawPtrs = rawChs.map(stage);
+    const gridPtr = ex.alloc_bytes(gn * 8); allocs.push({ ptr: gridPtr, bytes: gn * 8 });
+    const outPtr = ex.alloc_bytes(12 * gn * 4); allocs.push({ ptr: outPtr, bytes: 12 * gn * 4 });
+    const magPtr = ex.alloc_bytes(4 * gn * 4); allocs.push({ ptr: magPtr, bytes: 4 * gn * 4 });
+    const telemPtr = ex.alloc_bytes(80); allocs.push({ ptr: telemPtr, bytes: 80 });
+    for (let c = 0; c < 4; c++) new Float32Array(ex.memory.buffer, srcPtrs[c], srcChs[c].length).set(srcChs[c]);
+    for (let c = 0; c < 4; c++) new Float32Array(ex.memory.buffer, rawPtrs[c], rawChs[c].length).set(rawChs[c]);
+    new Float64Array(ex.memory.buffer, gridPtr, gn).set(freqGridArr);
+    ex.analyze_spectra_windowed(srcPtrs[0], srcPtrs[1], srcPtrs[2], srcPtrs[3], srcLen, nFft, fs, gridPtr, gn, mode, outPtr);
+    for (let c = 0; c < 4; c++) {
+      new Float32Array(ex.memory.buffer, magPtr + c * gn * 4, gn).set(
+        new Float32Array(ex.memory.buffer, outPtr + (c * 3 + 2) * gn * 4, gn));
+    }
+    ex.brir_telemetry(rawPtrs[0], rawPtrs[1], rawPtrs[2], rawPtrs[3], len, fs, 0, 3, magPtr, gridPtr, gn, telemPtr);
+    const mem = ex.memory.buffer;
+    const spectraList = [];
+    for (let c = 0; c < 4; c++) {
+      const base = outPtr + c * 3 * gn * 4;
+      spectraList.push({
+        re: Float64Array.from(new Float32Array(mem, base, gn)),
+        im: Float64Array.from(new Float32Array(mem, base + gn * 4, gn)),
+        magSq: Float64Array.from(new Float32Array(mem, base + 2 * gn * 4, gn))
+      });
+    }
+    const t = new Float64Array(mem, telemPtr, 10);
+    const e = [t[6], t[7], t[8], t[9]];
+    return {
+      spectraByKey: { LL: spectraList[0], LR: spectraList[1], RL: spectraList[2], RR: spectraList[3] },
+      spectraList,
+      telemetry: {
+        itdMs: t[0], ild1kDb: t[1], c50L: t[2], c50R: t[3], gain1kDb: t[4],
+        binRes: fs / nFft, rt60Ms: t[5]
+      },
+      nFft,
+      preparedFromPreset: Boolean(irParams),
+      outerGreater: (e[0] + e[3]) >= (e[1] + e[2])
+    };
+  } catch (_) {
+    return null;
+  } finally {
+    for (const a of allocs) { try { ex.free_bytes(a.ptr, a.bytes); } catch (_) {} }
+  }
+}
+
 // Worker-count budget: leave one core for the main thread and cap at 6.
 // Each worker costs a JS heap plus a WASM instance whose linear memory
 // only grows to its session high-water mark, so peak process footprint
@@ -313,7 +528,7 @@ function scheduleAshPoolTeardown() {
   }, 3000);
 }
 function spawnAshWorker() {
-  const url = `js/22-ash-worker.js${ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : ""}`;
+  const url = `js/ash-worker.js${ASH_WORKER_SCRIPT_VERSION ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : ""}`;
   const w = new Worker(url);
   const rec = { w, failed: false, pending: new Map() };
   const rejectAll = (err) => {
@@ -404,7 +619,7 @@ function createAshWorkerSession(maxWorkers) {
     // page load: idle pages keep only the disk-cached bytes, and workers
     // compile their own instance from Cache Storage until the shared
     // module arrives. Analyzer smoothing uses the retained JS kernel until
-    // the instance exists (js/04 bootstrap path).
+    // the instance exists (js/calculation-engine.js bootstrap path).
     initAshMainCore();
     const recs = ensureAshWorkerRecords(maxWorkers);
     if (!recs || !recs.length) return null;
@@ -482,7 +697,7 @@ function createAshWorkerSession(maxWorkers) {
           });
         } catch (err) {
           // Stale cached worker script (e.g. a service worker serving an
-          // older js/22): fall back to the legacy full-upload init that
+          // older js/ash-worker.js): fall back to the legacy full-upload init that
           // those workers understand, instead of failing the session.
           if (!/Unknown ASH worker task/.test(String((err && err.message) || err))) throw err;
           await session.broadcast("initSofa", {
@@ -589,7 +804,7 @@ function createAshWorkerSession(maxWorkers) {
       roundRows() {
         return session.broadcast("roundRows");
       },
-      // Whole js/16 spectrum-shaping stages in the ash-core (prepare +
+      // Whole js/ash-toolset.js spectrum-shaping stages in the ash-core (prepare +
       // reflective Gaussian + finish in one worker task — no main-thread
       // halves). Stateless: dispatched round-robin is unnecessary here
       // because callers sequence dependent stages; independent shaping
@@ -682,7 +897,7 @@ function createAshWorkerSession(maxWorkers) {
         if (!res || !res.impulse || res.impulse.length !== 8192 || !isFinite(res.cost)) throw new Error("buildParametricEq: bad result");
         return res.impulse;
       },
-      // js/16 normalize_brir_band: channel subsets across ALL workers
+      // js/ash-toolset.js normalize_brir_band: channel subsets across ALL workers
       // (partial dB sums), scalar applied to the caller's channels.
       async normalizeBrirBand(channels, fs, nfft, f0, f1, analysisSamples = 10000) {
         if (!channels || !channels.length) return 1.0;
@@ -724,7 +939,7 @@ function createAshWorkerSession(maxWorkers) {
             res.subIr.some((ch) => !ch || ch.length !== nfft)) throw new Error("alignSubBrir: bad result");
         return res.subIr;
       },
-      // Sparse-CTF reference sums (js/16 adjustCtf): stage the reference
+      // Sparse-CTF reference sums (js/ash-toolset.js adjustCtf): stage the reference
       // matrix once per worker, then partial dB sums over dir subsets in
       // parallel (combined in index order by the caller).
       setCtfRef(values, nCh, nSamp) {
@@ -1010,7 +1225,7 @@ function createAshWorkerSession(maxWorkers) {
         for (const res of results) if (res && isFinite(res.peak)) peak = Math.max(peak, res.peak);
         return peak;
       },
-      // Capture pairs (js/17 captureDirs): grid rows are resident only on
+      // Capture pairs (js/ash-synthesis.js captureDirs): grid rows are resident only on
       // their elevation-owner worker, so items MUST route by ownerOfElev
       // (round-robin would read zeroed rows). Returns null on any failure
       // (caller falls back to the main-thread loop; worker state is intact).
@@ -1074,7 +1289,7 @@ async function applyWorkerBrirSpectra(session) {
 }
 
 // BS.1770 integrated LUFS in a worker (ash-core kernel; coefficients from
-// the js/14 helper). Channel slices are transferred zero-copy after
+// the js/mushra-loudness-and-generation.js helper). Channel slices are transferred zero-copy after
 // slicing. Throws on any failure (no synchronous fallback).
 async function computeIntegratedLufsInWorker(channels, fs) {
   if (typeof Worker === "undefined") throw new Error("Web Worker unavailable for LUFS measurement");

@@ -216,7 +216,7 @@
         }
         window.__uiActiveTab = id;
         // Re-sync analyser taps immediately: the meter loop may be asleep
-        // (js/12 rAF sleep), so it cannot be relied on to notice the switch.
+        // (js/audio-engine.js rAF sleep), so it cannot be relied on to notice the switch.
         if (typeof syncMeterTap === "function") syncMeterTap();
         if (typeof syncFftTap === "function") syncFftTap();
         // Source slots are an Analyze-tab concept: the Live tab keeps the

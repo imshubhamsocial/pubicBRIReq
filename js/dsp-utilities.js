@@ -262,6 +262,11 @@
       }
       const target1kDb = sl * Math.log2(1000.0 / pivot);
       const trimDb = Math.max(-36, Math.min(36, target1kDb - cascade1kDb));
+      if (typeof evalTiltGridDbWasm === "function") {
+        const coeffFlat = new Float64Array(shelves.length * 3);
+        shelves.forEach((s, i) => { coeffFlat[i * 3] = s.b0; coeffFlat[i * 3 + 1] = s.b1; coeffFlat[i * 3 + 2] = s.a1; });
+        if (evalTiltGridDbWasm(coeffFlat, trimDb, freqGrid, fs, out)) return out;
+      }
 
       for (let i = 0; i < GRID_SIZE; i++) {
         const f = freqGrid[i];
@@ -284,6 +289,7 @@
       const K = Math.tan((Math.PI * fc) / fs);
       const b0 = K / (1.0 + K);
       const a1 = (K - 1.0) / (1.0 + K);
+      if (typeof evalCrossfeedGridDbWasm === "function" && evalCrossfeedGridDbWasm(xGain * xGain, b0, a1, freqGrid, fs, out)) return out;
 
       for (let i = 0; i < GRID_SIZE; i++) {
         const w = (2.0 * Math.PI * freqGrid[i]) / fs;

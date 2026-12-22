@@ -4,7 +4,7 @@
      * ============================================================================
      */
     function applyOctaveSmoothing(dbArr, octaves, domain = "power") {
-      // ash-core WASM (main-thread instance, js/23) once loaded; the JS
+      // ash-core WASM (main-thread instance, js/ash-worker-pool.js) once loaded; the JS
       // kernel below is bootstrap-only until the async core initializes.
       if (typeof applyOctaveSmoothingWasm === "function") {
         const wasmOut = applyOctaveSmoothingWasm(dbArr, octaves, domain);
@@ -57,6 +57,45 @@
 
     const INV_LN10 = 1.0 / Math.LN10;
     const fastLog10 = (x) => Math.log(x) * INV_LN10;
+
+    // Accumulate one biquad's magnitude-dB curve into target grid arrays.
+    // WASM (ash-core eval_biquad_grid_db) when the main instance is ready,
+    // JS kernel otherwise (bootstrap contract, as octave smoothing above).
+    function accumulateBiquadDbGrid(c, cosW, sinW, cos2W, sin2W, targets) {
+      let pending = targets;
+      if (typeof evalBiquadGridDbWasm === "function") {
+        pending = [];
+        let failed = false;
+        for (const t of targets) {
+          if (!failed && evalBiquadGridDbWasm(c, cosW, sinW, cos2W, sin2W, t, true)) continue;
+          failed = true;
+          pending.push(t);
+        }
+        if (!pending.length) return;
+      }
+      for (let i = 0; i < cosW.length; i++) {
+        const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[i], sinW[i], cos2W[i], sin2W[i])));
+        for (const t of pending) t[i] += db;
+      }
+    }
+    function accumulateBiquadDbGridFreqs(c, freqs, fs, targets) {
+      let pending = targets;
+      if (typeof evalBiquadGridDbFreqsWasm === "function") {
+        pending = [];
+        let failed = false;
+        for (const t of targets) {
+          if (!failed && evalBiquadGridDbFreqsWasm(c, freqs, fs, t, true)) continue;
+          failed = true;
+          pending.push(t);
+        }
+        if (!pending.length) return;
+      }
+      for (let i = 0; i < freqs.length; i++) {
+        const w = (2.0 * Math.PI * freqs[i]) / fs;
+        const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, Math.cos(w), Math.sin(w), Math.cos(2 * w), Math.sin(2 * w))));
+        for (const t of pending) t[i] += db;
+      }
+    }
 
     // Cached base headphone response, smoothing & reference bounds so live EQ/BRIR drags run in < 1 ms
     const calcCache = {
@@ -163,7 +202,7 @@
       let balanceVal = 0;
       let hasBalance = false;
       let brirAppliedInPipeline = false;
-      // Surround mode: non-commuting stages relocate post-BRIR (js/28 split).
+      // Surround mode: non-commuting stages relocate post-BRIR (js/upmix71.js split).
       const surroundGraphOn = !!state.upmix71?.enabled;
       const surroundPostStages = [];
 
@@ -205,7 +244,7 @@
       const irStageParams = getEffeTuneIrStageParams();
 
       const applyBrirToArrays = (arrL, arrR, stageOverride = null) => {
-        // Virtual Surround (js/28): graph shows the diffuse-field aggregate
+        // Virtual Surround (js/upmix71.js): graph shows the diffuse-field aggregate
         // of the surround BRIR set (all paths, SUM-mode weighted) instead
         // of the 4ch fold; HRIR preview / no set leaves the chain dry.
         if (state.upmix71?.enabled) {
@@ -321,11 +360,10 @@
               qEff = Math.max(0.1, qEff);
               if (rawType === "ls" || rawType === "hs") qEff = Math.min(2.0, qEff);
               const c = computeBiquadCoeffs(rawType, p[`f${b}`] || 1000, gainVal, qEff, fs);
-              for (let i = 0; i < GRID_SIZE; i++) {
-                const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[i], sinW[i], cos2W[i], sin2W[i])));
-                if (applyL) effeLDb[i] += db;
-                if (applyR) effeRDb[i] += db;
-              }
+              accumulateBiquadDbGrid(c, cosW, sinW, cos2W, sin2W, [
+                ...(applyL ? [effeLDb] : []),
+                ...(applyR ? [effeRDb] : [])
+              ]);
             }
           } else if (stage.name === "Stereo Balance") {
             const bl = Math.max(-1, Math.min(1, Number(p.bl) || 0));
@@ -359,7 +397,7 @@
       }
 
       // 3b. Surround post-correction stages (after BRIR aggregate, before
-      // APO overlay — upstream HpCF position; mirrors js/12 split).
+      // APO overlay — upstream HpCF position; mirrors js/audio-engine.js split).
       if (surroundGraphOn && surroundPostStages.length) {
         for (const stage of surroundPostStages) {
           const p = stage.parameters || {};
@@ -394,11 +432,10 @@
               qEff = Math.max(0.1, qEff);
               if (rawType === "ls" || rawType === "hs") qEff = Math.min(2.0, qEff);
               const c = computeBiquadCoeffs(rawType, p[`f${b}`] || 1000, gainVal, qEff, fs);
-              for (let i = 0; i < GRID_SIZE; i++) {
-                const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[i], sinW[i], cos2W[i], sin2W[i])));
-                if (applyL) effeLDb[i] += db;
-                if (applyR) effeRDb[i] += db;
-              }
+              accumulateBiquadDbGrid(c, cosW, sinW, cos2W, sin2W, [
+                ...(applyL ? [effeLDb] : []),
+                ...(applyR ? [effeRDb] : [])
+              ]);
             }
           }
           // Stereo Blend has no magnitude-graph model (none pre-existing).
@@ -426,11 +463,10 @@
           const gainVal = isNoGain ? 0.0 : (Number(f.gainDb) || 0);
           if (!isNoGain && Math.abs(gainVal) < 1e-6) continue;
           const c = computeBiquadCoeffs(f.type, f.f0, gainVal, f.q, fs);
-          for (let i = 0; i < GRID_SIZE; i++) {
-            const db = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[i], sinW[i], cos2W[i], sin2W[i])));
-            if (applyL) apoLDb[i] += db;
-            if (applyR) apoRDb[i] += db;
-          }
+          accumulateBiquadDbGrid(c, cosW, sinW, cos2W, sin2W, [
+            ...(applyL ? [apoLDb] : []),
+            ...(applyR ? [apoRDb] : [])
+          ]);
         }
       }
 
@@ -555,8 +591,8 @@
         };
       }
 
-      // 9b. Virtual Surround diffuse-field average curve (js/28): mean over
-      // all active BRIR paths, drawn toggleably by js/07 (legend Surround DF).
+      // 9b. Virtual Surround diffuse-field average curve (js/upmix71.js): mean over
+      // all active BRIR paths, drawn toggleably by js/graph-rendering.js (legend Surround DF).
       let surroundDf = null;
       if (state.upmix71?.enabled && typeof computeUpmix71AggregateSpectra === "function") {
         try {

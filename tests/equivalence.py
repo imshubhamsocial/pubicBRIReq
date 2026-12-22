@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline equivalence harness for the live DSP branch (js/12 buildDspBranch).
+"""Offline equivalence harness for the live DSP branch (js/audio-engine.js buildDspBranch).
 
 Renders the factory RED Olive preset + reference test_suite BRIR through the
 current branch in an OfflineAudioContext and fingerprints the output.

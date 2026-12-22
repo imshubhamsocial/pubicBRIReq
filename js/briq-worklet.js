@@ -3,10 +3,10 @@
      * 27. BRIQ WASM ENGINE (native/briq, vendored under vendor/briq/)
      * ============================================================================
      * Realtime playback/live path runs the briq Rust/WASM DSP core inside a
-     * single AudioWorklet node instead of the WebAudio node graph (js/12
+     * single AudioWorklet node instead of the WebAudio node graph (js/audio-engine.js
      * buildDspBranch). The preset pipeline is first converted to a semantic
      * Chain v1 document (pipelineToBriqChain), then compiled to the flat briq
-     * program by js/27a-briq-program.js; the prepared BRIR is uploaded as raw
+     * program by js/briq-program.js; the prepared BRIR is uploaded as raw
      * f32 channels (no asset container).
      * Hybrid by design: MUSHRA offline renders also use the briq worklet, and
      * the analyzer mirror stays on buildDspBranch. ANY failure here (load,
@@ -54,7 +54,7 @@
           return {
             wasmBytes: await resp.arrayBuffer(),
             simd,
-            processorUrl: new URL("js/27b-briq-processor.js", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -106,7 +106,7 @@
           const channelMode = ["automatic", "mono", "independent", "trueStereo", "matrix"].includes(cmRaw)
             ? cmRaw : "automatic";
           const ltRaw = parseInt(p.lt, 10);
-          // Live-tab latency selector override (js/24, persisted live prefs)
+          // Live-tab latency selector override (js/live-routing.js, persisted live prefs)
           // wins over the preset's stored lt when set to a valid partition.
           const ltOverride = (typeof loadLivePrefs === "function") ? parseInt(loadLivePrefs().irLatency, 10) : NaN;
           const lt = [0, 128, 256, 512, 1024].includes(ltOverride) ? ltOverride : ltRaw;
@@ -149,7 +149,7 @@
         }
       });
       if (chain.some((e) => e.type === "__unsupported__")) return null;
-      // Match js/12 buildDspBranch: when a BRIR is loaded and the preset has
+      // Match js/audio-engine.js buildDspBranch: when a BRIR is loaded and the preset has
       // no IR Reverb stage at all (e.g. fresh load + ASH BRIR + EQ draw / Auto EQ),
       // append an implicit true-stereo IRReverb stage at the end. An explicit
       // disabled IR Reverb stage keeps the BRIR bypassed.
@@ -181,7 +181,7 @@
     }
 
     // Prepared BRIR channels for briq: same preparation as the convolver
-    // buffers (js/12 prepareBrirConvolverBuffers incl. auditory window +
+    // buffers (js/audio-engine.js prepareBrirConvolverBuffers incl. auditory window +
     // effective length trim), resampled to ctx rate. Returns
     // { channels: [LL, LR, RL, RR], frames } or null.
     async function buildBriqIr(ctxRate, source = null) {
@@ -481,7 +481,7 @@
       return out;
     }
 
-    // Offline render for MUSHRA stimulus generation (js/14): same converted
+    // Offline render for MUSHRA stimulus generation (js/mushra-loudness-and-generation.js): same converted
     // chain + IR, rendered in an OfflineAudioContext with headroom for the
     // node's latency, then latency-aligned back to source timing.
     // Returns an AudioBuffer, or null to fall back to the WebAudio branch.

@@ -15,15 +15,15 @@ respectfully if a request rests on a wrong premise.
 ## Architecture — read this before editing
 
 - **No build step, no bundler, no modules.** `index.html` loads classic
-  `<script src="js/NN-*.js">` tags in a fixed order (01 → 19, with
-  `16a-ash-catalog.js` loaded *before* `16-ash-toolset.js`). All files share
+  `<script src="js/*.js">` tags in a fixed order (targets-and-state first, with
+  `ash-catalog.js` loaded *before* `ash-toolset.js`). All files share
   one global lexical scope: top-level `const`/`let`/`function` in one file are
   visible in later files. Renaming a global or reordering scripts can break
   everything silently — check the load-order comment at the bottom of
   `index.html`.
 - **Preserve every element ID and handler binding** when restructuring HTML.
   JS reads controls almost exclusively by `getElementById`. Presentation-only
-  relocations (which panel a node lives in) happen in `js/18-ui-tabs.js` by
+  relocations (which panel a node lives in) happen in `js/ui-tabs.js` by
   *moving* existing nodes — don't recreate duplicates.
 - **Cache-busting:** script tags carry `?v=YYYYMMDD-N`. Bump the version on
   all script tags whenever you change JS behaviour, otherwise browsers may run
@@ -36,24 +36,24 @@ respectfully if a request rests on a wrong premise.
 
 | Task | File(s) |
 |---|---|
-| Speaker targets, `TARGET_BOUNDS_DB`, default target (`olive_all`), `state` | `js/01-targets-and-state.js` (+ option list in `index.html`) |
-| Analyzer chain math, target RMSE/adherence | `js/04-calculation-engine.js` |
-| Graph drawing incl. ±2.5 dB bounds band (gated on `speakerTarget && targetBounds !== false`) | `js/07-graph-rendering.js` |
-| Legend toggles, zoom/pan/hover | `js/10-graph-interaction.js` |
-| Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/15-mushra-audition.js` |
-| Playback DSP (EffeTune chain application, BRIR convolver) | `js/12-audio-engine.js`, IR prep in `js/03-brir-fft-and-parsers.js` |
-| Realtime WASM engine (briq program compiler + worklet bridge) | `js/27-briq-worklet.js`, `js/27a-briq-program.js`, processor `js/27b-briq-processor.js`; Rust core `native/briq/`, built to `vendor/briq/` |
-| ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/16-ash-toolset.js` |
-| ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/17-ash-synthesis.js` |
-| ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/23-ash-worker-pool.js` (loaded after 17; `22` is the worker script, **not** a page `<script>`) |
+| Speaker targets, `TARGET_BOUNDS_DB`, default target (`olive_all`), `state` | `js/targets-and-state.js` (+ option list in `index.html`) |
+| Analyzer chain math, target RMSE/adherence | `js/calculation-engine.js` |
+| Graph drawing incl. ±2.5 dB bounds band (gated on `speakerTarget && targetBounds !== false`) | `js/graph-rendering.js` |
+| Legend toggles, zoom/pan/hover | `js/graph-interaction.js` |
+| Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/mushra-audition.js` |
+| Playback DSP (EffeTune chain application, BRIR convolver) | `js/audio-engine.js`, IR prep in `js/brir-fft-and-parsers.js` |
+| Realtime WASM engine (briq program compiler + worklet bridge) | `js/briq-worklet.js`, `js/briq-program.js`, processor `js/briq-processor.js`; Rust core `native/briq/`, built to `vendor/briq/` |
+| ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/ash-toolset.js` |
+| ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/ash-synthesis.js` |
+| ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/ash-worker-pool.js` (loaded after `ash-synthesis.js`; `ash-worker.js` is the worker script, **not** a page `<script>`) |
 | App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root, registered inline in `index.html`) |
-| ASH worker glue — instantiates the ash-core WASM core (mandatory; no JS DSP kernels in the worker), imports page scripts (02/03/14/16a/16) only for staging/design helpers | `js/22-ash-worker.js` |
-| ASH WASM core (Rust, ABI 2: packed rFFT/convolution, DF stages, SOS/filtfilt, Gaussian + octave spectrum shaping, min-phase/parametric EQ design, room-band normalization, sub-BRIR alignment, spectra mapping, LUFS, analyzer octave smoothing; rebuild via `native/ash-core/build.sh` → `vendor/ash-core/`) | `native/ash-core/src/`, glue in `js/22-ash-worker.js`, session + main-thread instance in `js/23-ash-worker-pool.js` |
-| Advanced-settings controls (`adv*` IDs read in 17) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/18-ui-tabs.js` |
-| Tabs (`analyze`/`mushra`), Display/SUM/Effetune popovers (portaled to `<body>`, fixed positioning in `wireDropdown`) | `js/18-ui-tabs.js` |
-| Theme logic | `js/19-theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync |
-| MUSHRA generation/LUFS | `js/14-mushra-loudness-and-generation.js` |
-| MUSHRA deck/reveal | `js/15-mushra-audition.js` |
+| ASH worker glue — instantiates the ash-core WASM core (mandatory; no JS DSP kernels in the worker); imports no page scripts (design shims call ash-core exports) | `js/ash-worker.js` |
+| ASH WASM core (Rust, ABI 2: packed rFFT/convolution, DF stages, SOS/filtfilt, Gaussian + octave spectrum shaping, min-phase/parametric EQ design, room-band normalization, sub-BRIR alignment, spectra mapping, LUFS, analyzer octave smoothing; rebuild via `native/ash-core/build.sh` → `vendor/ash-core/`) | `native/ash-core/src/`, glue in `js/ash-worker.js`, session + main-thread instance in `js/ash-worker-pool.js` |
+| Advanced-settings controls (`adv*` IDs read in `ash-synthesis.js`) | markup in `index.html`, moved into `#ashAdvancedHost` by `js/ui-tabs.js` |
+| Tabs (`analyze`/`mushra`), Display/SUM/Effetune popovers (portaled to `<body>`, fixed positioning in `wireDropdown`) | `js/ui-tabs.js` |
+| Theme logic | `js/theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync |
+| MUSHRA generation/LUFS | `js/mushra-loudness-and-generation.js` |
+| MUSHRA deck/reveal | `js/mushra-audition.js` |
 
 ## Invariants — do not break
 
@@ -69,7 +69,7 @@ respectfully if a request rests on a wrong premise.
    to that path unchanged. Performance changes must remain bit-identical
    (hash-gated) unless the owner explicitly relaxes to the ≤1 PCM24 LSB
    golden tolerance. **Ash-core exception (owner decision 2026-12-21):**
-   the Rust WASM kernels in `js/22` (f32 storage, f64 accumulators) are
+   the Rust WASM kernels in `js/ash-worker.js` (f32 storage, f64 accumulators) are
    gated at ≤ −80 dB rel. RMS vs golden (`tests/ash-core.mjs`,
    `tests/ash-wasm.py`) instead of bit-identical; G10 parametric LM is
    trajectory-sensitive and reported against golden only (Rust LM cost
@@ -80,18 +80,18 @@ respectfully if a request rests on a wrong premise.
    failure aborts generation with an error. (Main-thread JS remains only
    as primary orchestration/design, for non-generation spectra refreshes
    via `analyzeBrirSpectraAndTelemetry`, and as bootstrap for the
-   synchronous analyzer octave smoothing in `js/04` until the async
+   synchronous analyzer octave smoothing in `js/calculation-engine.js` until the async
    main-thread ash-core instance is ready.)
 2. **Playback semantics (dual engine):** IR preparation
-   (`prepareBrirEffeTune`, `js/03`) mirrors upstream `prepareIr`
+   (`prepareBrirEffeTune`, `js/brir-fft-and-parsers.js`) mirrors upstream `prepareIr`
    (leading-silence slice, energy normalization, preset `dw/de/dl/pd/dc/co/dt/tr`).
-   Realtime playback/live runs the briq Rust/WASM core (`js/27`, built from
+   Realtime playback/live runs the briq Rust/WASM core (`js/briq-worklet.js`, built from
    `native/briq/` into `vendor/briq/`) via `pipelineToBriqChain` + the f32 IR
    channels from that same preparation; ANY load/conversion failure falls
-   back to the WebAudio mirror branch (`js/12` `buildDspBranch`, RBJ PEQs with
+   back to the WebAudio mirror branch (`js/audio-engine.js` `buildDspBranch`, RBJ PEQs with
    shelf-Q clamp 2.0, balance law), which also remains the engine for analyzer
-   math (`js/04`). MUSHRA renders/audition use the worklet path first
-   (`renderBriqOffline`, js/27) with mirror fallback. Param-only preset
+   math (`js/calculation-engine.js`). MUSHRA renders/audition use the worklet path first
+   (`renderBriqOffline`, js/briq-worklet.js) with mirror fallback. Param-only preset
    edits patch the live node via `setParam` (no recreation); structural/IR/
    latency changes rebuild. The Live tab Details shows the
    active engine + latency (`liveDetailEngine`); `window.__forceWebAudioEngine`
@@ -113,7 +113,7 @@ respectfully if a request rests on a wrong premise.
    graph section's stacking context/canvas.
 6. **`test_suite/` fixtures are reference data — treat as read-only.** The
    AS-043 reference BRIR and RED Olive preset define correctness targets.
-7. `js/16a-ash-catalog.js` is a generated snapshot (see its header). Prefer
+7. `js/ash-catalog.js` is a generated snapshot (see its header). Prefer
    regenerating over hand-editing; if you must touch it, keep the format.
 
 ## Validation (always run before declaring done)

@@ -105,8 +105,8 @@
     }
 
     // Live-routing latency prefs (persisted via pubic.settings.v1 controls,
-    // written by js/20). Read directly from localStorage because this module
-    // loads before js/20. Applied only at the single context creation below;
+    // written by js/undo-redo.js). Read directly from localStorage because this module
+    // loads before js/undo-redo.js. Applied only at the single context creation below;
     // changing them takes effect on reload (the <audio> element is permanently
     // bound to the first context via createMediaElementSource).
     function readLiveCtxPrefs() {
@@ -126,9 +126,9 @@
 
     function ensureAudioContextInitialized() {
       if (audioEngine.ctx) {
-        // No blind resume here: live-path resumes go through the js/24
+        // No blind resume here: live-path resumes go through the js/live-routing.js
         // recovery coordinator (serialized + verified); file-play callers
-        // (js/13) resume explicitly on user gesture.
+        // (js/audio-controls.js) resume explicitly on user gesture.
         return audioEngine.ctx;
       }
 
@@ -672,7 +672,7 @@
       }
 
       // Equalizer APO Overlay Stage (surround mode: applied post-stage in
-      // the js/28 correction chain instead — HpCF position, upstream order)
+      // the js/upmix71.js correction chain instead — HpCF position, upstream order)
       if (!branchOpts?.skipApo && state.apoOverlay && state.apoOverlay.enabled) {
         const pre = Number(state.apoOverlay.preampDb) || 0;
         if (Math.abs(pre) > 1e-5) {
@@ -745,7 +745,7 @@
         mushraOverride && typeof getMushraAuditionBrir === "function"
           ? getMushraAuditionBrir()
           : null;
-      // Virtual Surround (js/28): post-stage replaces the BRIR wet path.
+      // Virtual Surround (js/upmix71.js): post-stage replaces the BRIR wet path.
       // Upstream E-APO order: pre-stage (commuting stages only) -> upmix ->
       // BRIR sum -> correction (relocated stages + APO overlay, HpCF spot).
       const upmix71On = typeof isUpmix71ActiveForRebuild === "function" && isUpmix71ActiveForRebuild();
@@ -790,7 +790,7 @@
           ? getMushraAuditionGainDb()
           : 0.0;
       // Realtime engine: briq WASM worklet when available
-      // (js/27, incl. MUSHRA audition); any failure uses the WebAudio branch.
+      // (js/briq-worklet.js, incl. MUSHRA audition); any failure uses the WebAudio branch.
       let nextBranch = null;
       // Param-only fast path: patch the active worklet node in place.
       if (!mushraOverride && !upmix71On && typeof tryPatchWorkletBranch === "function") {
@@ -850,7 +850,7 @@
       document.getElementById("audioDspChainSummary").textContent = nextBranch.summaryText;
       const liveSummaryEl = document.getElementById("liveDspChainSummary");
       if (liveSummaryEl) liveSummaryEl.textContent = nextBranch.summaryText;
-      // Virtual-7.1 post-stage wiring (js/28; no-op when inactive).
+      // Virtual-7.1 post-stage wiring (js/upmix71.js; no-op when inactive).
       if (typeof syncUpmix71Wiring === "function") {
         try { syncUpmix71Wiring(); } catch (_) {}
       }
@@ -888,7 +888,7 @@
       const tick = (ts) => {
         audioEngine.meterRafId = requestAnimationFrame(tick);
         if (!audioEngine.ctx || !audioEngine.analyserL) return;
-        // Meter cadence from Live power settings (js/24 sets
+        // Meter cadence from Live power settings (js/live-routing.js sets
         // window.__liveMeterFps; power saver caps it at 10). Default 30 fps
         // is plenty for peak readouts and halves the always-on rAF cost.
         const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 33;
@@ -954,7 +954,7 @@
         // 2. Faint Real-Time Post-DSP Playback FFT Spectrum (throttled to ~20 fps).
         // Gated on the Analyze tab being visible: a full graph redraw at
         // 30 fps is the dominant tab CPU while the Live/MUSHRA tab is shown.
-        // Meters above keep running; returning to Analyze redraws via js/18.
+        // Meters above keep running; returning to Analyze redraws via js/ui-tabs.js.
         if (state.visibleCurves.liveFft && ts - audioEngine.lastFftDrawTs >= 50
           && (window.__uiActiveTab || "analyze") === "analyze") {
           audioEngine.lastFftDrawTs = ts;
@@ -986,7 +986,7 @@
 
         // Sleep: nothing is feeding meters/FFT, so stop the rAF chain
         // entirely instead of waking at display rate forever. Wake points:
-        // audioEl play (js/13) and live-input start (js/24).
+        // audioEl play (js/audio-controls.js) and live-input start (js/live-routing.js).
         if (!isPlaying && !meterWasPlaying && !state.liveFftActive) {
           cancelAnimationFrame(audioEngine.meterRafId);
           audioEngine.meterRafId = null;

@@ -120,6 +120,9 @@ def main():
             # --- Suspend watchdog ---
             page.evaluate("audioEngine.ctx.suspend()")
             check("watchdog resumes suspended ctx", wait_for(page, "audioEngine.ctx?.state === 'running'", 6))
+            # Poll the status text itself (it updates async after the ctx
+            # resumes; an immediate read races it — pre-existing flake).
+            wait_for(page, "document.getElementById('liveRoutingStatusText').textContent.startsWith('Live:')", 6)
             st_after = page.evaluate("document.getElementById('liveRoutingStatusText').textContent")
             check("status clears suspended banner", st_after.startswith("Live:") and "suspended" not in st_after, st_after)
 
@@ -417,6 +420,7 @@ def main():
             page.evaluate("document.getElementById('liveInputToggleBtn').click()")
             check("stop->start reuses single ctx and goes live",
                   wait_for(page, "audioEngine.ctx === window.__onlyCtx && audioEngine.ctx?.state === 'running' && liveRoutingState.active", 10))
+            wait_for(page, "document.getElementById('liveRoutingStatusText').textContent.startsWith('Live:')", 6)
             st_reused = page.evaluate("document.getElementById('liveRoutingStatusText').textContent")
             check("status healthy after restart",
                   st_reused.startswith("Live:") and "suspended" not in st_reused, st_reused)
@@ -428,7 +432,7 @@ def main():
             check("devicechange keeps single ctx + live attachment",
                   wait_for(page, "audioEngine.ctx === window.__onlyCtx && liveRoutingState.active && liveRoutingState.sourceNode?.context === audioEngine.ctx", 10))
 
-            # --- Forced WebAudio fallback (js/27 kill switch) and restore ---
+            # --- Forced WebAudio fallback (js/briq-worklet.js kill switch) and restore ---
             page.evaluate("window.__forceWebAudioEngine = true; scheduleAudioDspUpdate()")
             check("forced fallback to mirror branch",
                   wait_for(page, "audioEngine.engineInfo?.kind === 'webaudio' && (audioEngine.activeBranch?.nodes?.length || 0) > 10 && !audioEngine.activeBranch?.workletNode", 8),

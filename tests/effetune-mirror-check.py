@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Mirror-vs-vendor analysis for the captured EffeTune goldens.
 
-Re-renders every golden case through the js/12 WebAudio mirror branch
+Re-renders every golden case through the js/audio-engine.js WebAudio mirror branch
 (buildDspBranch) in headless Chromium, then in numpy finds the best
 alignment lag and the null residual against tests/effetune-golden.json.
 Tells us which mirror formulas are exactly the upstream spec (and therefore

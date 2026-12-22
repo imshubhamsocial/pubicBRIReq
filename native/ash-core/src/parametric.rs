@@ -1,4 +1,4 @@
-//! Parametric EQ fit ported from js/16 `buildParametricEqAsh`: 50 peaking
+//! Parametric EQ fit ported from js/ash-toolset.js `buildParametricEqAsh`: 50 peaking
 //! SOS sections fitted to the inverse-DF target with bound-projected
 //! Levenberg–Marquardt and an analytic Jacobian.
 //!

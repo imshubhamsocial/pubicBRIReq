@@ -3,7 +3,7 @@
  * 27a. briq PROGRAM COMPILER (dual mode: page script + CommonJS)
  * ============================================================================
  * Compiles a Chain-v1 document (the semantic effect list produced by
- * pipelineToBriqChain, js/27) into the flat program the briq WASM core
+ * pipelineToBriqChain, js/briq-worklet.js) into the flat program the briq WASM core
  * (native/briq) consumes:
  *
  *   u32 header: magic, version, max_frames, op_count, param_count, flags,
@@ -13,7 +13,7 @@
  *   f64 params
  *
  * Parameter ranges replicate the reference engine's packers so the kernels
- * receive identical values. Loaded by index.html (before js/27) and required
+ * receive identical values. Loaded by index.html (before js/briq-worklet.js) and required
  * by tests/briq.mjs.
  * ============================================================================
  */

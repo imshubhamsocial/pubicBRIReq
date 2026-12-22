@@ -4,6 +4,7 @@
 //! All FFI entrypoints borrow linear-memory slices directly without
 //! intermediate `.to_vec()` clones to minimize peak WASM heap growth.
 
+mod analyzer;
 mod dsp;
 mod fft;
 mod parametric;
@@ -540,15 +541,29 @@ pub extern "C" fn analyze_spectra(
     let out = unsafe { sl_f32(out_ptr, 4 * 3 * gn) };
     let chs = [c0, c1, c2, c3];
     let mut cache = std::mem::take(&mut sess().fft_cache);
+    let slices: Vec<&[f32]> = chs.iter().map(|&p| unsafe { sl_f32_c(p, cl) }).collect();
+    analyze_spectra_impl(&mut cache, &slices, nn, fs, grid, out);
+    sess().fft_cache = cache;
+}
+
+fn analyze_spectra_impl(
+    cache: &mut FftCache,
+    chans: &[&[f32]],
+    nn: usize,
+    fs: f64,
+    grid: &[f64],
+    out: &mut [f32],
+) {
+    let gn = grid.len();
+    let cl = chans.first().map_or(0, |c| c.len());
     let half_bins = (nn >> 1) as i64;
     let half1 = (nn >> 1) + 1;
     let mut spec = vec![Complex::new(0.0f32, 0.0f32); half1];
     let bin_hz = fs / nn as f64;
     let inv_bin_hz = 1.0 / bin_hz;
     let mut pref = vec![0.0f64; half1];
-    for (ci, &cptr) in chs.iter().enumerate() {
-        let ch = unsafe { sl_f32_c(cptr, cl) };
-        let m = cl.min(nn);
+    for (ci, &ch) in chans.iter().enumerate() {
+        let m = cl.min(nn).min(ch.len());
         cache.rfft_c(&ch[..m], nn, &mut spec);
         pref[0] = 0.0;
         for b in 1..=(half_bins as usize) {
@@ -582,6 +597,41 @@ pub extern "C" fn analyze_spectra(
             out[obase + 2 * gn + i] = mag_sq as f32;
         }
     }
+}
+
+/// Like `analyze_spectra`, but applies the js/brir-fft-and-parsers.js auditory window internally
+/// (mode 0=full, 1=20 ms, 2=50 ms) instead of requiring pre-windowed input.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn analyze_spectra_windowed(
+    c0: usize,
+    c1: usize,
+    c2: usize,
+    c3: usize,
+    ch_len: i32,
+    nfft: i32,
+    fs: f64,
+    grid_ptr: usize,
+    grid_n: i32,
+    window_mode: i32,
+    out_ptr: usize,
+) {
+    let nn = n32(nfft);
+    let cl = n32(ch_len);
+    let gn = n32(grid_n);
+    let grid = unsafe { sl_f64_c(grid_ptr, gn) };
+    let out = unsafe { sl_f32(out_ptr, 4 * 3 * gn) };
+    let chs = [c0, c1, c2, c3];
+    let mut windowed: Vec<Vec<f32>> = Vec::with_capacity(4);
+    for &p in chs.iter() {
+        let ch = unsafe { sl_f32_c(p, cl) };
+        let mut w = vec![0.0f32; cl];
+        analyzer::apply_auditory_window(ch, fs, window_mode, &mut w);
+        windowed.push(w);
+    }
+    let slices: Vec<&[f32]> = windowed.iter().map(|v| v.as_slice()).collect();
+    let mut cache = std::mem::take(&mut sess().fft_cache);
+    analyze_spectra_impl(&mut cache, &slices, nn, fs, grid, out);
     sess().fft_cache = cache;
 }
 
@@ -832,4 +882,176 @@ pub extern "C" fn lufs(c0: usize, c1: usize, len: i32, fs: i32, coeff_ptr: usize
     let mzl = srl / cnt as f64;
     let mzr = srr / cnt as f64;
     -0.691 + 10.0 * (mzl + mzr).max(1e-20).log10()
+}
+
+// ---------------- analyzer exports (additive ABI-2, js/dsp-utilities.js + js/brir-fft-and-parsers.js ports) ----------------
+
+/// Biquad magnitude dB over a grid with caller trig tables.
+/// coeffs: f64 [b0,b1,b2,a1,a2]; out: f64[n] (accumulate if `accumulate != 0`).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn eval_biquad_grid_db(
+    coeff_ptr: usize,
+    cos_ptr: usize,
+    sin_ptr: usize,
+    cos2_ptr: usize,
+    sin2_ptr: usize,
+    n: i32,
+    out_ptr: usize,
+    accumulate: i32,
+) {
+    let nn = n32(n);
+    let c = unsafe { sl_f64_c(coeff_ptr, 5) };
+    let cos_w = unsafe { sl_f64_c(cos_ptr, nn) };
+    let sin_w = unsafe { sl_f64_c(sin_ptr, nn) };
+    let cos2_w = unsafe { sl_f64_c(cos2_ptr, nn) };
+    let sin2_w = unsafe { sl_f64_c(sin2_ptr, nn) };
+    let out = unsafe { sl_f64(out_ptr, nn) };
+    analyzer::eval_biquad_grid_db_trig(c, cos_w, sin_w, cos2_w, sin2_w, out, accumulate != 0);
+}
+
+/// Biquad magnitude dB over a grid, trig computed from frequencies.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn eval_biquad_grid_db_freqs(
+    coeff_ptr: usize,
+    freq_ptr: usize,
+    fs: f64,
+    n: i32,
+    out_ptr: usize,
+    accumulate: i32,
+) {
+    let nn = n32(n);
+    let c = unsafe { sl_f64_c(coeff_ptr, 5) };
+    let freqs = unsafe { sl_f64_c(freq_ptr, nn) };
+    let out = unsafe { sl_f64(out_ptr, nn) };
+    analyzer::eval_biquad_grid_db_freqs(c, freqs, fs, out, accumulate != 0);
+}
+
+/// Tilt cascade: coeffs f64[7*3] = [b0,b1,a1] per shelf, plus scalar trim dB.
+/// Writes (not accumulates) the full cascade dB curve into out f64[n].
+#[no_mangle]
+pub extern "C" fn eval_tilt_grid_db(
+    coeff_ptr: usize,
+    nsec: i32,
+    freq_ptr: usize,
+    fs: f64,
+    trim_db: f64,
+    n: i32,
+    out_ptr: usize,
+) {
+    let nn = n32(n);
+    let c = unsafe { sl_f64_c(coeff_ptr, (n32(nsec) * 3).max(0)) };
+    let freqs = unsafe { sl_f64_c(freq_ptr, nn) };
+    let out = unsafe { sl_f64(out_ptr, nn) };
+    analyzer::eval_first_order_cascade_grid_db(c, freqs, fs, trim_db, out);
+}
+
+/// Crossfeed grid contribution. Writes out f64[n].
+#[no_mangle]
+pub extern "C" fn eval_crossfeed_grid_db(
+    x_gain_sq: f64,
+    b0: f64,
+    a1: f64,
+    freq_ptr: usize,
+    fs: f64,
+    n: i32,
+    out_ptr: usize,
+) {
+    let nn = n32(n);
+    let freqs = unsafe { sl_f64_c(freq_ptr, nn) };
+    let out = unsafe { sl_f64(out_ptr, nn) };
+    analyzer::eval_crossfeed_grid_db(x_gain_sq, b0, a1, freqs, fs, out);
+}
+
+/// BRIR telemetry. chans: 4 f32 channel ptrs in ORIGINAL order;
+/// idx_ll/idx_rr select the telemetry ears; mag_sq: f32[4*gn] mapped
+/// [LL,LR,RL,RR]; grid: f64[gn]; out: f64[10] (see analyzer::brir_telemetry;
+/// energies written in the order the channels were passed).
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn brir_telemetry(
+    c0: usize,
+    c1: usize,
+    c2: usize,
+    c3: usize,
+    len: i32,
+    fs: f64,
+    idx_ll: i32,
+    idx_rr: i32,
+    magsq_ptr: usize,
+    grid_ptr: usize,
+    grid_n: i32,
+    out_ptr: usize,
+) {
+    let nn = n32(len);
+    let gn = n32(grid_n);
+    let chans = [
+        unsafe { sl_f32_c(c0, nn) },
+        unsafe { sl_f32_c(c1, nn) },
+        unsafe { sl_f32_c(c2, nn) },
+        unsafe { sl_f32_c(c3, nn) },
+    ];
+    let mag_sq = unsafe { sl_f32_c(magsq_ptr, 4 * gn) };
+    let grid = unsafe { sl_f64_c(grid_ptr, gn) };
+    let out = unsafe { sl_f64(out_ptr, 10) };
+    let il = (idx_ll.max(0) as usize).min(3);
+    let ir = (idx_rr.max(0) as usize).min(3);
+    analyzer::brir_telemetry(chans, il, ir, fs, mag_sq, grid, out);
+}
+
+/// EffeTune IR preparation (js/brir-fft-and-parsers.js). Input/output: channel-major f32
+/// [nch][len] (out capacity nch*len, filled [nch][out_frames]);
+/// meta: f64[2+2*nch] = [leading, startFrame, initialGains, finalGains].
+/// Returns out_frames.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn prepare_ir(
+    in_ptr: usize,
+    nch: i32,
+    len: i32,
+    fs: f64,
+    dc: i32,
+    co_ms: f64,
+    dt_pct: f64,
+    tr_pct: f64,
+    out_ptr: usize,
+    meta_ptr: usize,
+) -> i32 {
+    let nc = n32(nch);
+    let ln = n32(len);
+    if nc == 0 || ln == 0 {
+        return 0;
+    }
+    let input = unsafe { sl_f32_c(in_ptr, nc * ln) };
+    let out = unsafe { sl_f32(out_ptr, nc * ln) };
+    let meta = unsafe { sl_f64(meta_ptr, 2 + 2 * nc) };
+    analyzer::prepare_ir(input, nc, ln, fs, dc != 0, co_ms, dt_pct, tr_pct, out, meta) as i32
+}
+
+/// Kaiser-windowed sinc lowpass design (js/ash-toolset firwin). Returns n.
+#[no_mangle]
+pub extern "C" fn kaiser_lowpass(n: i32, cutoff: f64, beta: f64, out_ptr: usize) -> i32 {
+    let nn = n32(n);
+    if nn == 0 {
+        return 0;
+    }
+    let out = unsafe { sl_f64(out_ptr, nn) };
+    analyzer::kaiser_lowpass(nn, cutoff, beta, out);
+    nn as i32
+}
+
+/// Butterworth SOS design (js/ash-toolset). Returns section count.
+#[no_mangle]
+pub extern "C" fn butterworth_sos(cutoff: f64, fs: f64, order: i32, hp: i32, out_ptr: usize) -> i32 {
+    let max_sec = (((order.max(1) as usize) + 1) / 2).max(1);
+    let out = unsafe { sl_f64(out_ptr, max_sec * 5) };
+    analyzer::butterworth_sos(cutoff, fs, order, hp != 0, out) as i32
+}
+
+/// ITU-R BS.1770 K-weighting coefficients, flattened [s1, s2] (5 each).
+#[no_mangle]
+pub extern "C" fn bs1770_coeffs(fs: f64, out_ptr: usize) {
+    let out = unsafe { sl_f64(out_ptr, 10) };
+    analyzer::bs1770_coeffs(fs, out);
 }

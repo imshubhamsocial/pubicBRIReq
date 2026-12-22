@@ -3,7 +3,7 @@
      * 26. PRESET LIBRARY + SHARE LINKS (#p=)
      * ============================================================================
      * Named library entries (preset JSON + its paired 4ch BRIR) persisted in
-     * the same IndexedDB database as session restore (js/20), so a preset
+     * the same IndexedDB database as session restore (js/undo-redo.js), so a preset
      * travels with its IR instead of requiring manual slot-3 pairing.
      * Share links carry the preset (deflate + base64url) in the URL hash,
      * mirroring upstream EffeTune's #p= convention; decoding is verified

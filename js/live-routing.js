@@ -7,7 +7,7 @@
      * chain in realtime, and lets the user pick the playback output device
      * via AudioContext.setSinkId (Chromium). The stream source docks onto
      * the persistent input bus in parallel with the file <audio> element
-     * (see js/12), so switching sources never rebuilds the DSP branch.
+     * (see js/audio-engine.js), so switching sources never rebuilds the DSP branch.
      * Requires a secure context (HTTPS or localhost): getUserMedia,
      * setSinkId is unavailable on file://.
      */
@@ -1373,7 +1373,7 @@
       } else {
         setLiveDetail("liveDetailOutput", "system default");
       }
-      // DSP engine (upstream WASM via js/27, or WebAudio mirror fallback)
+      // DSP engine (upstream WASM via js/briq-worklet.js, or WebAudio mirror fallback)
       const ei = audioEngine.engineInfo;
       if (!ei) {
         setLiveDetail("liveDetailEngine", "—");
@@ -1492,7 +1492,7 @@
         refreshLiveDetails();
       });
       irLatSel?.addEventListener("change", () => {
-        // Persisted override read by the js/27 converter; null = preset value.
+        // Persisted override read by the js/briq-worklet.js converter; null = preset value.
         const v = irLatSel.value === "preset" ? null : parseInt(irLatSel.value, 10);
         saveLivePrefs({ irLatency: v });
         if (typeof scheduleAudioDspUpdate === "function") scheduleAudioDspUpdate();

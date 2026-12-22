@@ -370,7 +370,7 @@
 
     // "+ Stage" creation: non-PEQ utility stages previously could only
     // arrive via an imported preset. Defaults follow the same parameter
-    // semantics the analyzer/live kernels interpret (js/04, js/12).
+    // semantics the analyzer/live kernels interpret (js/calculation-engine.js, js/audio-engine.js).
     const ADD_STAGE_DEFAULTS = {
       "Volume": { vl: 0 },
       "IR Reverb": { dw: -15, de: true, dl: 0, pd: 0, dc: false, co: 0, dt: 100, tr: 100 },

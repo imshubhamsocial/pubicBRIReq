@@ -4,7 +4,7 @@
  * ============================================================================
  * Loads vendor/upmix71/upmix71*.wasm (Rust core ABI 5, native/upmix71/,
  * rustfft): partitioned FFT convolution of the 16-path BRIR/HRTF set with
- * an 8x8 routing matrix (upstream ASH/E-APO modes, js/28). Node is 8-in /
+ * an 8x8 routing matrix (upstream ASH/E-APO modes, js/upmix71.js). Node is 8-in /
  * 2-out discrete; missing input channels are zero-filled staging slots.
  * Protocol: init{wasmBytes} -> uploadIRs{data:16*taps} -> setParams{data:128}
  *           -> loadIR -> setParams... (params taps word must precede loadIR)

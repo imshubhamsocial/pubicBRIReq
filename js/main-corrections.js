@@ -118,6 +118,7 @@
 
       const evalBandInto = (band, outArr) => {
         const c = computeBiquadCoeffs(band.t, band.f, band.g, band.q, fs);
+        if (typeof evalBiquadGridDbWasm === "function" && evalBiquadGridDbWasm(c, subCosW, subSinW, subCos2W, subSin2W, outArr, false)) return;
         for (let k = 0; k < nSub; k++) {
           outArr[k] = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, subCosW[k], subSinW[k], subCos2W[k], subSin2W[k])));
         }
@@ -360,6 +361,7 @@
       const evalBandCurve = (band) => {
         const out = new Float64Array(N_PTS);
         const c = computeBiquadCoeffs(band.t, band.f, band.g, band.q, fs);
+        if (typeof evalBiquadGridDbWasm === "function" && evalBiquadGridDbWasm(c, cosW, sinW, cos2W, sin2W, out, false)) return out;
         for (let k = 0; k < N_PTS; k++) {
           out[k] = 10.0 * fastLog10(Math.max(1e-30, evalBiquadMagSq(c, cosW[k], sinW[k], cos2W[k], sin2W[k])));
         }

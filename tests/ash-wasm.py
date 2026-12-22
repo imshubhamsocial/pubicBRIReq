@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ASH WASM-core gates (native/ash-core via js/22 worker glue):
+"""ASH WASM-core gates (native/ash-core via js/ash-worker.js worker glue):
 
 For each golden config: synthesize with the ash-core WASM workers (the
 only engine — there is no JS fallback) and diff the BRIR against the
@@ -225,7 +225,7 @@ def main():
             print(f"== LUFS wasm={lu['wk']} expected={EXPECTED_LUFS}")
             if lu["wk"] is None or abs(lu["wk"] - EXPECTED_LUFS) > 0.05:
                 fails.append(f"LUFS wasm {lu['wk']} vs expected {EXPECTED_LUFS}")
-            # Capture-pair gate (js/17 captureDirs via worker, both rates)
+            # Capture-pair gate (js/ash-synthesis.js captureDirs via worker, both rates)
             for exportFs in (44100, 48000):
                 cap = page.evaluate(CAPTURE_JS, {"exportFs": exportFs})
                 print(f"== capture @{exportFs}Hz {json.dumps(cap)}")

@@ -1043,7 +1043,7 @@ fn topology_paths(
     }
 }
 
-/// RBJ biquad design (same formulas as the app's js/02 reference).
+/// RBJ biquad design (same formulas as the app's js/dsp-utilities.js reference).
 /// type: 0 pk, 1 lp, 2 hp, 3 ls, 4 hs, 5 bp, 6 no, 7 ap.
 fn design_rbj(ty: i32, f0: f64, gain_db: f64, q: f64, fs: f64) -> Option<Coefs> {
     let fc = f0.clamp(1.0, fs * 0.495);

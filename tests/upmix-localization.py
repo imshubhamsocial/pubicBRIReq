@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Objective localization bench for Virtual Surround (js/28).
+"""Objective localization bench for Virtual Surround (js/upmix71.js).
 
 Generates (or falls back to a synthetic set), then renders each virtual
 speaker solo (mono pink noise in) through the mirror stage and measures:
 ITD (GCC-PHAT lag), ILD (full-band energy ratio), IACC (max normalized
 cross-correlation in +-1 ms), direct-window energy ratio (measured window,
-js/28 measureDirectWindow), spectral centroid. Report + sanity gates only:
+js/upmix71.js measureDirectWindow), spectral centroid. Report + sanity gates only:
 ipsi ear must dominate for lateral speakers, center must stay near 0 ILD in
 the enhanced profile. Self-contained: spawns its own server on 8142.
 """

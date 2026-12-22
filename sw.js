@@ -9,18 +9,18 @@
  * local and deterministic. Unversioned vendor assets use
  * stale-while-revalidate. Navigations are never intercepted (fresh HTML
  * per deploy) and cross-origin ASH datasets are left to the IndexedDB
- * dataset caches in js/16.
+ * dataset caches in js/ash-toolset.js.
  *
  * Nothing is retained in memory for speed: Cache Storage is disk-backed,
  * the worker process is browser-terminated when idle, and the ASH worker
- * pool lifecycle in js/23 is unchanged (10 s idle teardown).
+ * pool lifecycle in js/ash-worker-pool.js is unchanged (10 s idle teardown).
  *
  * Keep APP_ASSET_V in sync with the `?v=` cache-buster on the script tags
  * in index.html; bump both together on every JS/WASM change.
  */
-const APP_ASSET_V = "20261222-2";
+const APP_ASSET_V = "20261222-5";
 const APP_CACHE = `mybrir-app-${APP_ASSET_V}`;
-// "ash-core-v2" is owned by js/23/js/22 (fetch-controlled WASM cache) and
+// "ash-core-v2" is owned by js/ash-worker-pool.js/js/ash-worker.js (fetch-controlled WASM cache) and
 // must survive service-worker updates.
 const KEEP_CACHES = [APP_CACHE, "ash-core-v2"];
 
@@ -31,17 +31,17 @@ const KEEP_CACHES = [APP_CACHE, "ash-core-v2"];
 // browser terminates when idle; page heap is unaffected. Per-URL failures
 // are tolerated (allSettled) so one missing asset cannot abort install.
 const PRECACHE_PATHS = [
-  "js/01-targets-and-state.js", "js/02-dsp-utilities.js", "js/03-brir-fft-and-parsers.js",
-  "js/04-calculation-engine.js", "js/05-pipeline-rendering.js", "js/06-peq-workbench.js",
-  "js/07-graph-rendering.js", "js/08-ui-wiring.js", "js/09-main-corrections.js",
-  "js/10-graph-interaction.js", "js/11-export-handlers.js", "js/12-audio-engine.js",
-  "js/13-audio-controls.js", "js/24-live-routing.js", "js/27a-briq-program.js",
-  "js/27-briq-worklet.js",
-  "js/14-mushra-loudness-and-generation.js", "js/15-mushra-audition.js",
-  "js/16a-ash-catalog.js", "js/16-ash-toolset.js", "js/17-ash-synthesis.js",
-  "js/23-ash-worker-pool.js", "js/18-ui-tabs.js", "js/19-theme.js",
-  "js/20-undo-redo.js", "js/26-preset-library.js", "js/21-intro-screen.js",
-  "js/28-upmix71.js", "js/29-upmix71-synth.js", "js/22-ash-worker.js",
+  "js/targets-and-state.js", "js/dsp-utilities.js", "js/brir-fft-and-parsers.js",
+  "js/calculation-engine.js", "js/pipeline-rendering.js", "js/peq-workbench.js",
+  "js/graph-rendering.js", "js/ui-wiring.js", "js/main-corrections.js",
+  "js/graph-interaction.js", "js/export-handlers.js", "js/audio-engine.js",
+  "js/audio-controls.js", "js/live-routing.js", "js/briq-program.js",
+  "js/briq-worklet.js",
+  "js/mushra-loudness-and-generation.js", "js/mushra-audition.js",
+  "js/ash-catalog.js", "js/ash-toolset.js", "js/ash-synthesis.js",
+  "js/ash-worker-pool.js", "js/ui-tabs.js", "js/theme.js",
+  "js/undo-redo.js", "js/preset-library.js", "js/intro-screen.js",
+  "js/upmix71.js", "js/upmix71-synth.js", "js/ash-worker.js",
   "vendor/ash-core/ash-core.wasm", "vendor/ash-core/ash-core-simd.wasm",
   "vendor/briq/briq.wasm", "vendor/briq/briq-simd.wasm"
 ];
