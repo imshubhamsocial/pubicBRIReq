@@ -76,15 +76,20 @@ const ptr = ex.peak_ir_reserve(16 * TAPS);
 new Float32Array(ex.memory.buffer).set(ir, ptr / 4);
 new Float32Array(ex.memory.buffer).set(weights, ex.staging_ptr() / 4);
 
+// Forced runs: each band through one implementation only, then compared.
+const BANDS = [[10, 19000, "all"], [10, 120, "low"], [800, 1200, "mid"]];
+const jsRun = BANDS.map(([lo, hi, name]) => ({ name, db: jsPeak(lo, hi) }));
+const wasmRun = BANDS.map(([lo, hi, name]) => ({ name, db: ex.peak_db_from_ir(TAPS, SR, lo, hi) }));
+
 let worst = 0, failed = 0;
-for (const [lo, hi, name] of [[10, 19000, "all"], [10, 120, "low"], [800, 1200, "mid"]]) {
-  const want = jsPeak(lo, hi);
-  const got = ex.peak_db_from_ir(TAPS, SR, lo, hi);
-  const diff = Math.abs(want - got);
+for (let i = 0; i < BANDS.length; i++) {
+  const name = BANDS[i][2];
+  const js = jsRun[i].db, wasm = wasmRun[i].db;
+  const diff = Math.abs(js - wasm);
   worst = Math.max(worst, diff);
   const ok = diff <= 0.05;
   if (!ok) failed++;
-  console.log(`${name.padEnd(4)} js=${want.toFixed(3)} dB  rust=${got.toFixed(3)} dB  diff=${diff.toExponential(2)} dB  ${ok ? "PASS" : "FAIL"}`);
+  console.log(`${name.padEnd(4)} forced-JS=${js.toFixed(3)} dB  forced-WASM=${wasm.toFixed(3)} dB  diff=${diff.toExponential(2)} dB  ${ok ? "PASS" : "FAIL"}`);
 }
 console.log(`worst diff ${worst.toExponential(2)} dB -> ${failed ? "FAIL" : "ALL PASS"}`);
 process.exit(failed ? 1 : 0);
