@@ -1,5 +1,8 @@
     async function setMushraAudition(key) {
       if (!mushraState.active) return;
+      // Mutual exclusion with the Atmos player (own context): auditioning
+      // here resumes/plays the main context, so stop Atmos first.
+      if (window.__atmosPlayer?.state().playing && typeof stopAtmos === "function") stopAtmos();
       if (!audioEngine.trackLoaded) {
         showToast("Load at least one audio test track first to audition MUSHRA stimuli.", "warn");
         return;

@@ -138,9 +138,10 @@
           showToast("No listener HRTF loaded — select a listener (or upload a .sofa) and generate again.", "error");
           return;
         }
-        const selectedSpaceId = document.getElementById("ashSpaceSelect").value;
+        const selectedSpaceId = opts?.spaceId || document.getElementById("ashSpaceSelect").value;
         if (!ashState.loadedRoomIr || ashState.loadedRoomIr.id !== selectedSpaceId) {
-          await fetchSelectedRoomFile();
+          if (typeof loadRoomById === "function") await loadRoomById(selectedSpaceId, document.getElementById("ashRoomStatusPill"));
+          else await fetchSelectedRoomFile();
         }
         const room = ashState.loadedRoomIr || { id: "AS-148", name: "Anechoic Chamber - AS-148", rt60: 0, channels: null };
         const spaceRec = ashState.spaces.find((s) => s.id === selectedSpaceId) || null;

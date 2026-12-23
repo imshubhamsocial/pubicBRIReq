@@ -43,6 +43,7 @@ respectfully if a request rests on a wrong premise.
 | Bounds button handler (dedicated, `aria-pressed`) + speaker-target select handler | `js/mushra-audition.js` |
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/audio-engine.js`, IR prep in `js/brir-fft-and-parsers.js` |
 | Realtime WASM engine (briq program compiler + worklet bridge) | `js/briq-worklet.js`, `js/briq-program.js`, processor `js/briq-processor.js`; Rust core `native/briq/`, built to `vendor/briq/` |
+| Atmos decode engine: upstream OpenJOC WASM (Apache-2.0) → 12 canonical speaker slots → dedicated 12-speaker upmix71 stage (identity routing, HRIR/room-BRIR fold) → main `dspInputBus` (the EffeTune chain). While Atmos plays, the IR Reverb stage is dry-bypassed by live parameter patch and Virtual Surround is forced inactive (`window.__atmosChainActive` gates `isUpmix71ActiveForRebuild`); both restore on stop. Packet PTS omitted for demuxed E-AC-3 (AUs are a fixed 1536 samples); seek runs on AU indices. Speaker directions follow OpenJOC's virtual-speaker geometry (`ATMOS_DIRS`); each IR path is energy-normalized so the fold is level-neutral. The decoder runs unity dialnorm (the calibrated default is ~13 dB down and targets AVR-level calibration this browser player lacks). The Atmos tab is a full player: session-only named playlists over a shared track pool, metadata/artwork probed from file slices, repeat/shuffle, skim-to-seek, per-speaker solo/mute, and its own room selector for BRIR generation (the listener still comes from BRIR & Calibration) | `vendor/openjoc/` (pinned, see VERSION.txt); `js/atmos-worker.js`, `js/atmos-ring-processor.js`, `js/atmos-player.js`; Atmos gains/mutes/solo, repeat/shuffle and `roomId` in `state.atmos` |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/ash-toolset.js` |
 | ASH synthesis pipeline (must follow upstream order — see its header comment) | `js/ash-synthesis.js` |
 | ASH worker pool/session (elev-partitioned, order-preserving) + worker grid build | `js/ash-worker-pool.js` (loaded after `ash-synthesis.js`; `ash-worker.js` is the worker script, **not** a page `<script>`) |
@@ -54,6 +55,7 @@ respectfully if a request rests on a wrong premise.
 | Theme logic | `js/theme.js` **and** the inline resolver in `index.html` `<head>` — keep both in sync |
 | MUSHRA generation/LUFS | `js/mushra-loudness-and-generation.js` |
 | MUSHRA deck/reveal | `js/mushra-audition.js` |
+| Atmos (E-AC-3 JOC) player tab: OpenJOC WASM FFI wrapper, MP4/M4A demux, decode worker + ring worklet + generalized upmix stage | `js/atmos-player.js` (page script), `js/atmos-worker.js`, `js/atmos-ring-processor.js` (neither is a page script), `vendor/openjoc/openjoc.wasm` |
 
 ## Invariants — do not break
 

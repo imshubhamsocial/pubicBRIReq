@@ -10,7 +10,7 @@
      * ============================================================================
      */
     (function initUiTabs() {
-      const TAB_IDS = ["analyze", "live", "mushra"];
+      const TAB_IDS = ["analyze", "live", "mushra", "atmos"];
       const TAB_MIGRATE = { listen: "analyze", eq: "analyze", synthesize: "binaural", binaural: "mushra", export: "analyze" };
       const LS_KEY = "biriUiActiveTab";
 
@@ -196,7 +196,7 @@
       const tabButtons = Array.from(document.querySelectorAll("[data-ui-tab-btn]"));
       const panels = Array.from(document.querySelectorAll("[data-ui-tab-panel]"));
 
-      const tabScrollY = { analyze: 0, live: 0, mushra: 0 };
+      const tabScrollY = { analyze: 0, live: 0, mushra: 0, atmos: 0 };
       function activateTab(id, focusBtn = false) {
         if (TAB_MIGRATE[id]) id = TAB_MIGRATE[id];
         if (!TAB_IDS.includes(id)) id = "analyze";
@@ -215,6 +215,9 @@
           panel.hidden = !panel.getAttribute("data-ui-tab-panel").split(/\s+/).includes(id);
         }
         window.__uiActiveTab = id;
+        // Atmos tab: its HRIR/room-set line tracks state changed elsewhere
+        // (listener loaded in BRIR & Calibration, restored room set).
+        if (id === "atmos" && typeof syncAtmosPanelFromState === "function") syncAtmosPanelFromState();
         // Re-sync analyser taps immediately: the meter loop may be asleep
         // (js/audio-engine.js rAF sleep), so it cannot be relied on to notice the switch.
         if (typeof syncMeterTap === "function") syncMeterTap();

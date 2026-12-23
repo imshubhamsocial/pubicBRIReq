@@ -117,7 +117,9 @@ async function makeInstance(relPath) {
   const bytes = readFileSync(join(ROOT, relPath));
   const { instance } = await WebAssembly.instantiate(bytes, {});
   const ex = instance.exports;
-  if (ex.abi_version() !== 5) throw new Error(`ABI version mismatch (expected 5) in ${relPath}`);
+  // ABI 6 generalizes to 16 speakers/slots but keeps every ABI-5 offset, so
+  // this 8x8 oracle drives the new core with a legacy 128-word block.
+  if (ex.abi_version() < 5) throw new Error(`ABI version mismatch (expected >=5) in ${relPath}`);
   return { ex, part: ex.partition_size() };
 }
 function uploadIrs(inst) {
@@ -284,5 +286,129 @@ function mcBlocks512() {
     blocks.push(slots);
   }
   return blocks;
+}
+// --- ABI 6 extension: 16 speakers/slots, extension-block routing ---
+// Same direct-convolution oracle generalized to the ABI-6 addressing
+// (legacy 8x8 block, then rows 0..8 x slots 8..16, then rows 8..16).
+const SPK_G = 16, SLOT_G = 16;
+const paramCoef = (p, s, c) => s < 8
+  ? (c < 8 ? p[s * 8 + c] : p[128 + s * 8 + (c - 8)])
+  : p[128 + 64 + (s - 8) * 16 + c];
+const paramGainIdx = (s) => s < 8 ? 64 + s : 320 + (s - 8);
+const paramDelayIdx = (s) => s < 8 ? 72 + s : 328 + (s - 8);
+const paramFracIdx = (s) => s < 8 ? 83 + s : 336 + (s - 8);
+function makeOracleGen(params, irsG) {
+  const dz = 1 - Math.exp(-1 / (0.010 * SR));
+  const exact = params[81] > 0.5;
+  const hist = Array.from({ length: SPK_G }, () => []);
+  const cur = Float64Array.from({ length: SPK_G }, (_, s) => params[paramGainIdx(s)]);
+  let curPre = params[80];
+  let t = 0;
+  const [lb0, lb1, lb2, la1, la2] = params.subarray(91, 96);
+  let lpx1 = 0, lpx2 = 0, lpy1 = 0, lpy2 = 0;
+  return function block(inSlots) {
+    const len = inSlots[0].length, outL = [], outR = [];
+    for (let i = 0; i < len; i++, t++) {
+      if (exact) curPre = params[80];
+      else curPre += dz * (params[80] - curPre);
+      for (let s = 0; s < SPK_G; s++) {
+        if (exact) cur[s] = params[paramGainIdx(s)];
+        else cur[s] += dz * (params[paramGainIdx(s)] - cur[s]);
+        let sig = 0;
+        for (let c = 0; c < SLOT_G; c++) {
+          const co = paramCoef(params, s, c);
+          if (co) sig += inSlots[c][i] * co;
+        }
+        if (s === 3) {
+          const lp = lb0 * sig + lb1 * lpx1 + lb2 * lpx2 - la1 * lpy1 - la2 * lpy2;
+          lpx2 = lpx1; lpx1 = sig; lpy2 = lpy1; lpy1 = lp; sig = lp;
+        }
+        hist[s].push(f32(sig * cur[s]));
+      }
+      let accL = 0, accR = 0;
+      for (let s = 0; s < SPK_G; s++) {
+        const delayF = params[paramDelayIdx(s)] + params[paramFracIdx(s)];
+        for (let ear = 0; ear < 2; ear++) {
+          const hbase = (s * 2 + ear) * TAPS;
+          let sum = 0;
+          const h = hist[s];
+          for (let k = 0; k < TAPS; k++) {
+            const pos = t - delayF - k;
+            const idx = Math.floor(pos);
+            if (idx < -1) break;
+            const f = pos - idx;
+            // Zero-padded history for the fractional blend at the stream
+            // start (matches the core's ring read of unwritten zeros).
+            const xa = idx >= 0 ? h[idx] : 0;
+            const xb = idx + 1 >= 0 && idx + 1 < h.length ? h[idx + 1] : 0;
+            const v = f > 0 ? xa * (1 - f) + xb * f : xa;
+            sum += v * irsG[hbase + k];
+          }
+          if (ear === 0) accL += sum; else accR += sum;
+        }
+      }
+      outL.push(accL * curPre);
+      outR.push(accR * curPre);
+    }
+    return [Float64Array.from(outL), Float64Array.from(outR)];
+  };
+}
+{
+  regenIrs(1024, 400);
+  // 32 paths (16 speakers x 2 ears) with distinct per-path content.
+  const irsG = new Float32Array(2 * SPK_G * TAPS);
+  let sg = 777;
+  const rg = () => { sg = (sg * 1103515245 + 12345) & 0x7fffffff; return sg / 0x40000000 - 1; };
+  for (let p = 0; p < 2 * SPK_G; p++) {
+    for (let k = 0; k < TAPS; k++) irsG[p * TAPS + k] = rg() * Math.exp(-k / 400) * 0.3;
+    irsG[p * TAPS + ((p * 53) % 300)] += 0.6;
+  }
+  const ptr = ex.ir_reserve(2 * SPK_G * TAPS);
+  if (!ptr) throw new Error("ir_reserve (generalized) returned null");
+  new Float32Array(ex.memory.buffer, ptr, 2 * SPK_G * TAPS).set(irsG);
+  // 12-speaker Atmos-like identity routing across the 8/8 boundary:
+  // speakers 0..7 in the legacy block, 8..11 in the extension block.
+  const params = new Float32Array(352);
+  for (let s = 0; s < 12; s++) {
+    if (s < 8) params[s * 8 + s] = 1;
+    else params[128 + 64 + (s - 8) * 16 + s] = 1;
+  }
+  for (let s = 0; s < SPK_G; s++) {
+    params[paramGainIdx(s)] = s < 12 ? 0.9 - 0.05 * s : 0;
+    params[paramDelayIdx(s)] = s >= 8 ? (s - 8) : 0;
+    params[paramFracIdx(s)] = s >= 10 ? 0.5 : 0;
+  }
+  params[80] = 0.5; params[81] = 1; params[82] = TAPS;
+  ex.init(SR);
+  memOf(inst128).set(params, ex.params_ptr() / 4);
+  ex.load_ir();
+  const oracle = makeOracleGen(params, irsG);
+  const st = ex.staging_ptr() / 4, mf = ex.max_frames();
+  let maxAbs = 0, se = 0, sr = 0;
+  let sn = 424242;
+  const rn = () => { sn = (sn * 1103515245 + 12345) & 0x7fffffff; return sn / 0x40000000 - 1; };
+  for (let b = 0; b < 12; b++) {
+    const inSlots = Array.from({ length: SLOT_G }, () => new Float32Array(PART));
+    for (let i = 0; i < PART; i++) {
+      for (let c = 0; c < 12; c++) inSlots[c][i] = rn() * 0.3;
+      inSlots[b % 12][i] += 0.2;
+    }
+    const mem32 = memOf(inst128);
+    for (let c = 0; c < SLOT_G; c++) mem32.set(inSlots[c], st + c * mf);
+    ex.process(ex.staging_ptr(), ex.staging_ptr() + SPK_G * mf * 4, ex.staging_ptr() + (SPK_G + 1) * mf * 4, PART);
+    const gotL = mem32.subarray(st + SPK_G * mf, st + SPK_G * mf + PART);
+    const gotR = mem32.subarray(st + (SPK_G + 1) * mf, st + (SPK_G + 1) * mf + PART);
+    const [refL, refR] = oracle(inSlots);
+    for (let i = 0; i < PART; i++) {
+      for (const [g, r] of [[gotL[i], refL[i]], [gotR[i], refR[i]]]) {
+        maxAbs = Math.max(maxAbs, Math.abs(g - r));
+        se += (g - r) ** 2; sr += r ** 2;
+      }
+    }
+  }
+  const relDb = 10 * Math.log10(Math.max(se, 1e-30) / Math.max(sr, 1e-30));
+  const ok = maxAbs < 5e-4 && relDb < -90;
+  console.log(`Generalized 12-speaker identity (ABI 6): maxAbs=${maxAbs.toExponential(2)} residual=${relDb.toFixed(1)} dB rel ${ok ? "PASS" : "FAIL"}`);
+  if (!ok) fail++;
 }
 process.exit(fail ? 1 : 0);

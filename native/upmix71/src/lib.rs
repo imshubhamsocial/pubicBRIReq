@@ -1,6 +1,6 @@
-//! Virtual-surround upmix + binaural fold core (WASM, ABI 5).
+//! Virtual-surround upmix + binaural fold core (WASM, ABI 6).
 //!
-//! Chain per 128-frame quantum: up to 8 input slots -> 8x8 routing matrix
+//! Chain per 128-frame quantum: up to 16 input slots -> routing matrix
 //! (upstream ASH/E-APO modes: stereo upmix A/B, true 5.1/7.1 with C+SUB,
 //! 7.1 downmix; see js/upmix71.js computeUpmix71Routing) -> per-speaker dezippered
 //! gains + ring-buffer delays -> partitioned overlap-save convolution
@@ -21,17 +21,24 @@ mod convolver;
 
 use convolver::{Convolver, DelayFrac, SPK};
 
-const SLOTS: usize = 8;
+const SLOTS: usize = 16;
 const MAXTAPS: usize = 65536;
 const MAXF: usize = 1024;
-const PARAM_WORDS: usize = 128;
+const PARAM_WORDS: usize = 352;
 /// Frontend quantum: routing/gain-ramp chunk fed to the convolver.
 const Q: usize = 128;
 /// Preamp ring depth (power of two; drain lag is at most the 512 latency).
 const PRE_RING: usize = 4096;
 const DEFAULT_HIST_RING: usize = 4096;
 
-const PARAM_COEF: usize = 0; // 64: [spk][slot] routing matrix
+// ABI 6 param layout keeps every ABI-5 offset (legacy block 0..127) and
+// adds an extension block for speakers/slots 8..15, so legacy 8x8 renders
+// are numerically unchanged. Routing coef(s,c):
+//   s<8, c<8   -> PARAM_COEF + s*8 + c            (legacy 8x8 block)
+//   s<8, c>=8  -> PARAM_EXT_COEF + s*8 + (c-8)    (64 words @128)
+//   s>=8       -> PARAM_EXT_COEF + 64 + (s-8)*16 + c (128 words)
+// Gains/delays/fracs for s>=8 live in the matching EXT blocks.
+const PARAM_COEF: usize = 0; // 64: legacy [spk 0..8][slot 0..8] routing matrix
 const PARAM_GAIN: usize = 64; // 8: linear target gains (mute = 0)
 const PARAM_DELAY: usize = 72; // 8: integer delay samples (truncated in core)
 const PARAM_PREAMP: usize = 80; // 1: linear target
@@ -39,9 +46,49 @@ const PARAM_EXACT: usize = 81; // 1: 1 = snap gains + no dither (E-APO exact)
 const PARAM_TAPS: usize = 82; // 1: active IR tap count (1..=MAXTAPS)
 const PARAM_FRAC: usize = 83; // 8: fractional delay 0..1 per speaker (linear interp)
 const PARAM_LFE: usize = 91; // 5: RBJ LP b0 b1 b2 a1 a2 for speaker 3 (Enhanced LFE row)
+const PARAM_EXT_COEF: usize = 128; // 192: extension routing (see above)
+const PARAM_EXT_GAIN: usize = 320; // 8: gains for speakers 8..16
+const PARAM_EXT_DELAY: usize = 328; // 8: delays for speakers 8..16
+const PARAM_EXT_FRAC: usize = 336; // 8: frac delays for speakers 8..16
+
+fn coef_at(p: &[f32; PARAM_WORDS], s: usize, c: usize) -> f32 {
+    if s < 8 {
+        if c < 8 {
+            p[PARAM_COEF + s * 8 + c]
+        } else {
+            p[PARAM_EXT_COEF + s * 8 + (c - 8)]
+        }
+    } else {
+        p[PARAM_EXT_COEF + 64 + (s - 8) * 16 + c]
+    }
+}
+
+fn gain_at(p: &[f32; PARAM_WORDS], s: usize) -> f32 {
+    if s < 8 {
+        p[PARAM_GAIN + s]
+    } else {
+        p[PARAM_EXT_GAIN + (s - 8)]
+    }
+}
+
+fn delay_at(p: &[f32; PARAM_WORDS], s: usize) -> f32 {
+    if s < 8 {
+        p[PARAM_DELAY + s]
+    } else {
+        p[PARAM_EXT_DELAY + (s - 8)]
+    }
+}
+
+fn frac_at(p: &[f32; PARAM_WORDS], s: usize) -> f32 {
+    if s < 8 {
+        p[PARAM_FRAC + s]
+    } else {
+        p[PARAM_EXT_FRAC + (s - 8)]
+    }
+}
 
 static mut PARAMS: [f32; PARAM_WORDS] = [0.0; PARAM_WORDS];
-static mut STAGING: [f32; 10 * MAXF] = [0.0; 10 * MAXF];
+static mut STAGING: [f32; (16 + 2) * MAXF] = [0.0; (16 + 2) * MAXF];
 static mut IR_STAGING: Vec<f32> = Vec::new();
 
 fn read_params() -> [f32; PARAM_WORDS] {
@@ -128,7 +175,7 @@ impl Engine {
         for s in 0..SPK {
             self.route_off[s] = self.route_entries.len();
             for c in 0..SLOTS {
-                let coef = p[PARAM_COEF + s * SLOTS + c];
+                let coef = coef_at(&p, s, c);
                 if coef != 0.0 {
                     self.route_entries.push(RouteEntry { slot: c as u8, coef });
                 }
@@ -149,7 +196,7 @@ impl Engine {
         // semantics; load_ir runs reset after params are uploaded).
         let p = read_params();
         for s in 0..SPK {
-            self.cur_gain[s] = p[PARAM_GAIN + s];
+            self.cur_gain[s] = gain_at(&p, s);
         }
         self.cur_preamp = p[PARAM_PREAMP];
         self.abs_in = 0;
@@ -185,7 +232,7 @@ impl Engine {
         if exact {
             self.cur_preamp = p[PARAM_PREAMP];
             for s in 0..SPK {
-                self.cur_gain[s] = p[PARAM_GAIN + s];
+                self.cur_gain[s] = gain_at(&p, s);
             }
             for i in 0..take {
                 self.prestash[(abs0 + i) & (PRE_RING - 1)] = self.cur_preamp;
@@ -195,7 +242,7 @@ impl Engine {
                 self.cur_preamp += dz * (p[PARAM_PREAMP] - self.cur_preamp);
                 self.prestash[(abs0 + i) & (PRE_RING - 1)] = self.cur_preamp;
                 for s in 0..SPK {
-                    self.cur_gain[s] += dz * (p[PARAM_GAIN + s] - self.cur_gain[s]);
+                    self.cur_gain[s] += dz * (gain_at(&p, s) - self.cur_gain[s]);
                     self.gain_ramp[s * Q + i] = self.cur_gain[s];
                 }
             }
@@ -273,7 +320,26 @@ fn ensure_engine() -> &'static mut Engine {
 
 #[no_mangle]
 pub extern "C" fn abi_version() -> u32 {
-    5
+    6
+}
+
+/// Maximum speaker count the core is compiled for (8 legacy speakers may
+/// be active; the rest stay inert while their gains/routes are zero).
+#[no_mangle]
+pub extern "C" fn spk_count() -> i32 {
+    SPK as i32
+}
+
+/// Maximum input slot count (staging layout: slots, then outL, outR).
+#[no_mangle]
+pub extern "C" fn slot_count() -> i32 {
+    SLOTS as i32
+}
+
+/// Parameter block size in f32 words (ABI 6).
+#[no_mangle]
+pub extern "C" fn param_words() -> i32 {
+    PARAM_WORDS as i32
 }
 
 #[no_mangle]
@@ -366,8 +432,8 @@ pub extern "C" fn load_ir() {
     e.reset();
 }
 
-/// Process one quantum. in_base points at staging slot 0 (8 input slots of
-/// MAXF words each follow); out_l/out_r point at staging output slots 8/9.
+/// Process one quantum. in_base points at staging slot 0 (16 input slots of
+/// MAXF words each follow); out_l/out_r point at staging output slots 16/17.
 /// The worklet always calls with frames == 128.
 #[no_mangle]
 pub extern "C" fn process(in_base: usize, out_l: usize, out_r: usize, frames: i32) {
@@ -397,12 +463,12 @@ pub extern "C" fn process(in_base: usize, out_l: usize, out_r: usize, frames: i3
         let mut delay_frac: DelayFrac = [(0, 0.0); SPK];
         let mut active = [false; SPK];
         for s in 0..SPK {
-            let dv = p[PARAM_DELAY + s];
+            let dv = delay_at(&p, s);
             let delay = if dv <= 0.0 { 0i32 } else { dv as i32 };
-            let frac = p[PARAM_FRAC + s].clamp(0.0, 1.0);
+            let frac = frac_at(&p, s).clamp(0.0, 1.0);
             delay_frac[s] = (delay, frac);
             let row_nonzero = e.route_off[s + 1] > e.route_off[s];
-            active[s] = row_nonzero && !(e.cur_gain[s] == 0.0 && p[PARAM_GAIN + s] == 0.0);
+            active[s] = row_nonzero && !(e.cur_gain[s] == 0.0 && gain_at(&p, s) == 0.0);
         }
         let hist_ring = e.hist_ring;
         let abs_end = e.abs_in;

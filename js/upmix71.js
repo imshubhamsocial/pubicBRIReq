@@ -11,7 +11,7 @@
      * gain_adjust 0.6237: front 0.62, side 0.44, rear 0.31, center 0.44;
      * sides/rears are pure difference signals; SUB row silent).
      * ============================================================================ */
-    const UPMIX71_ASSET_V = "20261222-2";
+    const UPMIX71_ASSET_V = "20261222-22";
     const UPMIX71_SPEAKERS = ["FL", "FR", "C", "LFE", "SL", "SR", "RL", "RR"];
     const UPMIX71_DEFAULTS = {
       FL:  { gainDb: 0.0, muted: false, azimuthDeg: -30, elevationDeg: 0 },
@@ -294,15 +294,32 @@
       return worst > 0 ? 20.0 * Math.log10(worst) : 0;
     }
 
-    // 128-word parameter block (ABI 5) shared by the WASM core and mirror:
-    // 0..63 routing matrix [spk][slot], 64..71 gains, 72..79 delays,
+    // 352-word parameter block (ABI 6) shared by the WASM core and mirror.
+    // Legacy block (ABI-5 offsets unchanged): 0..63 routing matrix
+    // [spk 0..8][slot 0..8] stride 8, 64..71 gains, 72..79 delays,
     // 80 preamp lin, 81 exact-profile flag, 82 taps, 83..90 fractional
     // delays, 91..95 LFE lowpass (RBJ LP 120 Hz) coefficients.
+    // Extension (speakers/slots 8..16): 128..191 coef rows 0..8 x slots
+    // 8..16, 192..319 coef rows 8..16 x slots 0..16, 320.. gains,
+    // 328.. delays, 336.. frac delays. See coef live helpers below.
+    const UPMIX71_PARAM_WORDS = 352;
+    function upmix71ParamCoef(p, s, c) {
+      if (s < 8) return c < 8 ? p[s * 8 + c] : p[128 + s * 8 + (c - 8)];
+      return p[128 + 64 + (s - 8) * 16 + c];
+    }
+    function upmix71ParamSetCoef(p, s, c, v) {
+      if (s < 8) { if (c < 8) p[s * 8 + c] = v; else p[128 + s * 8 + (c - 8)] = v; }
+      else p[128 + 64 + (s - 8) * 16 + c] = v;
+    }
+    function upmix71ParamGainIdx(s) { return s < 8 ? 64 + s : 320 + (s - 8); }
+    function upmix71ParamDelayIdx(s) { return s < 8 ? 72 + s : 328 + (s - 8); }
+    function upmix71ParamFracIdx(s) { return s < 8 ? 83 + s : 336 + (s - 8); }
+
     function computeUpmix71Params(rate, taps = 256) {
       const cfg = state.upmix71;
       migrateUpmix71State();
       const routing = computeUpmix71Routing(cfg);
-      const p = new Float32Array(128);
+      const p = new Float32Array(UPMIX71_PARAM_WORDS);
       p.set(routing.matrix, 0);
       for (let s = 0; s < 8; s++) {
         p[64 + s] = routing.gains[s];
@@ -809,6 +826,9 @@
     function isUpmix71ActiveForRebuild() {
       if (!state.upmix71?.enabled) return false;
       if (typeof mushraState !== "undefined" && mushraState.active) return false;
+      // Atmos playback (js/atmos-player.js) routes its fold output into the
+      // main chain input and must not be folded a second time by this stage.
+      if (typeof window !== "undefined" && window.__atmosChainActive) return false;
       return true;
     }
 
@@ -951,16 +971,17 @@
     async function prepUpmix71IrSet(floatsIn, tapsIn, srcFs, rate, keyBase) {
       const cfg = state.upmix71;
       const profileKey = cfg.profile === "exact" ? "exact" : "enh";
+      const nPaths = Math.floor(floatsIn.length / tapsIn);
       let floats, taps;
       if (Math.abs(srcFs - rate) < 1) {
         taps = tapsIn;
-        floats = Float32Array.from(floatsIn.subarray(0, 16 * taps));
+        floats = Float32Array.from(floatsIn.subarray(0, nPaths * taps));
       } else {
         const rs0 = resampleSignalExactLenAsh(Float64Array.from(floatsIn.subarray(0, tapsIn)), srcFs, rate);
         taps = rs0.length;
-        floats = new Float32Array(16 * taps);
+        floats = new Float32Array(nPaths * taps);
         floats.set(rs0, 0);
-        for (let i = 1; i < 16; i++) {
+        for (let i = 1; i < nPaths; i++) {
           const rs = resampleSignalExactLenAsh(Float64Array.from(floatsIn.subarray(i * tapsIn, (i + 1) * tapsIn)), srcFs, rate);
           floats.set(rs.subarray(0, taps), i * taps);
         }
@@ -970,7 +991,7 @@
       const cdDb = cfg.profile === "exact" ? 0 : (Number(cfg.centerDirectDb) || 0);
       const decorrelate = cfg.profile !== "exact" && cfg.decorrelateTail !== false;
       if (fdDb < -0.01 || cdDb < -0.01 || decorrelate) {
-        const segs = Array.from({ length: 16 }, (_, i) => floats.subarray(i * taps, (i + 1) * taps));
+        const segs = Array.from({ length: nPaths }, (_, i) => floats.subarray(i * taps, (i + 1) * taps));
         if (fdDb < -0.01) applyFrontDirectAttenuationSegs(segs, rate, fdDb);
         if (cdDb < -0.01) applyCenterDirectAttenuationSegs(segs, rate, cdDb);
         // Magnitude-flat allpass diffusion: graph spectra (magnitude-based)
@@ -1008,7 +1029,8 @@
 
     function upmix71BuffersFromFloats(ctx, floats, taps) {
       const bufs = [];
-      for (let i = 0; i < 16; i++) {
+      const nPaths = Math.floor(floats.length / taps);
+      for (let i = 0; i < nPaths; i++) {
         const b = ctx.createBuffer(1, taps, ctx.sampleRate);
         b.getChannelData(0).set(floats.subarray(i * taps, (i + 1) * taps));
         bufs.push(b);
@@ -1292,34 +1314,46 @@
     // Slot union per speaker across all modes (topology is static; mode
     // switches only change coefficient values, including exact zeros).
     const UPMIX71_SLOT_UNION = [[0, 2, 3, 4, 6], [1, 2, 3, 5, 7], [0, 1, 2, 3], [0, 1, 3], [0, 1, 4], [0, 1, 5], [0, 1, 4, 6], [0, 1, 5, 7]];
-    function buildUpmix71MirrorStage(ctx, hrirBuffers, params128) {
+    function buildUpmix71MirrorStage(ctx, hrirBuffers, params128, opts = null) {
+      const spkCount = opts?.spkCount || 8;
+      const slotCount = opts?.slotCount || 8;
       const nodes = [];
       const track = (n) => { nodes.push(n); return n; };
-      const setExplicit8 = (n) => {
-        try { n.channelCount = 8; n.channelCountMode = "explicit"; n.channelInterpretation = "discrete"; } catch (_) {}
+      const setExplicitN = (n, count) => {
+        try { n.channelCount = count; n.channelCountMode = "explicit"; n.channelInterpretation = "discrete"; } catch (_) {}
         return n;
       };
-      const input = setExplicit8(track(ctx.createGain()));
-      const preamp = setExplicit8(track(ctx.createGain()));
+      const input = setExplicitN(track(ctx.createGain()), slotCount);
+      const preamp = setExplicitN(track(ctx.createGain()), slotCount);
       preamp.gain.value = Math.max(0, params128[80]);
       input.connect(preamp);
-      const split = track(ctx.createChannelSplitter(8));
+      const split = track(ctx.createChannelSplitter(slotCount));
       preamp.connect(split);
       const merge = track(ctx.createChannelMerger(2));
       const fs = ctx.sampleRate;
+      // Legacy 8x8 keeps the static slot union (mode switches may light up
+      // any union slot later); generalized builds derive per-speaker slots
+      // from the initial matrix (Atmos routing is static identity).
+      const slotUnion = opts?.slotUnion || ((spkCount === 8 && slotCount === 8)
+        ? UPMIX71_SLOT_UNION
+        : Array.from({ length: spkCount }, (_, s) => {
+          const u = [];
+          for (let c = 0; c < slotCount; c++) if (upmix71ParamCoef(params128, s, c)) u.push(c);
+          return u.length ? u : [s < slotCount ? s : 0];
+        }));
       const speakers = [];
-      for (let s = 0; s < 8; s++) {
+      for (let s = 0; s < spkCount; s++) {
         const sum = track(ctx.createGain());
         const coeffNodes = [];
-        for (const slot of UPMIX71_SLOT_UNION[s]) {
+        for (const slot of slotUnion[s]) {
           const cg = track(ctx.createGain());
-          cg.gain.value = params128[s * 8 + slot] || 0;
+          cg.gain.value = upmix71ParamCoef(params128, s, slot) || 0;
           split.connect(cg, slot);
           cg.connect(sum);
           coeffNodes.push({ slot, gain: cg.gain });
         }
         const trim = track(ctx.createGain());
-        trim.gain.value = Math.max(0, params128[64 + s]);
+        trim.gain.value = Math.max(0, params128[upmix71ParamGainIdx(s)]);
         if (s === 3) {
           // Enhanced LFE row: 120 Hz lowpass between sum and trim (core parity).
           let lpNode = null;
@@ -1336,7 +1370,7 @@
           sum.connect(trim);
         }
         const delayNode = track(ctx.createDelay(0.02));
-        delayNode.delayTime.value = Math.max(0, params128[72 + s] + (params128[83 + s] || 0)) / fs;
+        delayNode.delayTime.value = Math.max(0, params128[upmix71ParamDelayIdx(s)] + (params128[upmix71ParamFracIdx(s)] || 0)) / fs;
         trim.connect(delayNode);
         const convL = track(ctx.createConvolver());
         const convR = track(ctx.createConvolver());
@@ -1354,23 +1388,23 @@
         else param.setTargetAtTime(value, now, 0.010);
       };
       const stage = {
-        backend: "mirror", ctx, input, output, nodes,
+        backend: "mirror", ctx, input, output, nodes, spkCount, slotCount,
         setParams(p) {
           const now = ctx.currentTime;
           const exact = p[81] > 0.5;
           applyParam(preamp.gain, Math.max(0, p[80]), exact, now);
-          for (let s = 0; s < 8; s++) {
+          for (let s = 0; s < spkCount; s++) {
             const sp = speakers[s];
-            for (const cn of sp.coeffNodes) applyParam(cn.gain, p[s * 8 + cn.slot] || 0, exact, now);
-            applyParam(sp.trim.gain, Math.max(0, p[64 + s]), exact, now);
-            applyParam(sp.delayNode.delayTime, Math.max(0, p[72 + s] + (p[83 + s] || 0)) / fs, exact, now);
+            for (const cn of sp.coeffNodes) applyParam(cn.gain, upmix71ParamCoef(p, s, cn.slot) || 0, exact, now);
+            applyParam(sp.trim.gain, Math.max(0, p[upmix71ParamGainIdx(s)]), exact, now);
+            applyParam(sp.delayNode.delayTime, Math.max(0, p[upmix71ParamDelayIdx(s)] + (p[upmix71ParamFracIdx(s)] || 0)) / fs, exact, now);
           }
         },
         setIr(bufs) {
           const now = ctx.currentTime;
           output.gain.setTargetAtTime(0, now, 0.005);
           setTimeout(() => {
-            for (let s = 0; s < 8; s++) {
+            for (let s = 0; s < spkCount; s++) {
               speakers[s].convL.buffer = bufs[s * 2];
               speakers[s].convR.buffer = bufs[s * 2 + 1];
             }
@@ -1436,6 +1470,8 @@
 
     async function buildUpmix71WasmStage(ctx, floats, params128, opts = null) {
       migrateUpmix71State();
+      const slotCount = opts?.slotCount || 8;
+      const spkCount = opts?.spkCount || 8;
       const variant = opts?.variant || (state.upmix71.efficientCore && !opts?.forceStandard ? "512" : "128");
       if (!window.AudioWorkletNode || !window.isSecureContext || !ctx.audioWorklet) {
         throw new Error("AudioWorklet unavailable (needs secure context)");
@@ -1443,15 +1479,15 @@
       await ensureUpmix71ProcessorModule(ctx);
       const node = new AudioWorkletNode(ctx, "upmix71-processor", {
         numberOfInputs: 1, numberOfOutputs: 1, outputChannelCount: [2],
-        channelCount: 8, channelCountMode: "explicit", channelInterpretation: "discrete"
+        channelCount: slotCount, channelCountMode: "explicit", channelInterpretation: "discrete"
       });
       const inGain = ctx.createGain();
-      try { inGain.channelCount = 8; inGain.channelCountMode = "explicit"; inGain.channelInterpretation = "discrete"; } catch (_) {}
+      try { inGain.channelCount = slotCount; inGain.channelCountMode = "explicit"; inGain.channelInterpretation = "discrete"; } catch (_) {}
       const outGain = ctx.createGain();
       inGain.connect(node);
       node.connect(outGain);
       const stage = {
-        backend: "wasm", variant, partition: variant === "512" ? 512 : 128,
+        backend: "wasm", variant, partition: variant === "512" ? 512 : 128, spkCount, slotCount,
         ctx, input: inGain, output: outGain, nodes: [inGain, node, outGain],
         onError: null, _irWaiters: [],
         setParams(p) {
@@ -2585,6 +2621,10 @@
       buildMirrorStage: buildUpmix71MirrorStage,
       buildWasmStage: buildUpmix71WasmStage,
       buffersFromFloats: upmix71BuffersFromFloats,
+      paramWords: UPMIX71_PARAM_WORDS,
+      paramCoef: upmix71ParamCoef,
+      paramSetCoef: upmix71ParamSetCoef,
+      paramGainIdx: upmix71ParamGainIdx,
       setTestHrirs(floats44100) {
         upmix71TestHrirs = floats44100 instanceof Float32Array ? floats44100 : Float32Array.from(floats44100);
         upmix71FloatCache = null;

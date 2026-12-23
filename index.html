@@ -10,14 +10,14 @@
   <meta property="og:title" content="MyBRIR" />
   <meta property="og:url" content="https://dsp.kamikami.eu/" />
   <meta property="og:description" content="Compensated headphone response · EffeTune DSP chain · 4ch BRIR analyzer, ASH synthesizer &amp; MUSHRA studio — all in the browser." />
-  <meta property="og:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261222-5" />
+  <meta property="og:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261222-17" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta property="og:image:alt" content="MyBRIR — headphone FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="MyBRIR" />
   <meta name="twitter:description" content="Compensated headphone response · EffeTune DSP chain · 4ch BRIR analyzer, ASH synthesizer &amp; MUSHRA studio — all in the browser." />
-  <meta name="twitter:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261222-5" />
+  <meta name="twitter:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261222-17" />
   <meta name="twitter:image:alt" content="MyBRIR — headphone FR, EffeTune preset, ASH BRIR synth and MUSHRA studio" />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
@@ -243,6 +243,24 @@
         transform 0.28s var(--lg-bounce),
         border-color 0.22s ease;
     }
+
+    /* Atmos tab: denser content cards so the wallpaper does not read through
+       the player, playlist and speaker controls. */
+    #atmosSection .lg-subcard {
+      background: rgba(255, 255, 255, 0.88);
+    }
+    [data-theme="dark"] #atmosSection .lg-subcard {
+      background: rgba(15, 18, 24, 0.88);
+    }
+    /* Section labels: bright pastels that stay legible on light cards too. */
+    #atmosSection .atmos-label-cyan { color: #67e8f9; }
+    #atmosSection .atmos-label-fuchsia { color: #f0abfc; }
+    #atmosSection .atmos-label-violet { color: #c4b5fd; }
+    #atmosSection .atmos-label-emerald { color: #6ee7b7; }
+    [data-theme="light"] #atmosSection .atmos-label-cyan { color: #0e7490; }
+    [data-theme="light"] #atmosSection .atmos-label-fuchsia { color: #a21caf; }
+    [data-theme="light"] #atmosSection .atmos-label-violet { color: #6d28d9; }
+    [data-theme="light"] #atmosSection .atmos-label-emerald { color: #047857; }
 
     .lg-slot:hover {
       transform: translate3d(0, -2.5px, 0);
@@ -1280,6 +1298,7 @@
         <button type="button" role="tab" id="uiTabBtn-analyze" data-ui-tab-btn="analyze" class="ui-tab-btn lg-btn px-6 py-3 text-sm font-semibold" aria-selected="true" aria-controls="analyzeGrid"><svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M3 3v18h18"/><path stroke-linecap="round" stroke-linejoin="round" d="M7 15l4-6 3 3 5-7"/></svg>BRIR &amp; Calibration</button>
         <button type="button" role="tab" id="uiTabBtn-live" data-ui-tab-btn="live" class="ui-tab-btn lg-btn px-6 py-3 text-sm font-semibold text-slate-300" aria-selected="false" tabindex="-1" aria-controls="liveWorkspacePanel"><svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>Live</button>
         <button type="button" role="tab" id="uiTabBtn-mushra" data-ui-tab-btn="mushra" class="ui-tab-btn lg-btn px-6 py-3 text-sm font-semibold text-slate-300" aria-selected="false" tabindex="-1" aria-controls="mushraStudioSection"><svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v3m0 0a7 7 0 0 1 7 7H5a7 7 0 0 1 7-7Zm0 0L6 13m6-10 6 10M5 13l-2 6m18-6 2 6M8 21h8"/></svg>MUSHRA</button>
+        <button type="button" role="tab" id="uiTabBtn-atmos" data-ui-tab-btn="atmos" class="ui-tab-btn lg-btn px-6 py-3 text-sm font-semibold text-slate-300" aria-selected="false" tabindex="-1" aria-controls="atmosSection"><svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v16M4 12h16M6.3 6.3l11.4 11.4M17.7 6.3 6.3 17.7"/><circle cx="12" cy="12" r="2.2"/></svg>Atmos</button>
       </nav>
         <span class="flex-1"></span>
         <button type="button" id="undoBtn" class="lg-btn px-3 py-2 text-xs font-semibold flex items-center gap-1.5 opacity-40 pointer-events-none" title="Undo (Ctrl/Cmd+Z)" disabled>
@@ -3205,6 +3224,263 @@
       <div id="mushraResultsPanel" class="hidden space-y-4 pt-2 border-t border-white/10"></div>
     </section>
 
+    <!-- =========================================================================
+         DOLBY ATMOS (E-AC-3 JOC) PLAYER TAB
+         ========================================================================= -->
+    <section id="atmosSection" data-ui-tab-panel="atmos" class="lg-panel lg-reveal lg-reveal-d5 p-4 sm:p-5 space-y-4">
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 border-b border-white/10 pb-3">
+        <div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="lg-pill px-2.5 py-0.5 text-[11px] font-mono bg-cyan-400/18 text-cyan-200 border-cyan-300/40">
+              E-AC-3 JOC · OpenJOC
+            </span>
+            <span class="lg-pill px-2.5 py-0.5 text-[11px] font-mono bg-amber-400/20 border-amber-300/45 text-amber-100">EXPERIMENTAL</span>
+          </div>
+          <h2 class="text-lg sm:text-xl font-semibold text-white tracking-tight mt-2">
+            Atmos Player
+          </h2>
+          <p class="text-sm text-slate-300/85 mt-1 max-w-3xl">
+            Decodes Dolby Atmos E-AC-3 JOC to discrete speakers (OpenJOC WASM), then convolves each
+            speaker with your loaded ASH HRTFs into binaural. Import .ec3, .m4a or .mp4 tracks into playlists below.
+          </p>
+        </div>
+        <div class="flex items-center gap-2 text-[11px] font-mono text-slate-300 shrink-0">
+          <span class="flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-cyan-400"></span>decode</span>
+          <span>→</span>
+          <span class="flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>speaker fold</span>
+          <span>→</span>
+          <span class="flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-violet-400"></span>binaural</span>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+        <div class="xl:col-span-7 lg-subcard p-4 space-y-3">
+          <div class="flex items-center gap-2 pb-2 border-b border-white/10">
+            <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 shrink-0"></span>
+            <span class="font-mono text-[11px] uppercase tracking-wider atmos-label-cyan">Now playing</span>
+            <span class="flex-1"></span>
+            <label for="atmosFileInput" class="lg-btn px-3 py-1.5 text-[11px] font-mono cursor-pointer" title="Import one or more Atmos files (.ec3 elementary stream, .m4a or .mp4)">Import tracks…</label>
+            <input id="atmosFileInput" type="file" accept=".ec3,.eac3,.ac3,.m4a,.mp4,.mov,audio/*,video/mp4" multiple class="hidden" />
+          </div>
+          <div class="flex flex-col sm:flex-row items-center sm:items-start gap-4 min-w-0">
+            <div class="w-44 h-44 sm:w-52 sm:h-52 xl:w-64 xl:h-64 shrink-0 rounded-2xl overflow-hidden border border-white/10 bg-gradient-to-br from-slate-800 via-slate-900 to-black flex items-center justify-center relative shadow-lg" id="atmosAlbumArtWrap">
+              <img id="atmosAlbumArt" alt="Album art" class="hidden absolute inset-0 w-full h-full object-cover" />
+              <span id="atmosAlbumArtFallback" class="text-5xl text-slate-400">♪</span>
+            </div>
+            <div class="min-w-0 flex-1 w-full space-y-1.5 text-center sm:text-left">
+              <div id="atmosNowTitle" class="text-xl sm:text-2xl font-semibold text-white truncate leading-tight">No track loaded</div>
+              <div id="atmosNowArtist" class="text-sm text-slate-200 truncate">Import one or more Atmos tracks to begin</div>
+              <div id="atmosNowAlbum" class="text-xs font-mono text-slate-400 truncate"></div>
+              <div id="atmosNowChips" class="flex flex-wrap gap-1.5 pt-2 justify-center sm:justify-start"></div>
+              <div id="atmosStreamMeta" class="text-[11px] font-mono text-slate-400 truncate pt-1">No file loaded.</div>
+            </div>
+          </div>
+          <input id="atmosSeekRange" type="range" min="0" max="0" step="1" value="0" class="lg-range w-full min-w-0" disabled title="Skim / seek" />
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <button id="atmosPrevBtn" type="button" class="lg-btn px-2.5 py-1.5 flex items-center justify-center" disabled title="Previous track" aria-label="Previous track">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2v14H6zM20 5v14l-11-7z"/></svg>
+            </button>
+            <button id="atmosPlayPauseBtn" type="button" class="lg-btn lg-btn-sky px-4 py-1.5 text-xs font-semibold flex items-center gap-1.5" disabled aria-label="Play">
+              <svg id="atmosPlayIcon" class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+              <svg id="atmosPauseIcon" class="hidden w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+              <span id="atmosPlayPauseLabel">Play</span>
+            </button>
+            <button id="atmosStopBtn" type="button" class="lg-btn px-2.5 py-1.5 flex items-center justify-center" disabled title="Stop (reset to start)" aria-label="Stop">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
+            </button>
+            <button id="atmosNextBtn" type="button" class="lg-btn px-2.5 py-1.5 flex items-center justify-center" disabled title="Next track" aria-label="Next track">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg>
+            </button>
+            <button id="atmosRepeatBtn" type="button" class="lg-btn px-2.5 py-1.5 flex items-center gap-0.5" aria-pressed="false" title="Repeat: off → all → one" aria-label="Repeat">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+              <span id="atmosRepeatBadge" class="hidden text-[9px] font-bold leading-none">1</span>
+            </button>
+            <button id="atmosShuffleBtn" type="button" class="lg-btn px-2.5 py-1.5 flex items-center justify-center" aria-pressed="false" title="Shuffle" aria-label="Shuffle">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20L21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
+            </button>
+            <span id="atmosTimeLabel" class="font-mono text-xs text-slate-200 tabular-nums ml-auto">0:00 / --:--</span>
+          </div>
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-x-4 gap-y-2 items-center">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="text-xs font-medium text-slate-200/90 shrink-0">Volume</span>
+              <input id="atmosVolumeRange" type="range" min="-60" max="6" step="0.5" value="0" class="lg-range flex-1 min-w-0" title="Output volume" />
+              <span id="atmosVolumeVal" class="font-mono text-slate-200 w-14 shrink-0 text-[11px] text-right">0.0 dB</span>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="font-mono text-[11px] text-slate-300 w-3 shrink-0">L</span>
+                <div class="flex-1 h-1.5 rounded-full bg-slate-500/20 overflow-hidden"><div id="atmosMeterL" class="h-full rounded-full bg-gradient-to-r from-emerald-400 to-amber-300 transition-[width] duration-75" style="width:0%"></div></div>
+              </div>
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="font-mono text-[11px] text-slate-300 w-3 shrink-0">R</span>
+                <div class="flex-1 h-1.5 rounded-full bg-slate-500/20 overflow-hidden"><div id="atmosMeterR" class="h-full rounded-full bg-gradient-to-r from-emerald-400 to-amber-300 transition-[width] duration-75" style="width:0%"></div></div>
+              </div>
+            </div>
+          </div>
+          <div id="atmosStatusLine" class="text-xs font-mono text-slate-300/90 leading-snug" aria-live="polite">Idle. Import an Atmos track to begin.</div>
+          <details class="text-[11px] text-slate-400 border-t border-white/10 pt-2">
+            <summary class="cursor-pointer font-mono uppercase tracking-wider text-slate-300">Technical details &amp; signal path</summary>
+            <dl id="atmosTrackDetails" class="grid grid-cols-2 sm:grid-cols-3 gap-x-3 gap-y-1.5 text-[11px] font-mono pt-2"></dl>
+            <p class="leading-snug pt-2 text-slate-400">
+              OpenJOC decode → 12-speaker binaural fold → your EffeTune chain (EQ, corrections),
+              with the BRIR stages bypassed: the IR Reverb (4ch true-stereo / Room IR) stage is dry-bypassed and
+              Virtual Surround is suspended while Atmos plays; both return when it stops.
+            </p>
+          </details>
+        </div>
+
+        <div class="xl:col-span-5 lg-subcard p-3.5 flex flex-col min-h-0 gap-2">
+          <div class="flex items-center gap-2 pb-2 border-b border-white/10 flex-wrap">
+            <span class="w-1.5 h-1.5 rounded-full bg-fuchsia-400 shrink-0"></span>
+            <span class="font-mono text-[11px] uppercase tracking-wider atmos-label-fuchsia">Playlist</span>
+            <span id="atmosPlaylistMeta" class="text-[11px] font-mono text-slate-400 truncate">0 tracks · 0:00</span>
+            <span class="flex-1"></span>
+            <button id="atmosPlaylistNewBtn" type="button" class="lg-btn px-2 py-1 text-[11px] font-mono" title="New playlist">+ New</button>
+            <button id="atmosPlaylistRenameBtn" type="button" class="lg-btn px-2 py-1 text-[11px] font-mono" title="Rename playlist">Rename</button>
+            <button id="atmosPlaylistDeleteBtn" type="button" class="lg-btn px-2 py-1 text-[11px] font-mono" title="Delete playlist">Delete</button>
+          </div>
+          <div class="flex items-center gap-2">
+            <select id="atmosPlaylistSelect" class="lg-input flex-1 min-w-0 px-2 py-1.5 text-xs font-mono"></select>
+            <button id="atmosPlaylistClearBtn" type="button" class="lg-btn px-2.5 py-1.5 text-[11px] font-mono" title="Remove all tracks from this playlist">Clear</button>
+          </div>
+          <ol id="atmosPlaylistTracks" class="space-y-1 flex-1 min-h-[120px] max-h-[380px] overflow-y-auto pr-0.5"></ol>
+          <p class="text-[11px] text-slate-400 leading-snug">
+            Drop files anywhere on this tab to import. Saved in this browser (IndexedDB) and survives reloads.
+          </p>
+          <div id="atmosStorageLine" class="text-[11px] font-mono text-slate-500">Library: not saved yet</div>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          <div class="xl:col-span-4 lg-subcard p-3.5 space-y-2.5">
+            <div class="flex items-center gap-2 pb-2 border-b border-white/10">
+              <span class="w-1.5 h-1.5 rounded-full bg-violet-400 shrink-0"></span>
+              <span class="font-mono text-[11px] uppercase tracking-wider atmos-label-violet">Room &amp; renderer</span>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div class="min-w-0">
+                <label for="atmosLayoutSelect" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">Layout</label>
+                <select id="atmosLayoutSelect" class="lg-input w-full px-1.5 py-1 text-[11px] font-mono" title="OpenJOC WASM speaker renderer preset. 2.0 is the only preset beyond 7.1.4 that fits the 12-slot stage (9.1.4/22.2 need more channels).">
+                  <option value="5.1">5.1</option>
+                  <option value="7.1">7.1</option>
+                  <option value="5.1.4">5.1.4</option>
+                  <option value="7.1.4" selected>7.1.4</option>
+                  <option value="2.0">2.0</option>
+                </select>
+              </div>
+              <div class="min-w-0">
+                <label for="atmosPreampInput" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">Preamp dB</label>
+                <input id="atmosPreampInput" type="number" value="0" min="-60" max="20" step="0.5" class="lg-input w-16 px-1.5 py-1 text-right font-mono text-[11px]" />
+              </div>
+              <div class="min-w-0">
+                <label for="atmosDialnormSelect" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">Dialnorm</label>
+                <select id="atmosDialnormSelect" class="lg-input w-full px-1.5 py-1 text-[11px] font-mono" title="0 = calibrated dialnorm (quiet, AVR-style), 1 = unity (programme level)">
+                  <option value="1" selected>Unity</option>
+                  <option value="0">Calibrated</option>
+                </select>
+              </div>
+              <div class="min-w-0">
+                <label for="atmosDrcSelect" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">DRC</label>
+                <select id="atmosDrcSelect" class="lg-input w-full px-1.5 py-1 text-[11px] font-mono" title="Dynamic range control policy applied by the E-AC-3 core">
+                  <option value="line" selected>Line</option>
+                  <option value="off">Off</option>
+                  <option value="rf">RF</option>
+                  <option value="custom">Custom</option>
+                </select>
+              </div>
+              <div class="min-w-0">
+                <label for="atmosValidationSelect" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">Profile</label>
+                <select id="atmosValidationSelect" class="lg-input w-full px-1.5 py-1 text-[11px] font-mono" title="OpenJOC bitstream validation profile">
+                  <option value="auto" selected>Auto</option>
+                  <option value="etsi">ETSI</option>
+                  <option value="vendor">Vendor</option>
+                </select>
+              </div>
+              <div class="min-w-0">
+                <label for="atmosOamdTrimSelect" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">OAMD trim</label>
+                <select id="atmosOamdTrimSelect" class="lg-input w-full px-1.5 py-1 text-[11px] font-mono" title="Trim configuration count override for OAMD speaker-trim metadata (Auto follows the stream)">
+                  <option value="0" selected>Auto</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                  <option value="5">5</option>
+                  <option value="6">6</option>
+                  <option value="7">7</option>
+                  <option value="8">8</option>
+                </select>
+              </div>
+            </div>
+            <div id="atmosDrcCustomRow" class="hidden grid grid-cols-2 gap-2">
+              <div class="min-w-0">
+                <label for="atmosDrcBoostInput" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">DRC boost %</label>
+                <input id="atmosDrcBoostInput" type="number" value="100" min="0" max="100" step="5" class="lg-input w-14 px-1.5 py-1 text-right font-mono text-[11px]" title="Custom DRC boost percentage" />
+              </div>
+              <div class="min-w-0">
+                <label for="atmosDrcCutInput" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">DRC cut %</label>
+                <input id="atmosDrcCutInput" type="number" value="100" min="0" max="100" step="5" class="lg-input w-14 px-1.5 py-1 text-right font-mono text-[11px]" title="Custom DRC cut percentage" />
+              </div>
+            </div>
+            <div>
+              <label for="atmosRoomSelect" class="block text-[10px] uppercase tracking-wider text-slate-300 mb-0.5">Room <span class="normal-case tracking-normal text-slate-400">(BRIR &amp; Calibration)</span></label>
+              <select id="atmosRoomSelect" class="lg-input w-full px-1.5 py-1 text-[11px] font-mono" title="Acoustic space for the 12 speaker directions. Linked to the BRIR & Calibration room selection — changing it here or there updates both.">
+                <option value="">Loading rooms…</option>
+              </select>
+              <div id="atmosRoomInfo" class="text-[10px] font-mono text-slate-300 mt-0.5">Linked · RT60 --</div>
+            </div>
+            <div id="atmosHrirLine" class="text-[10px] font-mono text-slate-300">HRIR: no listener loaded</div>
+            <details class="text-[10px] text-slate-400 border-t border-white/10 pt-1.5">
+              <summary class="cursor-pointer font-mono uppercase tracking-wider text-slate-300">Decoder stats</summary>
+              <dl id="atmosDecoderStats" class="grid grid-cols-2 gap-x-2 gap-y-1 text-[10px] font-mono pt-1.5">
+                <div class="text-slate-500">Play a track to collect stats.</div>
+              </dl>
+            </details>
+            <div class="border-t border-white/10 pt-2 space-y-1.5">
+              <button id="atmosGenerateBtn" type="button" class="lg-btn lg-btn-sky w-full px-3 py-2 text-xs font-semibold flex items-center justify-center gap-1.5" title="Capture the 12 speaker directions from the ASH synthesiser using the room above and the listener selected in BRIR & Calibration (takes a few minutes; cached afterwards)">Generate room BRIR set</button>
+              <div id="atmosGenProgressWrap" class="hidden space-y-1.5">
+                <div class="flex items-center justify-between gap-2 text-[10px] font-mono">
+                  <span id="atmosGenProgressLabel" class="text-sky-200 truncate">Generating…</span>
+                  <span id="atmosGenProgressPct" class="text-emerald-200 tabular-nums shrink-0">0%</span>
+                </div>
+                <div class="h-2 rounded-full bg-slate-500/20 overflow-hidden shadow-inner">
+                  <div id="atmosGenProgressBar" class="h-full rounded-full" style="width:0%;background:linear-gradient(90deg,#38bdf8,#34d399,#a78bfa)"></div>
+                </div>
+              </div>
+              <div id="atmosBrirMeta" class="text-[11px] font-mono text-slate-300 leading-snug">No room BRIR set yet (anechoic HRIR preview).</div>
+            </div>
+            <p class="text-[11px] text-slate-400 leading-snug">
+              Heights ±45°/±135° at 35° · Atmos uses its own binaural stage, independent of Virtual Surround.
+            </p>
+          </div>
+
+          <div class="xl:col-span-8 lg-subcard p-3.5">
+            <div class="flex items-center gap-2 pb-2 border-b border-white/10 mb-2 flex-wrap">
+              <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
+              <span class="font-mono text-[11px] uppercase tracking-wider atmos-label-emerald">Speakers</span>
+              <span class="flex-1"></span>
+              <span class="text-[11px] font-mono text-slate-400">Gain</span>
+              <span id="atmosSelSpk" class="lg-pill px-2 py-1 text-[11px] font-mono text-sky-200 border-sky-300/40">FL</span>
+              <input id="atmosSelGain" type="number" step="0.5" min="-40" max="20" value="0" class="lg-input w-20 px-1.5 py-1 text-right font-mono text-[11px]" title="Gain (dB) for the selected speaker" />
+              <button id="atmosObjectsBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px] font-mono" aria-pressed="true" title="Show/hide decoded OAMD object positions">Objects</button>
+              <button id="atmosMuteAllBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px] font-mono" title="Mute every speaker">Mute all</button>
+              <button id="atmosUnmuteAllBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px] font-mono" title="Unmute every speaker">Unmute all</button>
+              <button id="atmosClearSoloBtn" type="button" class="lg-btn lg-btn-rose hidden px-2.5 py-1 text-[11px] font-mono" title="Clear every solo">Solo ×</button>
+            </div>
+            <div id="atmosSpeakerStage" tabindex="0" class="relative h-[380px] xl:h-[460px] rounded-xl border border-white/10 bg-black/10 overflow-hidden cursor-grab touch-none select-none outline-none focus-visible:ring-2 focus-visible:ring-sky-400/50" title="Drag (or arrow keys) to rotate the speaker space">
+              <svg id="atmosSpeakerSvg" class="absolute inset-0 w-full h-full pointer-events-none"></svg>
+              <div id="atmosChannelRows" class="absolute inset-0"></div>
+              <div id="atmosLevelPanel" class="absolute left-2 top-2 bottom-8 flex flex-col justify-center gap-[3px] pointer-events-none" aria-hidden="true"></div>
+              <div class="absolute left-2 bottom-1.5 text-[10px] font-mono text-slate-400 pointer-events-none">drag to rotate · click a channel to select</div>
+              <div id="atmosObjectHint" class="hidden absolute right-2 top-2 text-[10px] font-mono text-slate-400 pointer-events-none">objects: none yet — play a JOC track</div>
+              <button id="atmosResetViewBtn" type="button" class="lg-btn absolute right-2 bottom-1.5 px-2 py-1 text-[10px] font-mono">Reset view</button>
+            </div>
+            <p class="text-[11px] text-slate-400 leading-snug mt-2">
+              Positions follow the OpenJOC speaker geometry (LFE is non-directional). S solos, M mutes; mute wins over solo on the same channel. Gains are pre-fold, in dB. Object dots use OpenJOC OAMD positions and gain; dot size follows the decoded energy in each object's direction, normalised per object.
+            </p>
+          </div>
+      </div>
+    </section>
+
     <!-- Credits footer: upstream projects, datasets, standards and libraries this app builds on -->
     <footer id="siteFooter" class="lg-panel px-5 py-4">
       <div class="text-[11px] font-bold uppercase tracking-[0.18em] mb-2" style="color: var(--accent-pink);">Credits &amp; thanks</div>
@@ -3423,35 +3699,36 @@
       live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
       ui-tabs, theme, undo-redo, preset-library, intro-screen, upmix71
   -->
-  <script src="js/targets-and-state.js?v=20261222-5"></script>
-  <script src="js/dsp-utilities.js?v=20261222-5"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261222-5"></script>
-  <script src="js/calculation-engine.js?v=20261222-5"></script>
-  <script src="js/pipeline-rendering.js?v=20261222-5"></script>
-  <script src="js/peq-workbench.js?v=20261222-5"></script>
-  <script src="js/graph-rendering.js?v=20261222-5"></script>
-  <script src="js/ui-wiring.js?v=20261222-5"></script>
-  <script src="js/main-corrections.js?v=20261222-5"></script>
-  <script src="js/graph-interaction.js?v=20261222-5"></script>
-  <script src="js/export-handlers.js?v=20261222-5"></script>
-  <script src="js/audio-engine.js?v=20261222-5"></script>
-  <script src="js/audio-controls.js?v=20261222-5"></script>
-  <script src="js/live-routing.js?v=20261222-5"></script>
-  <script src="js/briq-program.js?v=20261222-5"></script>
-  <script src="js/briq-worklet.js?v=20261222-5"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261222-5"></script>
-  <script src="js/mushra-audition.js?v=20261222-5"></script>
-  <script src="js/ash-catalog.js?v=20261222-5"></script>
-  <script src="js/ash-toolset.js?v=20261222-5"></script>
-  <script src="js/ash-synthesis.js?v=20261222-5"></script>
-  <script src="js/ash-worker-pool.js?v=20261222-5"></script>
-  <script src="js/ui-tabs.js?v=20261222-5"></script>
-  <script src="js/theme.js?v=20261222-5"></script>
-  <script src="js/undo-redo.js?v=20261222-5"></script>
-  <script src="js/preset-library.js?v=20261222-5"></script>
-  <script src="js/intro-screen.js?v=20261222-5"></script>
-  <script src="js/upmix71.js?v=20261222-5"></script>
-  <script src="js/upmix71-synth.js?v=20261222-5"></script>
+  <script src="js/targets-and-state.js?v=20261223-8"></script>
+  <script src="js/dsp-utilities.js?v=20261223-8"></script>
+  <script src="js/brir-fft-and-parsers.js?v=20261223-8"></script>
+  <script src="js/calculation-engine.js?v=20261223-8"></script>
+  <script src="js/pipeline-rendering.js?v=20261223-8"></script>
+  <script src="js/peq-workbench.js?v=20261223-8"></script>
+  <script src="js/graph-rendering.js?v=20261223-8"></script>
+  <script src="js/ui-wiring.js?v=20261223-8"></script>
+  <script src="js/main-corrections.js?v=20261223-8"></script>
+  <script src="js/graph-interaction.js?v=20261223-8"></script>
+  <script src="js/export-handlers.js?v=20261223-8"></script>
+  <script src="js/audio-engine.js?v=20261223-8"></script>
+  <script src="js/audio-controls.js?v=20261223-8"></script>
+  <script src="js/live-routing.js?v=20261223-8"></script>
+  <script src="js/briq-program.js?v=20261223-8"></script>
+  <script src="js/briq-worklet.js?v=20261223-8"></script>
+  <script src="js/mushra-loudness-and-generation.js?v=20261223-8"></script>
+  <script src="js/mushra-audition.js?v=20261223-8"></script>
+  <script src="js/ash-catalog.js?v=20261223-8"></script>
+  <script src="js/ash-toolset.js?v=20261223-8"></script>
+  <script src="js/ash-synthesis.js?v=20261223-8"></script>
+  <script src="js/ash-worker-pool.js?v=20261223-8"></script>
+  <script src="js/ui-tabs.js?v=20261223-8"></script>
+  <script src="js/theme.js?v=20261223-8"></script>
+  <script src="js/undo-redo.js?v=20261223-8"></script>
+  <script src="js/preset-library.js?v=20261223-8"></script>
+  <script src="js/intro-screen.js?v=20261223-8"></script>
+  <script src="js/upmix71.js?v=20261223-8"></script>
+  <script src="js/upmix71-synth.js?v=20261223-8"></script>
+  <script src="js/atmos-player.js?v=20261223-8"></script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /
     // WASM from Cache Storage instead of revalidating against the CDN on

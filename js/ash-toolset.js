@@ -972,6 +972,8 @@
       // No valid previous selection -> upstream GUI default (first CSV space).
       if (filtered.some((sp) => sp.id === prev)) sel.value = prev;
       else if (filtered.length) sel.value = filtered[0].id;
+      // The Atmos player mirrors this canonical selection (js/atmos-player.js).
+      try { if (typeof syncAtmosRoomFromAsh === "function") syncAtmosRoomFromAsh(); } catch (_) {}
     }
 
     function populateAshDatasetSelect() {
@@ -1022,6 +1024,65 @@
       }
     }
 
+    // Load a room IR by id without touching the visible BRIR-tab selection.
+    // `pill` is an optional status element; omit it for background loads
+    // (e.g. the Atmos tab's own room selector).
+    async function loadRoomById(spaceId, pill = null) {
+      const sp = ashState.spaces.find((s) => s.id === spaceId);
+      const setPill = (t) => { if (pill) pill.textContent = t; };
+      if (!sp || !sp.path || !(sp.rt60 > 0)) {
+        ashState.loadedRoomIr = { id: sp?.id || "AS-148", name: sp?.name || "Anechoic Chamber - AS-148", fs: 44100, rt60: sp?.rt60 || 0, channels: null };
+        setPill(!(sp?.rt60 > 0) ? "Anechoic (0.00s)" : "No room file");
+        return ashState.loadedRoomIr;
+      }
+
+      const relPath = ashRepoRelPath(sp.path);
+      const url = relPath.startsWith("http") ? relPath : `${ASH_GITHUB_RAW_BASE}${relPath}`;
+      setPill("Fetching room...");
+      try {
+        const lowerUrl = url.toLowerCase();
+        if (lowerUrl.endsWith(".npy")) {
+          const roomKey = `room|${encodeURI(url)}|v1`;
+          let roomNpy = await ashParsedRoomGet(roomKey);
+          if (!roomNpy) {
+            const { buf } = await fetchAshArrayBuffer(encodeURI(url));
+            roomNpy = npyRoomToFourCh(parseNpyArrayBuffer(buf));
+            ashParsedRoomPut(roomKey, roomNpy);
+          }
+          ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null, ashParsedKey: roomKey };
+          setPill(`ASH NPY (${roomNpy.numFrames} smp)`);
+          showToast(`Fetched ASH-Toolset room: ${sp.name}`, "success");
+          return ashState.loadedRoomIr;
+        } else if (lowerUrl.endsWith(".sofa")) {
+          const sofaKey = `roomsofa|${encodeURI(url)}|v1`;
+          let sofa = await ashParsedSofaGet(sofaKey);
+          if (!sofa) {
+            const { buf } = await fetchAshArrayBuffer(encodeURI(url));
+            sofa = await parseSofaArrayBuffer(buf, sp.name);
+            ashParsedSofaPut(sofaKey, sofa);
+          }
+          sofa.ashParsedKey = sofaKey;
+          ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: sofa.fs, rt60: sp.rt60, sofa };
+          setPill(`SOFA Room (${sofa.nMeasurements} pts)`);
+          showToast(`Fetched room SOFA: ${sp.name}`, "success");
+          return ashState.loadedRoomIr;
+        } else if (lowerUrl.endsWith(".wav")) {
+          const { buf } = await fetchAshArrayBuffer(encodeURI(url));
+          const wav = parseWavBuffer(buf);
+          ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: wav.sampleRate, rt60: sp.rt60, channels: wav.fourCh };
+          setPill(`WAV Room (${wav.numFrames} smp)`);
+          showToast(`Fetched room WAV: ${sp.name}`, "success");
+          return ashState.loadedRoomIr;
+        }
+      } catch (err) {
+        console.warn("Room file fetch fallback to parametric room:", err);
+      }
+
+      ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: 44100, rt60: sp.rt60 || 0, channels: null };
+      setPill(`Room Model (RT60 ${(sp.rt60 || 0.35).toFixed(2)}s)`);
+      return ashState.loadedRoomIr;
+    }
+
     async function fetchSelectedRoomFile() {
       const spaceId = document.getElementById("ashSpaceSelect").value;
       const sp = ashState.spaces.find((s) => s.id === spaceId);
@@ -1036,60 +1097,7 @@
         document.getElementById("ashLfXoverVal").textContent = `${autoHz} Hz`;
       }
 
-      if (!sp || !sp.path || !(sp.rt60 > 0)) {
-        ashState.loadedRoomIr = { id: sp?.id || "AS-148", name: sp?.name || "Anechoic Chamber - AS-148", fs: 44100, rt60: sp?.rt60 || 0, channels: null };
-        pill.textContent = !(sp?.rt60 > 0) ? "Anechoic (0.00s)" : "No room file";
-        return;
-      }
-
-      if (sp.path) {
-        const relPath = ashRepoRelPath(sp.path);
-        const url = relPath.startsWith("http") ? relPath : `${ASH_GITHUB_RAW_BASE}${relPath}`;
-        pill.textContent = "Fetching room...";
-        try {
-          {
-            const lowerUrl = url.toLowerCase();
-            if (lowerUrl.endsWith(".npy")) {
-              const roomKey = `room|${encodeURI(url)}|v1`;
-              let roomNpy = await ashParsedRoomGet(roomKey);
-              if (!roomNpy) {
-                const { buf } = await fetchAshArrayBuffer(encodeURI(url));
-                roomNpy = npyRoomToFourCh(parseNpyArrayBuffer(buf));
-                ashParsedRoomPut(roomKey, roomNpy);
-              }
-              ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: roomNpy.fs, rt60: sp.rt60, channels: roomNpy.fourCh, isAshNpy: true, sectors: roomNpy.sectors || null, ashParsedKey: roomKey };
-              pill.textContent = `ASH NPY (${roomNpy.numFrames} smp)`;
-              showToast(`Fetched ASH-Toolset room: ${sp.name}`, "success");
-              return;
-            } else if (lowerUrl.endsWith(".sofa")) {
-              const sofaKey = `roomsofa|${encodeURI(url)}|v1`;
-              let sofa = await ashParsedSofaGet(sofaKey);
-              if (!sofa) {
-                const { buf } = await fetchAshArrayBuffer(encodeURI(url));
-                sofa = await parseSofaArrayBuffer(buf, sp.name);
-                ashParsedSofaPut(sofaKey, sofa);
-              }
-              sofa.ashParsedKey = sofaKey;
-              ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: sofa.fs, rt60: sp.rt60, sofa };
-              pill.textContent = `SOFA Room (${sofa.nMeasurements} pts)`;
-              showToast(`Fetched room SOFA: ${sp.name}`, "success");
-              return;
-            } else if (lowerUrl.endsWith(".wav")) {
-              const { buf } = await fetchAshArrayBuffer(encodeURI(url));
-              const wav = parseWavBuffer(buf);
-              ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: wav.sampleRate, rt60: sp.rt60, channels: wav.fourCh };
-              pill.textContent = `WAV Room (${wav.numFrames} smp)`;
-              showToast(`Fetched room WAV: ${sp.name}`, "success");
-              return;
-            }
-          }
-        } catch (err) {
-          console.warn("Room file fetch fallback to parametric room:", err);
-        }
-      }
-
-      ashState.loadedRoomIr = { id: sp.id, name: sp.name, fs: 44100, rt60: sp.rt60 || 0, channels: null };
-      pill.textContent = `Room Model (RT60 ${(sp.rt60 || 0.35).toFixed(2)}s)`;
+      return loadRoomById(spaceId, pill);
     }
 
     async function fetchSelectedListenerSofa() {

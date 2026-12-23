@@ -75,6 +75,9 @@
         loudnessMatchMushraStimuli();
       }
       if (wasPlaying) {
+        // Same mutual exclusion as toggleAudioPlayPause: a resumed main
+        // transport must not sound alongside Atmos playback.
+        if (window.__atmosPlayer?.state().playing && typeof stopAtmos === "function") stopAtmos();
         if (ctx.state === "suspended") await ctx.resume().catch(() => {});
         audioEl.play().then(() => syncPlayPauseIcons()).catch(() => {});
       }
@@ -186,6 +189,12 @@
         return;
       }
       const ctx = ensureAudioContextInitialized();
+      if (audioEl.paused) {
+        // One engine at a time: starting normal playback stops Atmos first
+        // (its own context/stage), which also releases the main-context
+        // suspension Atmos playback holds.
+        if (window.__atmosPlayer?.state().playing && typeof stopAtmos === "function") stopAtmos();
+      }
       if (ctx.state === "suspended") await ctx.resume();
       if (audioEl.paused) {
         try {

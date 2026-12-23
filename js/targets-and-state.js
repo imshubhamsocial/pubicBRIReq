@@ -269,6 +269,34 @@
           RR:  { gainDb: 0.0, muted: false, azimuthDeg: 135, elevationDeg: 0 }
         }
       },
+      // Dolby Atmos (E-AC-3 JOC via OpenJOC WASM) player tab (js/atmos-player.js):
+      // discrete speaker feeds folded binaurally by a dedicated generalized
+      // upmix71-core stage instance (identity routing in canonical slot
+      // order). Gains/mutes here are Atmos-only; speaker directions live in
+      // upmix71.channels above (shared HRIR lookup).
+      atmos: {
+        layout: "7.1.4", // "5.1" | "7.1" | "5.1.4" | "7.1.4" (OpenJOC WASM codes 0..3)
+        preampDb: 0,
+        volumeDb: 0,
+        roomId: "", // derived cache of ashSpaceSelect (BRIR & Calibration is canonical; mirrored in the Atmos tab)
+        repeat: "off", // playlist repeat: "off" | "all" | "one"
+        shuffle: false,
+        showObjects: true, // draw decoded OAMD object positions in the speaker space
+        channels: {
+          FL:  { gainDb: 0.0, muted: false, solo: false },
+          FR:  { gainDb: 0.0, muted: false, solo: false },
+          C:   { gainDb: 0.0, muted: false, solo: false },
+          LFE: { gainDb: 0.0, muted: false, solo: false },
+          SL:  { gainDb: 0.0, muted: false, solo: false },
+          SR:  { gainDb: 0.0, muted: false, solo: false },
+          RL:  { gainDb: 0.0, muted: false, solo: false },
+          RR:  { gainDb: 0.0, muted: false, solo: false },
+          TFL: { gainDb: 0.0, muted: false, solo: false },
+          TFR: { gainDb: 0.0, muted: false, solo: false },
+          TBL: { gainDb: 0.0, muted: false, solo: false },
+          TBR: { gainDb: 0.0, muted: false, solo: false }
+        }
+      },
       smoothOctaves: 1 / 12,
       smoothDomain: "power",
       // Slot 4: Equalizer APO Overlay (Empty -> no filters)

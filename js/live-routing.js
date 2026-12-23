@@ -807,6 +807,9 @@
         showToast("Live input is unavailable during a MUSHRA session — end or leave the MUSHRA tab first.", "error");
         return;
       }
+      // Mutual exclusion with the Atmos player (own context): live input
+      // runs on the main context, so stop Atmos playback first.
+      if (window.__atmosPlayer?.state().playing && typeof stopAtmos === "function") stopAtmos();
       liveRoutingState.busy = true;
       liveRoutingState.wantActive = true;
       // Explicit start supersedes an idle auto-suspend (resumeLiveContext

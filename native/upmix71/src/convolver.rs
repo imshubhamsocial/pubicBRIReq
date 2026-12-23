@@ -21,8 +21,8 @@ use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
 use rustfft::num_complex::Complex;
 use std::sync::Arc;
 
-pub const SPK: usize = 8;
-pub const PATHS: usize = 16;
+pub const SPK: usize = 16;
+pub const PATHS: usize = 2 * SPK;
 
 #[cfg(upmix512)]
 pub const PART: usize = 512;
@@ -139,7 +139,8 @@ fn global_peak(ir: &[f32], taps: usize) -> f32 {
     let mut g = 0.0f32;
     for p in 0..PATHS {
         let base = p * taps;
-        let avail = (ir.len().saturating_sub(base)).min(taps);
+        if base >= ir.len() { break; }
+        let avail = (ir.len() - base).min(taps);
         for &v in &ir[base..base + avail] {
             let a = v.abs();
             if a > g { g = a; }

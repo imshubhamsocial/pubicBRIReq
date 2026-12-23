@@ -19,6 +19,7 @@
       "smoothOctaves", "smoothDomain",
       "brirTimeWindow", "brirNorm1k", "brirNormLinear", "brirSumMode", "channelOrder",
       "upmix71",
+      "atmos",
       "visibleCurves"
     ];
     const UNDO_BRIR_SCALAR_KEYS = [
@@ -70,6 +71,7 @@
       if (pj.iemLoaded !== cj.iemLoaded || pj.iemLabel !== cj.iemLabel) return "Headphone load";
       if (JSON.stringify(pj.apoOverlay) !== JSON.stringify(cj.apoOverlay)) return "APO overlay change";
       if (JSON.stringify(pj.upmix71) !== JSON.stringify(cj.upmix71)) return "Virtual 7.1 change";
+      if (JSON.stringify(pj.atmos) !== JSON.stringify(cj.atmos)) return "Atmos player change";
       if (JSON.stringify(pj.iemPointsL) !== JSON.stringify(cj.iemPointsL) || JSON.stringify(pj.iemPointsR) !== JSON.stringify(cj.iemPointsR)) return "Headphone change";
       return "settings change";
     }
@@ -165,6 +167,7 @@
         if (typeof setAnchorMode === "function") setAnchorMode(state.anchorMode);
         if (typeof setSmoothingOctaves === "function") setSmoothingOctaves(state.smoothOctaves);
         if (typeof syncUpmix71PanelFromState === "function") syncUpmix71PanelFromState();
+        if (typeof syncAtmosPanelFromState === "function") syncAtmosPanelFromState();
 
         syncSlotCardVisuals();
         renderUtilityPipelineList();

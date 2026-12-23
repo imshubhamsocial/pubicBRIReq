@@ -10,7 +10,7 @@
 </p>
 
 <p align="center"><strong>Measure it. Synthesize it. Blind-test it.</strong><br>
-One dependency-free browser page that calibrates your headphones against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, and runs loudness-matched MUSHRA listening tests — all with a real-time EffeTune DSP chain (upstream WASM engine, verified WebAudio mirror fallback).<br>
+One dependency-free browser page that calibrates your headphones against speaker targets, synthesizes 4ch binaural BRIRs from real room/HRTF data, plays Dolby Atmos (E-AC-3 JOC) tracks through an OpenJOC WASM decoder folded to binaural with your own HRTFs (playlists, album art, repeat/shuffle, per-speaker solo/mute), and runs loudness-matched MUSHRA listening tests — all with a real-time EffeTune DSP chain (upstream WASM engine, verified WebAudio mirror fallback).<br>
 <strong>Powered by a Rust → WebAssembly engine core</strong> (<code>native/ash-core</code>): packed real FFT, planned convolution, diffuse-field calibration, parametric EQ fitting, BS.1770 loudness and analyzer smoothing run as native-speed WASM across a worker pool.</p>
 
 <p align="center">

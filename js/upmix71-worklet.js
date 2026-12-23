@@ -2,12 +2,15 @@
  * ============================================================================
  * 28a. VIRTUAL SURROUND WORKLET PROCESSOR (not a page <script>)
  * ============================================================================
- * Loads vendor/upmix71/upmix71*.wasm (Rust core ABI 5, native/upmix71/,
- * rustfft): partitioned FFT convolution of the 16-path BRIR/HRTF set with
- * an 8x8 routing matrix (upstream ASH/E-APO modes, js/upmix71.js). Node is 8-in /
- * 2-out discrete; missing input channels are zero-filled staging slots.
- * Protocol: init{wasmBytes} -> uploadIRs{data:16*taps} -> setParams{data:128}
- *           -> loadIR -> setParams... (params taps word must precede loadIR)
+ * Loads vendor/upmix71/upmix71*.wasm (Rust core ABI 6, native/upmix71/,
+ * rustfft): partitioned FFT convolution of the per-speaker BRIR/HRTF pairs
+ * with a routing matrix (upstream ASH/E-APO modes, js/upmix71.js; Atmos
+ * identity routing, js/atmos-player.js). Node is N-slot-in / 2-out discrete
+ * (slot count from the core's slot_count export); missing input channels
+ * are zero-filled staging slots.
+ * Protocol: init{wasmBytes} -> uploadIRs{data:paths*taps}
+ *           -> setParams{data:paramWords} -> loadIR -> setParams...
+ *           (params taps word must precede loadIR)
  * ============================================================================ */
 class Upmix71Processor extends AudioWorkletProcessor {
   constructor() {
@@ -35,16 +38,19 @@ class Upmix71Processor extends AudioWorkletProcessor {
       if (!msg.wasmBytes) throw new Error("wasm bytes missing");
       const { instance } = await WebAssembly.instantiate(msg.wasmBytes, {});
       const ex = instance.exports;
-      if (ex.abi_version() !== 5) throw new Error("upmix71 ABI version mismatch (want 5)");
+      const abi = ex.abi_version();
+      if (abi !== 6 && abi !== 5) throw new Error(`upmix71 ABI version mismatch (want 6, got ${abi})`);
       this.core = ex;
       this.mem32 = new Float32Array(ex.memory.buffer);
       this.paramWords = ex.params_ptr() / 4;
       this.stageWords = ex.staging_ptr() / 4;
       this.maxFrames = ex.max_frames();
       this.partitionSize = ex.partition_size ? ex.partition_size() : 128;
+      this.slotCount = ex.slot_count ? ex.slot_count() : 8;
+      this.paramWordsCount = ex.param_words ? ex.param_words() : 128;
       ex.init(sampleRate);
       this.ready = true;
-      this.port.postMessage({ type: "ready", abi: 5, partition: this.partitionSize });
+      this.port.postMessage({ type: "ready", abi, partition: this.partitionSize, slots: this.slotCount, words: this.paramWordsCount });
     } catch (err) {
       this.port.postMessage({ type: "initError", message: String(err && err.message || err) });
     }
@@ -64,7 +70,14 @@ class Upmix71Processor extends AudioWorkletProcessor {
           this.mem32 = new Float32Array(this.core.memory.buffer);
         }
       } else if (msg.type === "setParams") {
-        if (msg.data && msg.data.length === 128) mem.set(msg.data, this.paramWords);
+        if (msg.data && msg.data.length && msg.data.length <= this.paramWordsCount) {
+          mem.set(msg.data, this.paramWords);
+          // Short (legacy 128-word) blocks: zero the extension tail so
+          // stale speaker 8..16 params never leak into a legacy render.
+          if (msg.data.length < this.paramWordsCount) {
+            mem.fill(0, this.paramWords + msg.data.length, this.paramWords + this.paramWordsCount);
+          }
+        }
       } else if (msg.type === "loadIR") {
         this.core.load_ir();
         this.port.postMessage({ type: "irLoaded" });
@@ -105,15 +118,16 @@ class Upmix71Processor extends AudioWorkletProcessor {
       const frames = output[0] ? output[0].length : 0;
       const n = Math.min(frames, this.maxFrames);
       const mem = this.mem32, st = this.stageWords, mf = this.maxFrames;
-      // Staging: 8 input slots (0..7), then outL (8), outR (9).
-      for (let c = 0; c < 8; c++) {
+      const slots = this.slotCount || 8;
+      // Staging: input slots (0..slots-1), then outL (slots), outR (slots+1).
+      for (let c = 0; c < slots; c++) {
         if (input[c]) mem.set(input[c].subarray(0, n), st + c * mf);
         else mem.fill(0, st + c * mf, st + c * mf + n);
       }
       const base = this.core.staging_ptr();
-      this.core.process(base, base + 8 * mf * 4, base + 9 * mf * 4, n);
-      if (output[0]) output[0].set(mem.subarray(st + 8 * mf, st + 8 * mf + n));
-      if (output[1]) output[1].set(mem.subarray(st + 9 * mf, st + 9 * mf + n));
+      this.core.process(base, base + slots * mf * 4, base + (slots + 1) * mf * 4, n);
+      if (output[0]) output[0].set(mem.subarray(st + slots * mf, st + slots * mf + n));
+      if (output[1]) output[1].set(mem.subarray(st + (slots + 1) * mf, st + (slots + 1) * mf + n));
       if (frames > n && output[0]) {
         output[0].fill(0, n);
         if (output[1]) output[1].fill(0, n);

@@ -1,0 +1,16 @@
+openjoc.wasm — OpenJOC E-AC-3 JOC decoder WASM bridge (speaker renderer)
+source: https://github.com/chyinan/OpenJOC crates/openjoc-wasm (upstream + local patches, see below)
+commit: 7047e3830ec5ba65055dbecccbec295c6dd850ad (crates.io workspace v0.22.1)
+build: cargo build -p openjoc-wasm --release --target wasm32-unknown-unknown --no-default-features --features external-builtin-hrtf-assets
+license: Apache-2.0 (see LICENSE-upstream.txt); OpenJOC is not affiliated with Dolby Laboratories.
+local patches (audio path unchanged with default settings):
+  1. OpenJocObjectPosition gains a gain_db field (crates/openjoc-api lib.rs
+     + session.rs), and the bridge object-position record stride grows
+     7 -> 8 with trailing linear gain (crates/openjoc-wasm lib.rs).
+  2. openjoc_wasm_decoder_create_with_speaker_config(dialnorm, layout,
+     drc_code, drc_boost, drc_cut, validation_code, oamd_trim) exposes the
+     decoder policies the page's "Room & renderer" card offers
+     (crates/openjoc-wasm ffi.rs + Decoder::new_with_speaker_layout_and_config
+     in lib.rs). Defaults reproduce openjoc_wasm_decoder_create_with_speaker_layout.
+sha256 of the shipped binary:
+  734ab66edb30f3d9b454b0761994b3cb03c1fbf3fd4fecc868fa796985dc412c
