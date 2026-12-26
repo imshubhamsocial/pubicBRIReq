@@ -93,7 +93,7 @@
             wasmBytes: await resp.arrayBuffer(),
             simd,
             relaxedSimd: detectWasmRelaxedSimd(),
-            processorUrl: new URL("js/briq-processor.js?v=20261226-26", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261226-28", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -468,7 +468,9 @@
         if (!program) throw new Error("briq program compile failed");
         const node = new BriqNode(ctx);
         node._chainDoc = structuredClone(chainDoc);
-        node._programOpts = programOpts;
+        // Sizes only: Chrome may never collect a closed node, and the IR is large.
+        const { ir = null, ...sizes } = programOpts;
+        node._programOpts = sizes;
         node._program = program;
         node._latencySamples = 0;
         node._closed = false;
@@ -483,8 +485,8 @@
           relaxedSimd: !!mod.relaxedSimd,
           wasmBytes: mod.wasmBytes,
           program: program.bytes,
-          ir: programOpts.ir || null
-        });
+          ir
+        }, ir ? [ir.buffer] : []); // moved, not copied: callers pass a fresh array
         const timeout = new Promise((_, reject) => {
           setTimeout(() => reject(new Error("briq processor init timeout")), 10000);
         });
@@ -567,6 +569,8 @@
         this._closed = true;
         try { this.port.postMessage({ type: "close" }); } catch (_) {}
         try { this.disconnect(); } catch (_) {}
+        this.port.onmessage = null;
+        this._program = this._chainDoc = null;
       }
     }
 
@@ -576,13 +580,17 @@
     // the active branch), false to fall through to a full rebuild.
     async function tryPatchWorkletBranch(ctx) {
       const branch = audioEngine.activeBranch;
-      if (!branch?.workletNode || !branch.chainDoc) return false;
+      if (!branch?.workletNode || !branch.chainDoc || branch.workletNode.context !== ctx) return false;
+      if (branch.nodes.length > 2 || audioEngine.engineInfo?.kind === "error") return false; // audition gain, failed rebuild
       if (branch.brirRawRef !== (state.brirRawChannels || null)) return false;
       const converted = pipelineToBriqChain(state.preset || null, !!state.brirLoaded);
       if (!converted) return false;
       const patch = diffBriqChainParams(branch.chainDoc, converted.doc);
-      if (!patch || patch.length === 0) return false;
+      if (!patch) return false;
       try {
+        // Cached by every setting that shapes the IR: another object is another IR.
+        const irInfo = converted.hasIr ? await buildBriqIr(ctx.sampleRate) : null;
+        if (irInfo !== branch.irInfo) return false;
         for (const p of patch) {
           await branch.workletNode.setParam(p.id, p.name, p.value);
         }
@@ -652,6 +660,7 @@
           liveWetGain: null,
           liveDryGain: null,
           workletNode: node,
+          irInfo,
           brirRawRef: source?.channels || state.brirRawChannels || null,
           chainDoc: structuredClone(converted.doc),
           summaryText: `Live DSP [briq WASM]: ${converted.doc.chain.length} effects`

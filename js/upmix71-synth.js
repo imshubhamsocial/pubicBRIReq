@@ -115,6 +115,7 @@
     }
 
     async function generateUpmix71BrirSet(onStatus = null) {
+      if (!ashState.loadedListenerSofa) await wantAshDatasets(); // the interpolation plan reads its directions
       const cfg = state.upmix71;
       // Single-pass capture (js/ash-synthesis.js opts.captureDirs): grid/DF/EQ/crop/peak
       // run once; all 7 directions are captured from that shared pipeline.

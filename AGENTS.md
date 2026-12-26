@@ -145,6 +145,7 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
 | Playback DSP (EffeTune chain application, BRIR convolver) | `js/audio-engine.js`, IR prep in `js/brir-fft-and-parsers.js` |
 | Realtime WASM engine (briq program compiler + worklet bridge) | `js/briq-worklet.js`, processor `js/briq-processor.js`; Rust core `native/briq/` (compiler in `src/compiler.rs`), built to `vendor/briq/` by `native/mybrir/build.sh` (role-briq; `native/briq/build.sh` fallback) |
 | ASH catalog/SOFA/EQ-FIR fetching, sinc resampling | `js/ash-toolset.js` |
+| When room/listener datasets load (first use of the Room or Surround panel, Generate, surround on; never at boot) | `wantAshDatasets` in `js/ash-synthesis.js` |
 | ASH synthesis pipeline (must follow upstream order) | Rust: `native/ash-host/src/synth.rs` (job, grid, room, EQ, render) + `grid.rs`/`room.rs`; `js/ash-synthesis.js` keeps inputs, progress, state and export |
 | Worker pool, job sharing, shared memory | `native/ash-host/src/{pool,shared,worker,state}.rs` → `vendor/ash-host/` via `native/ash-host/build.sh` (wasm-bindgen no-modules, global `ashHost`); set up in `js/ash-worker-pool.js` |
 | App-shell disk cache (service worker: cache-first for `?v=`-versioned scripts/WASM, SWR for unversioned vendor assets; `APP_ASSET_V` must stay in sync with the `index.html` cache-buster, bump both together) | `sw.js` (repo root) is **generated** by `native/sw-core/build.sh` from `native/sw-core/src/lib.rs` (embedded-wasm `initSync` glue — do not hand-edit; registration inline in `index.html` unchanged) |
@@ -207,8 +208,10 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
    mirror remain; `window.__forceWebAudioEngine` now selects only the
    upmix71 JS mirror). MUSHRA renders/audition use `renderBriqOffline`
    (js/briq-worklet.js) exclusively. Param-only preset
-   edits patch the live node via `setParam` (no recreation); structural/IR/
-   latency changes rebuild. The Live tab Details shows the
+   edits patch the live node via `setParam` (no recreation), and an update that
+   changes nothing in the chain does nothing; structural/IR/
+   latency changes rebuild. A closed node must hold no large buffers, since
+   Chrome may never collect it (`tests/briq-node-churn.py`). The Live tab Details shows the
    active engine + latency (`liveDetailEngine`).
    `tests/equivalence.py` gates briq offline vs the frozen mirror baseline
    (≤ −100 dB rel RMS; do not `--save-baseline`).

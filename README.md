@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.1.2-blue.svg" alt="Version 2.1.2">
+  <img src="https://img.shields.io/badge/version-2.2.0-blue.svg" alt="Version 2.2.0">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -18,7 +18,14 @@ A single browser page with no runtime dependencies that calibrates your headphon
 </p>
 <p align="center"><em>Live at <a href="https://dsp.kamikami.eu">dsp.kamikami.eu</a> — the analyzer above: headphones + preset + BRIR in one graph, target bounds band shaded, playback spectrum running.</em></p>
 
-## What's new in 2.1.2
+## What's new in 2.2.0
+
+- **Memory stays flat while you adjust things:** each rebuild of the audio chain used to leave a copy of the BRIR behind. After 120 adjustments with a long BRIR, the tab now holds 230 MB instead of 496 MB (Apple M1, headless Chromium).
+- **Room and listener data load on first use**, not at every start.
+- **Undo keeps every BRIR:** older undo steps no longer lose theirs after a reload.
+- **MesloLGS NF** is the font of the whole interface.
+
+From 2.1.2:
 
 - **Curve and target controls inside the graph:** they sit just above the frequency axis and stay available while the EQ or Surround panel is open.
 

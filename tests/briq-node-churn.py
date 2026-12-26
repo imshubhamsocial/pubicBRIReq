@@ -2,7 +2,9 @@
 """Playback-node churn gate: every new BRIR builds a new briq worklet node.
 
 Closed nodes must hand their WASM engine to the next one; otherwise Chrome
-runs out of WASM address space after roughly 100 nodes. Serve the repo root,
+runs out of WASM address space after roughly 100 nodes. Nor may they keep
+their impulse response (2 MB here) when playback rebuilds its chain: Chrome
+does not collect every closed node. Serve the repo root,
 then: python3 tests/briq-node-churn.py [url] [count]
 """
 import asyncio
@@ -12,6 +14,7 @@ from playwright.async_api import async_playwright
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8123/"
 COUNT = int(sys.argv[2]) if len(sys.argv) > 2 else 300
+MAX_GROWTH_MB = 20
 
 CHURN = """async (count) => {
   const ctx = new AudioContext({ sampleRate: 48000 });
@@ -36,6 +39,27 @@ CHURN = """async (count) => {
 }"""
 
 
+PLAYBACK = """async (count) => {
+  if (!state.brirLoaded) {
+    state.brirRawChannels = [0, 1, 2, 3].map((c) => {
+      const x = new Float32Array(131072).fill(1e-4);
+      x[c] = 0.5;
+      return x;
+    });
+    Object.assign(state, { brirLoaded: true, sampleRate: 48000, brirNumChannels: 4, brirLengthSamples: 131072 });
+    state.preset = { name: "churn", pipeline: [{ name: "Volume", enabled: true, channel: null, parameters: { vl: -20 } }] };
+    ensureAudioContextInitialized();
+    await audioEngine.ctx.resume();
+  }
+  for (let i = 0; i < count; i++) {
+    state.preset.pipeline[0].channel = i % 2 ? null : "L"; // needs a new node
+    await rebuildAudioDspChain();
+    await new Promise((r) => setTimeout(r, 80)); // the old node closes after its fade
+  }
+  return audioEngine.engineInfo.kind;
+}"""
+
+
 async def main():
     async with async_playwright() as p:
         browser = await p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required"])
@@ -54,9 +78,22 @@ async def main():
         await page.wait_for_function("typeof tryBuildWorkletBranch === 'function'")
         await page.wait_for_timeout(4000)
         result = await page.evaluate(CHURN, COUNT)
+        cdp = await page.context.new_cdp_session(page)
+
+        async def held(rebuilds):
+            kind = await page.evaluate(PLAYBACK, rebuilds)
+            for _ in range(4):
+                await cdp.send("HeapProfiler.collectGarbage")
+                await page.wait_for_timeout(200)
+            return kind, (await cdp.send("Runtime.getHeapUsage"))["backingStorageSize"] / 2**20
+
+        _, before = await held(5)
+        kind, after = await held(60)
         await browser.close()
     print(f"built {result['built']}/{COUNT} nodes; error: {result['error']}; pageerrors: {errors[:3]}")
-    sys.exit(0 if result["error"] is None and not errors else 1)
+    print(f"ArrayBuffers held after 5 and 65 playback rebuilds: {before:.0f}, {after:.0f} MB (growth max {MAX_GROWTH_MB}); engine: {kind}")
+    ok = result["error"] is None and not errors and kind == "worklet" and after - before <= MAX_GROWTH_MB
+    sys.exit(0 if ok else 1)
 
 
 asyncio.run(main())

@@ -921,11 +921,9 @@
       return load.promise;
     }
 
-    async function loadSelectedRoomFile() {
+    function syncAshLfAuto() {
       const spaceId = document.getElementById("ashSpaceSelect").value;
       const sp = ashState.spaces.find((s) => s.id === spaceId);
-      const pill = document.getElementById("ashRoomStatusPill");
-
       // Upstream: Auto crossover = metadata f_crossover verbatim (0 disables sub
       // integration). Spaces with meas_rt60 = 0 (e.g. AS-148 Anechoic) skip the
       // reverberation integration entirely in generate_integrated_brir.
@@ -934,6 +932,13 @@
         document.getElementById("ashLfXoverSlider").value = String(autoHz);
         document.getElementById("ashLfXoverVal").textContent = `${autoHz} Hz`;
       }
+    }
+
+    async function loadSelectedRoomFile() {
+      const spaceId = document.getElementById("ashSpaceSelect").value;
+      const sp = ashState.spaces.find((s) => s.id === spaceId);
+      const pill = document.getElementById("ashRoomStatusPill");
+      syncAshLfAuto();
 
       if (!sp || !sp.path || !(sp.rt60 > 0)) {
         ashState.loadedRoomIr = { id: sp?.id || "AS-148", name: sp?.name || "Anechoic Chamber - AS-148", fs: 44100, rt60: sp?.rt60 || 0, channels: null };

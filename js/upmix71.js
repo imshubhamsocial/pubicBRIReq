@@ -1007,6 +1007,7 @@
       const flight = (async () => {
         try {
           if (upmix71PrepBlocked) return null;
+          if (!ashState.loadedListenerSofa) await wantAshDatasets();
           const sofa = ashState.loadedListenerSofa;
           if (!sofa || upmix71StudioSynthRunning()) return null;
           const key = upmix71GridCacheKey(sofa);
@@ -2137,7 +2138,7 @@
       } else if (upmix71TestHrirs) src = "test HRTFs (window.__upmix71)";
       else {
         const sofa = ashState.loadedListenerSofa;
-        if (!sofa) src = "no listener loaded";
+        if (!sofa) src = ashDatasetsWanted ? "no listener loaded" : "listener loads on first use";
         else if (getUpmix71GridIfReady()) src = `${sofa.name || sofa.loadedListenerKey || "ASH listener"}`;
         else src = upmix71GridBuildPromise
           ? `${sofa.name || sofa.loadedListenerKey || "ASH listener"} · HRIR grid preparing in background…`
@@ -2641,7 +2642,7 @@
         const cfg = state.upmix71;
         // Background-prep the HRIR grid once a listener is loaded and the
         // ASH studio is idle — toggling never builds (see builder comment).
-        if (!upmix71TestHrirs && !upmix71GridBuildPromise && ashState.loadedListenerSofa
+        if (!upmix71TestHrirs && !upmix71GridBuildPromise && (ashState.loadedListenerSofa || !ashDatasetsWanted)
           && (cfg.enabled || upmix71GridWanted)
           && !getUpmix71GridIfReady() && !upmix71StudioSynthRunning()) {
           buildUpmix71GridBackground().then((grid) => {

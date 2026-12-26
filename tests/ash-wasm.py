@@ -60,6 +60,7 @@ async (cfg) => {
     document.getElementById('ashFrGainInput').value=String(cfg.fr.gain_db);
   }
   // Listener and room downloads are started by the selects above.
+  if (typeof wantAshDatasets === 'function') wantAshDatasets();
   const until=performance.now()+120000;
   while (!String(ashState.loadedListenerSofa?.loadedListenerKey||'').startsWith('SADIE-KU-100|')) {
     if (performance.now()>until) throw new Error('listener did not load: '+document.getElementById('ashSofaMetaBox').textContent.trim());

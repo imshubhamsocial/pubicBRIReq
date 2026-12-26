@@ -375,21 +375,6 @@
         return ks;
       } catch (_) { return []; }
     }
-    async function persistIdbClear(store) {
-      const rexie = await loadPersistRexie();
-      if (rexie) { try { await rexie.idb_clear(store); return; } catch (_) {} }
-      try {
-        const db = await persistDbOpen();
-        await new Promise((resolve, reject) => {
-          const tx = db.transaction(store, "readwrite");
-          tx.objectStore(store).clear();
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-        });
-        db.close();
-      } catch (_) {}
-    }
-
     function persistSlotFiles(kind, files, meta) {
       const arr = files ? [...files] : [];
       const rec = arr.length
@@ -475,6 +460,8 @@
       } catch (_) { return null; }
     }
 
+    const undoBlobIds = new WeakMap(); // channels -> id of their blob in the store
+    let undoBlobSeq = 0;
     let persistTimer = null, persistDirty = false, persistInFlight = false;
     function schedulePersistHistory() {
       persistDirty = true;
@@ -487,78 +474,53 @@
       persistInFlight = true;
       persistDirty = false;
       try {
-        const blobStore = new Map();
-        let blobSeq = 0;
+        const fresh = new Map(); // id -> channels not stored yet
+        const stored = new Set(await persistIdbKeys("brirBlobs"));
         const serializeSnap = (snap) => {
-          let brirBlobId = null, chLens = null;
           if (snap.chRef) {
-            let rec = blobStore.get(snap.chRef);
-            if (!rec) {
-              const total = snap.chRef.reduce((a, c) => a + c.length, 0);
-              const buf = new ArrayBuffer(total * 4);
-              const view = new Float32Array(buf);
-              let off = 0;
-              for (const c of snap.chRef) { view.set(c, off); off += c.length; }
-              rec = { id: `b${Date.now()}_${blobSeq++}`, buf, bytes: total * 4 };
-              blobStore.set(snap.chRef, rec);
+            let id = undoBlobIds.get(snap.chRef);
+            if (!id) {
+              id = `b${Date.now()}_${undoBlobSeq++}`;
+              undoBlobIds.set(snap.chRef, id);
             }
-            brirBlobId = rec.id;
-            chLens = snap.chRef.map((c) => c.length);
-            snap.brirBlobId = rec.id;
-            snap.chLens = chLens;
+            if (!stored.has(id)) fresh.set(id, snap.chRef);
+            snap.brirBlobId = id;
+            snap.chLens = snap.chRef.map((c) => c.length);
           }
-          return { j: undoCloneValue(snap.j), b: undoCloneValue(snap.b), brirBlobId, chLens };
+          // Without channels here, the snapshot's blob is still in the store.
+          return { j: undoCloneValue(snap.j), b: undoCloneValue(snap.b), brirBlobId: snap.brirBlobId || null, chLens: snap.chLens || null };
         };
         let undoSer = undoStack.slice(-PERSIST_MAX_ENTRIES).map((e) => ({ label: e.label, snap: serializeSnap(e.snap) }));
         let redoSer = redoStack.slice(-PERSIST_MAX_ENTRIES).map((e) => ({ label: e.label, snap: serializeSnap(e.snap) }));
         const currentSer = serializeSnap(snapshotUndoState());
-        const usedIds = () => {
-          const s = new Set();
-          const add = (x) => { if (x?.snap?.brirBlobId) s.add(x.snap.brirBlobId); };
-          undoSer.forEach(add); redoSer.forEach(add);
-          if (currentSer.brirBlobId) s.add(currentSer.brirBlobId);
-          return s;
+        const usedBlobs = () => {
+          const m = new Map();
+          for (const snap of [...undoSer, ...redoSer].map((e) => e.snap).concat(currentSer)) {
+            if (snap.brirBlobId) m.set(snap.brirBlobId, 4 * snap.chLens.reduce((a, n) => a + n, 0));
+          }
+          return m;
         };
-        const totalUsedBytes = () => {
-          const u = usedIds();
-          let t = 0;
-          for (const rec of blobStore.values()) if (u.has(rec.id)) t += rec.bytes;
-          return t;
-        };
+        const totalUsedBytes = () => [...usedBlobs().values()].reduce((a, n) => a + n, 0);
         while (totalUsedBytes() > PERSIST_MAX_BLOB_BYTES && undoSer.length > 1) undoSer.shift();
         while (totalUsedBytes() > PERSIST_MAX_BLOB_BYTES && redoSer.length > 1) redoSer.shift();
-        const used = usedIds();
-        await persistIdbClear("brirBlobs");
-        for (const rec of blobStore.values()) {
-          if (used.has(rec.id)) await persistIdbPut("brirBlobs", rec.id, rec.buf);
+        const used = new Set(usedBlobs().keys());
+        for (const id of used) {
+          if (!fresh.has(id)) continue;
+          const buf = new Float32Array(fresh.get(id).reduce((a, c) => a + c.length, 0));
+          let off = 0;
+          for (const c of fresh.get(id)) { buf.set(c, off); off += c.length; }
+          await persistIdbPut("brirBlobs", id, buf.buffer);
         }
         await persistIdbPut("kv", "historyV1", { undo: undoSer, redo: redoSer, current: currentSer, savedAt: Date.now() });
-        trimUndoSnapChRefMemory();
+        // Steps too old to be saved may still need their blob in this session.
+        for (const e of [...undoStack, ...redoStack]) if (!e.snap.chRef && e.snap.brirBlobId) used.add(e.snap.brirBlobId);
+        for (const id of stored) if (!used.has(id)) await persistIdbPut("brirBlobs", id, null);
+        trimUndoSnapChRefMemory(new Set(await persistIdbKeys("brirBlobs")));
       } catch (err) {
         console.warn("Undo history persist failed:", err);
       }
       persistInFlight = false;
       if (persistDirty) schedulePersistHistory();
-    }
-    function deserializePersistedSnap(s, blobs, chCache = null) {
-      if (!s) return null;
-      let chRef = null;
-      if (s.brirBlobId && blobs[s.brirBlobId] && Array.isArray(s.chLens)) {
-        // Share one decoded channel set per blob id across all history
-        // entries (arrays are immutable by contract — see header). The
-        // previous per-entry .slice() copies multiplied BRIR memory by
-        // the number of surviving history entries.
-        if (chCache && chCache.has(s.brirBlobId)) {
-          chRef = chCache.get(s.brirBlobId);
-        } else {
-          const all = new Float32Array(blobs[s.brirBlobId].slice(0));
-          let off = 0;
-          chRef = s.chLens.map((len) => { const a = all.slice(off, off + len); off += len; return a; });
-          if (!chRef.length) chRef = null;
-          if (chCache && chRef) chCache.set(s.brirBlobId, chRef);
-        }
-      }
-      return { j: s.j || {}, b: s.b || {}, chRef, brirBlobId: s.brirBlobId || null, chLens: Array.isArray(s.chLens) ? s.chLens : null };
     }
     // Idle-memory lifecycle: history snapshots persist their channels to
     // the IDB blob store, so only the newest snaps (within a byte budget)
@@ -566,7 +528,7 @@
     // on undo/redo (ensureSnapChRef). The poll baseline (undoLastSnap) is
     // never trimmed — it is not part of either stack.
     const UNDO_INMEM_CHREF_MAX_BYTES = 8 * 1024 * 1024;
-    function trimUndoSnapChRefMemory() {
+    function trimUndoSnapChRefMemory(stored) {
       let used = 0;
       const visit = (stack) => {
         for (let i = stack.length - 1; i >= 0; i--) {
@@ -574,48 +536,37 @@
           if (!snap?.chRef) continue;
           const bytes = snap.chRef.reduce((a, c) => a + (c.byteLength || 0), 0);
           if (used + bytes <= UNDO_INMEM_CHREF_MAX_BYTES) used += bytes;
-          else if (snap.brirBlobId) snap.chRef = null;
+          else if (stored.has(snap.brirBlobId)) snap.chRef = null;
         }
       };
       try { visit(undoStack); visit(redoStack); } catch (_) {}
     }
     async function ensureSnapChRef(snap) {
       if (!snap || snap.chRef || !snap.brirBlobId) return snap?.chRef || null;
+      // Entries of one BRIR share its channels.
+      const held = [undoLastSnap, ...[...undoStack, ...redoStack].map((e) => e.snap)]
+        .find((s) => s?.chRef && undoBlobIds.get(s.chRef) === snap.brirBlobId);
+      if (held) return (snap.chRef = held.chRef);
       try {
         const buf = await persistIdbGet("brirBlobs", snap.brirBlobId);
         if (buf && Array.isArray(snap.chLens) && snap.chLens.length) {
-          const all = new Float32Array(buf.slice(0));
-          const chRef = [];
           let off = 0;
-          for (const len of snap.chLens) { chRef.push(all.slice(off, off + len)); off += len; }
-          if (chRef.length) { snap.chRef = chRef; return chRef; }
+          snap.chRef = snap.chLens.map((len) => { const a = new Float32Array(buf, off, len).slice(); off += 4 * len; return a; });
+          undoBlobIds.set(snap.chRef, snap.brirBlobId);
         }
       } catch (_) {}
       return snap.chRef || null;
     }
 
+    // Only the current BRIR is read; older steps load theirs when undone to.
     async function loadPersistedHistory() {
       const rec = await persistIdbGet("kv", "historyV1");
       if (!rec) return null;
-      const blobs = {};
-      for (const k of await persistIdbKeys("brirBlobs")) {
-        const v = await persistIdbGet("brirBlobs", k);
-        if (v) blobs[k] = v;
-      }
-      const chCache = new Map();
-      const de = (e) => {
-        if (!e?.snap) return null;
-        if (e.snap.brirBlobId && !blobs[e.snap.brirBlobId]) return null;
-        return { label: e.label || "change", snap: deserializePersistedSnap(e.snap, blobs, chCache) };
-      };
-      const current = rec.current && !(rec.current.brirBlobId && !blobs[rec.current.brirBlobId])
-        ? deserializePersistedSnap(rec.current, blobs, chCache)
-        : null;
-      return {
-        undo: (rec.undo || []).map(de).filter(Boolean),
-        redo: (rec.redo || []).map(de).filter(Boolean),
-        current
-      };
+      const ids = new Set(await persistIdbKeys("brirBlobs"));
+      const de = (s) => (!s || (s.brirBlobId && !(ids.has(s.brirBlobId) && Array.isArray(s.chLens))) ? null
+        : { j: s.j || {}, b: s.b || {}, chRef: null, brirBlobId: s.brirBlobId || null, chLens: s.chLens || null });
+      const entries = (list) => (list || []).map((e) => ({ label: e?.label || "change", snap: de(e?.snap) })).filter((e) => e.snap);
+      return { undo: entries(rec.undo), redo: entries(rec.redo), current: de(rec.current) };
     }
 
     async function restoreSlotFiles() {
@@ -669,7 +620,7 @@
           opt.textContent = `User .npy (${subFile.name})`;
         }
       } catch (_) {}
-      try {
+      if (readPersistedSettings()?.controls?.ashListenerTypeSelect?.v === "user_sofa") try {
         const sofaRec = await persistIdbGet("files", "userSofa");
         const sofaFile = sofaRec?.files?.[0];
         if (sofaFile) {
@@ -742,7 +693,6 @@
           const lsEl = document.getElementById("ashListenerSelect");
           lsEl.value = String(idx);
           lsEl.dispatchEvent(new Event("change", { bubbles: true }));
-          await fetchSelectedListenerSofa();
         }
       } catch (_) {}
     }
@@ -767,7 +717,6 @@
           for (const e of hist.redo) redoStack.push(e);
           if (undoStack.length > UNDO_STACK_MAX) undoStack.splice(0, undoStack.length - UNDO_STACK_MAX);
           if (redoStack.length > UNDO_STACK_MAX) redoStack.splice(0, redoStack.length - UNDO_STACK_MAX);
-          trimUndoSnapChRefMemory();
           if (hist.current) await applyUndoSnapshot(hist.current);
         }
         if (settings?.listener) await restorePersistedListener(settings.listener);

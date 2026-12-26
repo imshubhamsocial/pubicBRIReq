@@ -24,6 +24,7 @@ async () => {
     throw new Error("timeout: " + label);
   };
   try {
+    if (typeof wantAshDatasets === "function") wantAshDatasets();
     await waitFor(() => ashState.loadedListenerSofa && ashState.loadedRoomIr, "load", 90000);
     await generateUpmix71BrirSet(() => {});
     const set = getUpmix71BrirSet();

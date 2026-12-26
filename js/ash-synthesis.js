@@ -310,8 +310,31 @@
     populateAshSpaceSelect();
     populateAshDatasetSelect();
     try { if (typeof warmAshCoreModule === "function") warmAshCoreModule(); } catch (_) {}
-    fetchSelectedRoomFile().catch(() => {});
-    fetchAshCatalog(false).then(() => fetchSelectedListenerSofa()).then(scheduleAshReuseRelease).catch(() => {});
+    syncAshLfAuto();
+    fetchAshCatalog(false).catch(() => {});
+
+    // The room and listener datasets load on the first use of the Room or
+    // Surround panel (Generate and surround load them too), not at boot: a
+    // session with a finished BRIR never needs them, and the WASM memory they
+    // are parsed in and copied to cannot shrink again.
+    let ashDatasetsWanted = null;
+    function wantAshDatasets() {
+      if (!ashDatasetsWanted) {
+        ashDatasetsWanted = Promise.all([
+          ashState.loadedRoomIr ? null : fetchSelectedRoomFile(),
+          fetchAshCatalog(false).then(() => fetchSelectedListenerSofa())
+        ]).then(scheduleAshReuseRelease).catch((err) => {
+          console.warn("ASH dataset load failed:", err);
+          ashDatasetsWanted = null;
+        });
+      }
+      return ashDatasetsWanted;
+    }
+    // The session restore sets the selects too; that alone loads nothing.
+    const ashOnlyRestoring = () => undoSuppressPoll && !ashDatasetsWanted;
+    document.querySelectorAll('[data-drawer-panel="room"], #upmix71Panel').forEach((el) => {
+      for (const kind of ["pointerdown", "focusin"]) el.addEventListener(kind, () => { wantAshDatasets(); }, { once: true, passive: true });
+    });
 
     // Wire ASH Toolset Dropdown Click / Focus Fetching & Controls
     ["ashSpaceSelect", "ashSpaceCategorySelect", "ashListenerTypeSelect", "ashDatasetSelect", "ashListenerSelect", "ashRoomTargetSelect", "ashDriverEarSelect", "ashLfExtSelect"].forEach((id) => {
@@ -327,7 +350,10 @@
 
     document.getElementById("ashSyncCatalogBtn").addEventListener("click", () => fetchAshCatalog(true));
     document.getElementById("ashSpaceCategorySelect").addEventListener("change", populateAshSpaceSelect);
-    document.getElementById("ashSpaceSelect").addEventListener("change", fetchSelectedRoomFile);
+    document.getElementById("ashSpaceSelect").addEventListener("change", () => {
+      if (ashOnlyRestoring()) syncAshLfAuto();
+      else fetchSelectedRoomFile();
+    });
     // Warm EQ-FIR/sub caches for the current selections while the user is
     // still choosing settings (js/ash-worker-pool.js prefetchAshEqSub), so Generate does
     // not stall on fetches with all workers idle at a stage barrier.
@@ -337,7 +363,9 @@
     document.getElementById("ashLfXoverSlider")?.addEventListener("change", () => { try { if (typeof prefetchAshEqSub === "function") prefetchAshEqSub(); } catch (_) {} });
     document.getElementById("ashListenerTypeSelect").addEventListener("change", populateAshDatasetSelect);
     document.getElementById("ashDatasetSelect").addEventListener("change", populateAshListenerSelect);
-    document.getElementById("ashListenerSelect").addEventListener("change", fetchSelectedListenerSofa);
+    document.getElementById("ashListenerSelect").addEventListener("change", () => {
+      if (!ashOnlyRestoring()) fetchSelectedListenerSofa();
+    });
 
     document.getElementById("ashDirectGainSlider").addEventListener("input", (e) => {
       const v = parseFloat(e.target.value) || 0;
