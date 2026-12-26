@@ -170,6 +170,26 @@ function initAshMainCore() {
 // Idle cost is one instance's linear memory (boot gate retains it anyway);
 // workers still tear down on release/idle.
 
+// WASM memory cannot shrink: after a generation from a large listener, swap in
+// a fresh instance (synchronous, so the paths above never miss one).
+function renewAshMainCore() {
+  const ex = ashMainCoreState.ex;
+  if (!ex || ex.memory.buffer.byteLength < ASH_CORE_KEEP_BYTES || upmix71GridBuildPromise) return;
+  ashMainCoreState.ex = null;
+  initAshMainCore();
+  if (!ashMainCoreState.ex) ashMainCoreState.ex = ex;
+}
+const ASH_CORE_KEEP_BYTES = 48 * 1024 * 1024;
+// Large files are decoded in an instance of their own, dropped afterwards, for
+// the same reason.
+async function ashDecodeCore(byteLength) {
+  const ex = await initAshMainCore();
+  if (!ex || byteLength < 1024 * 1024) return ex;
+  const own = (await WebAssembly.instantiate(ashMainCoreState.mod, {})).exports;
+  own.init();
+  return own;
+}
+
 // Warm the compiled Module early (listener-load time): fetch+compile overlaps
 // the dataset load and workers spawned later receive the shared Module.
 function warmAshCoreModule() {
@@ -1476,7 +1496,7 @@ function designButterworthMainWasm(cutoff, fs, order, isHigh) {
 // js/ash-toolset.js parseNpyArrayBuffer). Async (awaits the core), same
 // {descr, shape, values} contract and error messages.
 async function parseNpyMainWasm(arrayBuffer) {
-  const ex = await initAshMainCore();
+  const ex = await ashDecodeCore(arrayBuffer.byteLength);
   if (!ex || typeof ex.npy_info !== "function" || typeof ex.npy_decode !== "function") {
     throw new Error("ash-core unavailable for NPY decode");
   }
@@ -1521,7 +1541,7 @@ async function parseNpyArrayBuffer(arrayBuffer) {
 // Returns raw datasets + SourcePosition Type/Units; normalization stays
 // in ash-toolset.js (sofaNormaliseSourcePositionsAsh).
 async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
-  const ex = await initAshMainCore();
+  const ex = await ashDecodeCore(arrayBuffer.byteLength);
   if (!ex || typeof ex.sofa_info !== "function" || typeof ex.sofa_decode_f32 !== "function") {
     throw new Error("ash-core unavailable for SOFA decode");
   }

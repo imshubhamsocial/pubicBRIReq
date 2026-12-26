@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.2.0-blue.svg" alt="Version 2.2.0">
+  <img src="https://img.shields.io/badge/version-2.2.1-blue.svg" alt="Version 2.2.1">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -18,7 +18,11 @@ A single browser page with no runtime dependencies that calibrates your headphon
 </p>
 <p align="center"><em>Live at <a href="https://dsp.kamikami.eu">dsp.kamikami.eu</a> — the analyzer above: headphones + preset + BRIR in one graph, target bounds band shaded, playback spectrum running.</em></p>
 
-## What's new in 2.2.0
+## What's new in 2.2.1
+
+- **A saved personal SOFA no longer loads at every start:** with a 34 MB file, the tab needs 157 MB after a reload instead of 421 MB (Apple M1, headless Chromium). It loads when the Room, Surround or MUSHRA panel or a generation needs it.
+
+From 2.2.0:
 
 - **Memory stays flat while you adjust things:** each rebuild of the audio chain used to leave a copy of the BRIR behind. After 120 adjustments with a long BRIR, the tab now holds 230 MB instead of 496 MB (Apple M1, headless Chromium).
 - **Room and listener data load on first use**, not at every start.

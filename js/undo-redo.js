@@ -620,18 +620,14 @@
           opt.textContent = `User .npy (${subFile.name})`;
         }
       } catch (_) {}
-      if (readPersistedSettings()?.controls?.ashListenerTypeSelect?.v === "user_sofa") try {
-        const sofaRec = await persistIdbGet("files", "userSofa");
-        const sofaFile = sofaRec?.files?.[0];
-        if (sofaFile) {
-          const sofa = await parseSofaArrayBuffer(await sofaFile.blob.arrayBuffer(), sofaFile.name);
-          sofa.loadedListenerKey = `user|${sofaFile.name}`;
-          sofa.loadedKind = "sofa";
-          ashState.loadedListenerSofa = sofa;
-          document.getElementById("ashListenerStatusPill").textContent = `User SOFA (${sofa.irLen} smp)`;
-          document.getElementById("ashSofaMetaBox").textContent = `User SOFA: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz`;
+      if (readPersistedSettings()?.controls?.ashListenerTypeSelect?.v === "user_sofa") {
+        // Named only: it is parsed on first use (loadPersistedUserSofa).
+        const sofaFile = (await persistIdbGet("files", "userSofa"))?.files?.[0];
+        if (sofaFile && !ashState.loadedListenerSofa) {
+          document.getElementById("ashListenerStatusPill").textContent = "User SOFA";
+          document.getElementById("ashSofaMetaBox").textContent = `User SOFA: ${sofaFile.name}`;
         }
-      } catch (_) {}
+      }
       try {
         const roomRec = await persistIdbGet("files", "customRoom");
         const roomFile = roomRec?.files?.[0];

@@ -997,9 +997,32 @@
       pill.textContent = `Room Model (RT60 ${(sp.rt60 || 0.35).toFixed(2)}s)`;
     }
 
+    // The uploaded listener, from the copy kept in the browser's storage.
+    let userSofaLoad = null;
+    function loadPersistedUserSofa() {
+      if (String(ashState.loadedListenerSofa?.loadedListenerKey || "").startsWith("user|")) return Promise.resolve();
+      userSofaLoad = userSofaLoad || (async () => {
+        const file = (await persistIdbGet("files", "userSofa"))?.files?.[0];
+        if (!file) return;
+        const sofa = await parseSofaArrayBuffer(await file.blob.arrayBuffer(), file.name);
+        useUserSofa(sofa, file.name);
+      })().catch((err) => {
+        showToast(`Saved listener SOFA could not be read: ${err.message || err}`, "error");
+      }).finally(() => { userSofaLoad = null; });
+      return userSofaLoad;
+    }
+    function useUserSofa(sofa, fileName) {
+      sofa.loadedListenerKey = `user|${fileName}`;
+      sofa.loadedKind = "sofa";
+      ashState.loadedListenerSofa = sofa;
+      document.getElementById("ashListenerStatusPill").textContent = `User SOFA (${sofa.irLen} smp)`;
+      document.getElementById("ashSofaMetaBox").textContent = `User SOFA: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz`;
+      scheduleAshReuseRelease();
+    }
+
     async function fetchSelectedListenerSofa() {
       const lType = document.getElementById("ashListenerTypeSelect").value;
-      if (lType === "user_sofa") return;
+      if (lType === "user_sofa") return loadPersistedUserSofa();
       const list = lType === "human" ? ashState.datasets.human : ashState.datasets.dummy;
       const dsId = document.getElementById("ashDatasetSelect").value;
       const ds = list.find((d) => d.id === dsId) || list[0];

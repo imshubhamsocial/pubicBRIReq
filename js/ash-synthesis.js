@@ -13,6 +13,7 @@
         releaseSofaIr(ashState.loadedListenerSofa);
         releaseSofaIr(ashState.loadedRoomIr?.sofa);
         releaseRoomSectors(ashState.loadedRoomIr);
+        renewAshMainCore();
       }, 120000);
     }
 
@@ -146,6 +147,8 @@
           if (listener && (!have || !String(have.loadedListenerKey || "").startsWith(listener.id + "|"))) {
             await fetchSelectedListenerSofa();
           }
+        } else {
+          await loadPersistedUserSofa();
         }
         const sofa = ashState.loadedListenerSofa;
         if (!sofa) {
@@ -322,7 +325,9 @@
       if (!ashDatasetsWanted) {
         ashDatasetsWanted = Promise.all([
           ashState.loadedRoomIr ? null : fetchSelectedRoomFile(),
-          fetchAshCatalog(false).then(() => fetchSelectedListenerSofa())
+          document.getElementById("ashListenerTypeSelect").value === "user_sofa"
+            ? loadPersistedUserSofa()
+            : fetchAshCatalog(false).then(() => fetchSelectedListenerSofa())
         ]).then(scheduleAshReuseRelease).catch((err) => {
           console.warn("ASH dataset load failed:", err);
           ashDatasetsWanted = null;
@@ -334,6 +339,12 @@
     const ashOnlyRestoring = () => undoSuppressPoll && !ashDatasetsWanted;
     document.querySelectorAll('[data-drawer-panel="room"], #upmix71Panel').forEach((el) => {
       for (const kind of ["pointerdown", "focusin"]) el.addEventListener(kind, () => { wantAshDatasets(); }, { once: true, passive: true });
+    });
+    // MUSHRA only needs the listener when it is an uploaded file.
+    document.querySelectorAll("#uiTabBtn-mushra, #mushraStudioSection").forEach((el) => {
+      for (const kind of ["pointerdown", "focusin"]) el.addEventListener(kind, () => {
+        if (document.getElementById("ashListenerTypeSelect").value === "user_sofa") loadPersistedUserSofa();
+      }, { passive: true });
     });
 
     // Wire ASH Toolset Dropdown Click / Focus Fetching & Controls
@@ -382,12 +393,8 @@
       try {
         const buf = await file.arrayBuffer();
         const sofa = await parseSofaArrayBuffer(buf, file.name);
-        sofa.loadedListenerKey = `user|${file.name}`;
-        sofa.loadedKind = "sofa";
-        ashState.loadedListenerSofa = sofa;
+        useUserSofa(sofa, file.name);
         if (typeof persistUploadedBlob === "function") persistUploadedBlob("userSofa", file);
-        document.getElementById("ashListenerStatusPill").textContent = `User SOFA (${sofa.irLen} smp)`;
-        document.getElementById("ashSofaMetaBox").textContent = `User SOFA: ${sofa.name} | ${sofa.nMeasurements} dirs × ${sofa.nReceivers} ears × ${sofa.irLen} smp @ ${sofa.fs} Hz`;
         showToast(`Loaded local listener SOFA: ${file.name}`, "success");
       } catch (err) {
         showToast(`SOFA parse error: ${err.message}`, "error");
