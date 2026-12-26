@@ -192,6 +192,7 @@ def run_browser(upstream, reps, warm=2, gpu=True, env=None):
             page.reload(wait_until="domcontentloaded")
             page.wait_for_timeout(5000)
             if gpu:
+                page.evaluate("typeof ashHost !== 'undefined' && ashHost.startGpu?.()")
                 page.wait_for_function("typeof ashHost === 'undefined' || ashHost.gpuReady()", timeout=30000)
             if env is not None:
                 env.update(page.evaluate("""() => ({ isolated: !!globalThis.crossOriginIsolated,

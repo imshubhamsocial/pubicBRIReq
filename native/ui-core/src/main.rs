@@ -1,12 +1,11 @@
 //! ui-core binary (Leptos CSR, built by trunk to `vendor/ui-core/`). In the
 //! served app it wires islands over index.html's markup: layout (tabs,
-//! drawers, popovers), room drawer, theme, intro tour, PEQ workbench, preset
+//! drawers, popovers), room drawer, theme, PEQ workbench, preset
 //! library, track list, live panel, recorder and graph renderer. Opened standalone it shows a PEQ
 //! panel demo.
 
 mod dom;
 mod graph_render;
-mod intro;
 mod layout;
 mod live_island;
 mod meters;
@@ -43,12 +42,11 @@ fn main() {
     // Standalone dist (vendor page): the PEQ demo.
     let served = web_sys::window()
         .and_then(|w| w.document())
-        .map(|d| d.get_element_by_id("introOverlay").is_some())
+        .map(|d| d.get_element_by_id("app").is_some())
         .unwrap_or(false);
     if served {
         let window = web_sys::window().expect("browser window");
         theme::init(&window);
-        intro::init(&window);
         peq_handlers::init(&window);
         peq_island::init(&window);
         preset_library::init_island(&window);

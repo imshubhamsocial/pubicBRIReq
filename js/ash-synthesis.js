@@ -323,6 +323,7 @@
     let ashDatasetsWanted = null;
     function wantAshDatasets() {
       if (!ashDatasetsWanted) {
+        ashHostReady.then((host) => host.startGpu()).catch(() => {});
         ashDatasetsWanted = Promise.all([
           ashState.loadedRoomIr ? null : fetchSelectedRoomFile(),
           document.getElementById("ashListenerTypeSelect").value === "user_sofa"

@@ -18,8 +18,7 @@ mod worker;
 use wasm_bindgen::prelude::*;
 
 /// Set the worker script URL and the page hooks (`ensureSofaIr`,
-/// `ensureRoomSectors`, `resample`, `fetchNpy`, `forgetNpy`, `warn`), and set
-/// up WebGPU when the page is next idle.
+/// `ensureRoomSectors`, `resample`, `fetchNpy`, `forgetNpy`, `warn`).
 #[wasm_bindgen]
 pub fn configure(worker_url: String, hooks: &JsValue) -> Result<(), JsValue> {
     let hooks = state::Hooks::new(hooks)?;
@@ -27,10 +26,13 @@ pub fn configure(worker_url: String, hooks: &JsValue) -> Result<(), JsValue> {
         h.worker_url = worker_url;
         h.hooks = Some(hooks);
     });
-    start_gpu_when_idle()
+    Ok(())
 }
 
-fn start_gpu_when_idle() -> Result<(), JsValue> {
+/// Set up WebGPU when the page is next idle. Its device and upload memory take
+/// about 10 MB, so only once generations are likely.
+#[wasm_bindgen(js_name = startGpu)]
+pub fn start_gpu_when_idle() -> Result<(), JsValue> {
     let global = js_sys::global();
     let start = Closure::once_into_js(gpu::start);
     if js::get(&global, "requestIdleCallback").is_function() {
@@ -100,9 +102,10 @@ pub fn drop_reuse() {
     state::with(|h| h.drop_reuse());
 }
 
-/// Free what is only kept to make the next generation fast.
+/// Free what is only kept to make the next generation fast, WebGPU included.
 #[wasm_bindgen(js_name = releaseCaches)]
 pub fn release_caches() {
+    gpu::stop();
     state::with(|h| h.release());
 }
 

@@ -1,1 +1,1 @@
-f3a847e9aab9cffc2bf3420bce8a6016a6ca6f3b570a5013954a093862f59726  sw_core_bg.wasm
+aafea26e19f4a81515d5ded9dd9b59abbf01a786a422aba3009b3d6824e69917  sw_core_bg.wasm

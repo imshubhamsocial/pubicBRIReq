@@ -533,6 +533,18 @@ pub fn start() {
     });
 }
 
+/// Give the device and its memory back; `start` sets them up again.
+pub fn stop() {
+    if JOBS.get() != 0 || !ready() {
+        return;
+    }
+    if let Some(gpu) = GPU.with(|g| g.borrow_mut().take()) {
+        gpu.drop_all();
+        let _ = js::method(&gpu.device, "destroy", &[]);
+    }
+    STARTED.set(false);
+}
+
 async fn init(entry: JsValue) -> Result<(), JsValue> {
     let options = js::object(&[("powerPreference", "high-performance".into())]);
     let adapter = js::settle(js::method(&entry, "requestAdapter", &[options.into()])?).await?;

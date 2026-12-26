@@ -226,6 +226,7 @@ def main():
                 if isolated != isolate:
                     fails.append(f"{key}: crossOriginIsolated={isolated}, expected {isolate}")
                 if gpu:
+                    page.evaluate("ashHost.startGpu?.()")
                     page.wait_for_function("ashHost.gpuReady()", timeout=30000)
                 rW = page.evaluate(SYNTH_JS, cfg_for(key, exp))
                 gW = rW.get("golden")

@@ -16,8 +16,7 @@ let ashHost = (function(exports) {
 
     /**
      * Set the worker script URL and the page hooks (`ensureSofaIr`,
-     * `ensureRoomSectors`, `resample`, `fetchNpy`, `forgetNpy`, `warn`), and set
-     * up WebGPU when the page is next idle.
+     * `ensureRoomSectors`, `resample`, `fetchNpy`, `forgetNpy`, `warn`).
      * @param {string} worker_url
      * @param {any} hooks
      */
@@ -82,7 +81,7 @@ let ashHost = (function(exports) {
     exports.prewarm = prewarm;
 
     /**
-     * Free what is only kept to make the next generation fast.
+     * Free what is only kept to make the next generation fast, WebGPU included.
      */
     function releaseCaches() {
         wasm.releaseCaches();
@@ -132,6 +131,18 @@ let ashHost = (function(exports) {
         }
     }
     exports.stageSources = stageSources;
+
+    /**
+     * Set up WebGPU when the page is next idle. Its device and upload memory take
+     * about 10 MB, so only once generations are likely.
+     */
+    function startGpu() {
+        const ret = wasm.startGpu();
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
+        }
+    }
+    exports.startGpu = startGpu;
 
     /**
      * @param {any} job

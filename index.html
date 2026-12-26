@@ -10,18 +10,18 @@
   <meta property="og:title" content="MyBRIR: high-performance Rust DSP for headphones" />
   <meta property="og:url" content="https://dsp.kamikami.eu/" />
   <meta property="og:description" content="Free, open-source headphone audio workbench in one browser page, with a high-performance Rust/WebAssembly DSP engine. Calibrate headphones to speaker targets, synthesize binaural rooms from 199 acoustic spaces in about 60 ms, run any app&#39;s audio through EQ and BRIR live, record the input, and compare setups in loudness-matched blind tests." />
-  <meta property="og:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261226-29" />
+  <meta property="og:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261226-31" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
   <meta property="og:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="MyBRIR: high-performance Rust DSP for headphones" />
   <meta name="twitter:description" content="Free, open-source headphone audio workbench in one browser page, with a high-performance Rust/WebAssembly DSP engine. Calibrate headphones to speaker targets, synthesize binaural rooms from 199 acoustic spaces in about 60 ms, run any app&#39;s audio through EQ and BRIR live, record the input, and compare setups in loudness-matched blind tests." />
-  <meta name="twitter:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261226-29" />
+  <meta name="twitter:image" content="https://dsp.kamikami.eu/media/social-card.png?v=20261226-31" />
   <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261226-29" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261226-31" />
   
   
   <style>
@@ -459,304 +459,6 @@
       overscroll-behavior: contain;
     }
 
-    /* =========================================================================
-       ANIMATED INTRODUCTION SCREEN (first visit, remembered; replay via Guide)
-       ========================================================================= */
-    .intro-overlay {
-      position: fixed;
-      inset: 0;
-      z-index: 1000;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-    }
-    .intro-overlay.hidden { display: none; }
-    .intro-backdrop {
-      position: absolute;
-      inset: 0;
-      background: rgba(6, 9, 20, 0.52);
-      backdrop-filter: blur(6px) saturate(1.2);
-      -webkit-backdrop-filter: blur(6px) saturate(1.2);
-      animation: introFade 0.35s ease both;
-    }
-    .intro-card {
-      width: min(760px, 100%);
-      max-height: 92vh;
-      overflow-y: auto;
-      overscroll-behavior: contain;
-      padding: 22px 28px 18px;
-      border-radius: 24px;
-      animation: liquidReveal 0.5s var(--lg-spring) both;
-    }
-    .intro-eyebrow {
-      font-size: 11px;
-      font-weight: 700;
-      letter-spacing: 0.18em;
-      text-transform: uppercase;
-      color: var(--accent-pink);
-    }
-    .intro-x {
-      width: 30px;
-      height: 30px;
-      border-radius: 999px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      background: var(--pill-bg);
-      border: 1px solid var(--pill-border);
-      color: var(--text-primary);
-      cursor: pointer;
-      flex-shrink: 0;
-      transition: border-color 0.2s ease, transform 0.2s var(--lg-bounce);
-    }
-    .intro-x:hover { border-color: var(--accent-pink); transform: scale(1.08); }
-    .intro-stage { position: relative; min-height: 330px; margin-top: 10px; }
-    .intro-slide { display: none; }
-    .intro-slide.active {
-      display: block;
-      animation: introSlideIn 0.5s var(--lg-spring) both;
-    }
-    .intro-slide h2 {
-      font-family: var(--font-blog);
-      font-size: clamp(30px, 4.4vw, 40px);
-      line-height: 1.05;
-      color: var(--text-primary);
-      margin: 2px 0 8px;
-    }
-    .intro-slide p {
-      color: var(--text-secondary);
-      font-size: 14.5px;
-      line-height: 1.6;
-      margin: 0;
-    }
-    .intro-visual {
-      margin: 18px 0 4px;
-      padding: 14px 16px;
-      border-radius: 16px;
-      background: var(--subcard-bg);
-      border: 1px solid var(--subcard-border);
-    }
-    .intro-svg { width: 100%; height: auto; display: block; }
-    .intro-grid { stroke: var(--subcard-border); stroke-width: 1; }
-    .intro-axis { fill: var(--text-secondary); font-family: var(--font-blog); font-size: 10px; }
-    .intro-band-label { font-family: var(--font-blog); font-size: 11px; font-weight: 700; letter-spacing: 0.08em; }
-    .intro-draw {
-      stroke-dasharray: 100;
-      stroke-dashoffset: 100;
-      animation: introDraw 1.7s 0.25s var(--lg-spring) forwards;
-    }
-    .intro-fadein { opacity: 0; animation: introFade 0.9s 0.9s ease forwards; }
-    .intro-dotpulse { transform-origin: center; transform-box: fill-box; animation: introPulseDot 1.6s ease-in-out infinite; }
-    .intro-src-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-      gap: 10px;
-    }
-    .intro-src {
-      padding: 12px;
-      border-radius: 12px;
-      background: var(--subcard-bg);
-      border: 1px solid var(--subcard-border);
-      opacity: 0;
-      animation: introRise 0.55s var(--lg-spring) forwards;
-      animation-delay: var(--d, 0s);
-    }
-    .intro-src-num {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 22px;
-      height: 22px;
-      border-radius: 999px;
-      font-size: 11px;
-      font-weight: 700;
-      color: #fff;
-      background: linear-gradient(135deg, var(--accent-pink), #8b5cf6);
-      margin-bottom: 8px;
-    }
-    .intro-src-name { font-weight: 700; font-size: 13.5px; color: var(--text-primary); }
-    .intro-src-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 3px; line-height: 1.45; }
-    .intro-pop-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-      gap: 10px;
-    }
-    .intro-pop {
-      padding: 12px;
-      border-radius: 12px;
-      background: var(--input-bg);
-      border: 1px solid var(--subcard-border);
-      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.18);
-      opacity: 0;
-      animation: introRise 0.55s var(--lg-spring) forwards;
-      animation-delay: var(--d, 0s);
-    }
-    .intro-pop-title { font-weight: 700; font-size: 13px; color: var(--text-primary); margin-bottom: 8px; }
-    .intro-skel { height: 8px; border-radius: 999px; background: var(--trough-bg); margin-bottom: 7px; }
-    .intro-chain { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 12px; }
-    .intro-chip {
-      padding: 5px 11px;
-      border-radius: 999px;
-      font-size: 11.5px;
-      font-weight: 700;
-      color: var(--text-primary);
-      background: var(--pill-bg);
-      border: 1px solid var(--pill-border);
-      opacity: 0;
-      animation: introRise 0.5s var(--lg-spring) forwards;
-      animation-delay: var(--d, 0s);
-    }
-    .intro-arrow { color: var(--accent-pink); font-weight: 700; opacity: 0; animation: introFade 0.4s ease forwards; animation-delay: var(--d, 0s); }
-    .intro-selectpill {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 14px;
-      border-radius: 12px;
-      background: var(--input-bg);
-      border: 1px solid var(--subcard-border);
-      color: var(--text-primary);
-      font-size: 13px;
-      font-weight: 600;
-      margin-bottom: 12px;
-    }
-    .intro-genbtn {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 10px 20px;
-      border-radius: 999px;
-      font-weight: 700;
-      font-size: 13px;
-      color: #fff;
-      background: linear-gradient(135deg, #10b981, #059669);
-      box-shadow: 0 8px 20px rgba(16, 185, 129, 0.35);
-      opacity: 0;
-      animation: introRise 0.55s 0.5s var(--lg-spring) forwards;
-    }
-    .intro-progress-track {
-      height: 8px;
-      border-radius: 999px;
-      background: var(--trough-bg);
-      overflow: hidden;
-      margin-top: 12px;
-    }
-    .intro-progress-fill {
-      height: 100%;
-      width: 0;
-      border-radius: 999px;
-      background: linear-gradient(90deg, var(--accent-pink), #8b5cf6);
-      animation: introBarFill 1.9s 0.65s var(--lg-spring) forwards;
-    }
-    .intro-loaded {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      margin-top: 12px;
-      font-size: 12px;
-      font-weight: 700;
-      color: #10b981;
-      opacity: 0;
-      animation: introFade 0.5s 2.3s ease forwards;
-    }
-    .intro-range {
-      position: relative;
-      height: 8px;
-      border-radius: 999px;
-      background: var(--range-track);
-      margin: 16px 4px 6px;
-    }
-    .intro-thumb {
-      position: absolute;
-      top: 50%;
-      width: 18px;
-      height: 18px;
-      border-radius: 999px;
-      background: #fff;
-      border: 2px solid var(--accent-pink);
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
-      transform: translate(-50%, -50%);
-      animation: introThumb 2.4s ease-in-out infinite alternate;
-    }
-    .intro-auto { height: 3px; border-radius: 999px; background: var(--trough-bg); overflow: hidden; margin: 14px 0 4px; }
-    .intro-auto-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent-pink), #8b5cf6); }
-    .intro-auto-fill.run { animation: introBarFill 5.2s linear forwards; }
-    .intro-dot {
-      width: 24px;
-      height: 24px;
-      border-radius: 999px;
-      padding: 0;
-      background: transparent;
-      border: none;
-      position: relative;
-      cursor: pointer;
-    }
-    .intro-dot::after {
-      content: "";
-      position: absolute;
-      left: 50%;
-      top: 50%;
-      width: 9px;
-      height: 9px;
-      transform: translate(-50%, -50%);
-      border-radius: 999px;
-      background: var(--pill-bg);
-      border: 1px solid var(--pill-border);
-      transition: width 0.35s var(--lg-spring), background 0.25s ease;
-    }
-    .intro-dot.active::after { width: 26px; background: linear-gradient(90deg, var(--accent-pink), #8b5cf6); }
-    .intro-check {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 12.5px;
-      font-weight: 600;
-      color: var(--text-secondary);
-      cursor: pointer;
-      user-select: none;
-    }
-    .intro-check:hover { color: var(--text-primary); }
-    .intro-check input {
-      width: 16px;
-      height: 16px;
-      margin: 0;
-      accent-color: var(--accent-pink);
-      cursor: pointer;
-    }
-    @keyframes introFade { from { opacity: 0; } to { opacity: 1; } }
-    @keyframes introSlideIn {
-      from { opacity: 0; transform: translate3d(0, 16px, 0) scale(0.992); }
-      to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
-    }
-    @keyframes introRise {
-      from { opacity: 0; transform: translate3d(0, 14px, 0); }
-      to { opacity: 1; transform: translate3d(0, 0, 0); }
-    }
-    @keyframes introDraw { to { stroke-dashoffset: 0; } }
-    @keyframes introBarFill { to { width: 100%; } }
-    @keyframes introPulseDot {
-      0%, 100% { transform: scale(1); }
-      50% { transform: scale(1.7); opacity: 0.55; }
-    }
-    @keyframes introThumb { from { left: 7%; } to { left: 76%; } }
-    @media (max-width: 560px) {
-      .intro-card { padding: 18px 18px 14px; }
-      .intro-stage { min-height: 0; }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .intro-card, .intro-slide.active, .intro-src, .intro-pop, .intro-chip,
-      .intro-arrow, .intro-genbtn, .intro-loaded, .intro-fadein, .intro-progress-fill {
-        animation: none !important;
-        opacity: 1 !important;
-      }
-      .intro-draw { stroke-dashoffset: 0; animation: none !important; }
-      .intro-progress-fill { width: 100%; }
-      .intro-dotpulse, .intro-thumb { animation: none !important; }
-      .intro-auto-fill.run { animation: none !important; width: 100%; }
-    }
-
     /* Custom in-box select chevron (native arrows render outside the border) */
     select.lg-input {
       appearance: none;
@@ -1125,9 +827,8 @@
       border-right: 1px solid var(--line);
     }
     .rail-top { display: flex; flex-direction: column; align-items: center; gap: 6px; }
-    .rail-logo { position: relative; flex-shrink: 0; border-radius: 10px; transition: transform 0.2s ease; }
+    .rail-logo { position: relative; flex-shrink: 0; border-radius: 10px; }
     .rail-logo img { display: block; width: 40px; height: 40px; border-radius: 10px; border: 1px solid var(--line); }
-    .rail-logo:hover { transform: translateY(-1px); }
     #rail nav { display: flex; flex-direction: column; gap: 4px; }
     #rail #uiTabBar { gap: 5px; }
     #uiTabBar { margin-top: auto; }
@@ -1169,7 +870,7 @@
     /* Name and description beside the icon; the rail must not clip them */
     @media (min-width: 1024px) {
       #rail { position: relative; z-index: 40; overflow: visible; }
-      #rail nav button::after, #rail .rail-logo::after {
+      #rail nav button::after {
         content: attr(data-name) "\A" attr(data-desc);
         position: absolute; left: calc(100% + 12px); top: 50%; transform: translateY(-50%);
         width: max-content; max-width: 230px; white-space: pre-wrap; text-align: left;
@@ -1178,8 +879,7 @@
         color: var(--text-primary); font: 11px/1.45 var(--font-blog); letter-spacing: 0;
         pointer-events: none; opacity: 0; visibility: hidden; transition: opacity 0.12s ease, visibility 0.12s;
       }
-      #rail nav button:hover::after, #rail nav button:focus-visible::after,
-      #rail .rail-logo:hover::after, #rail .rail-logo:focus-visible::after { opacity: 1; visibility: visible; transition-delay: 0.15s; }
+      #rail nav button:hover::after, #rail nav button:focus-visible::after { opacity: 1; visibility: visible; transition-delay: 0.15s; }
     }
     #rail nav button {
       position: relative;
@@ -1214,7 +914,7 @@
       border-color: rgba(255, 69, 252, 0.35);
       color: var(--accent-pink);
     }
-    #rail nav button:focus-visible, .rail-logo:focus-visible { outline: 2px solid rgba(125, 211, 252, 0.9); outline-offset: 2px; }
+    #rail nav button:focus-visible { outline: 2px solid rgba(125, 211, 252, 0.9); outline-offset: 2px; }
 
     /* Drawers: one on the side, one below the stage */
     .drawer { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -1540,9 +1240,7 @@
   <div id="app" data-tab="analyze">
     <header id="rail">
       <div class="rail-top">
-        <button type="button" id="introInfoBtn" class="rail-logo" data-name="MyBRIR" data-desc="Show the introduction tour" aria-label="MyBRIR: show introduction tour" aria-haspopup="dialog">
-          <img src="media/favicon.png" alt="" width="40" height="40">
-        </button>
+        <div class="rail-logo"><img src="media/favicon.png" alt="MyBRIR" width="40" height="40"></div>
       </div>
       <nav aria-label="Drawers">
         <div class="rail-group">
@@ -2636,13 +2334,13 @@
 
         <!-- Interactive Curve Visibility & Bounds Legend -->
         <div id="graphLegend" class="flex flex-wrap items-center gap-1.5 text-xs">
-          <button data-curve="leftFinal" class="legend-toggle active lg-btn flex items-center gap-1.5 px-2 py-1 bg-cyan-400/15 border-cyan-300/40 text-cyan-100">
+          <button data-curve="leftFinal" class="legend-toggle lg-btn flex items-center gap-1.5 px-2 py-1 bg-cyan-400/15 border-cyan-300/40 text-cyan-100">
             <span class="w-3.5 h-0.5 bg-cyan-300 rounded-full inline-block shadow-[0_0_8px_rgba(34,211,238,0.85)]"></span><span>Left</span>
           </button>
-          <button data-curve="rightFinal" class="legend-toggle active lg-btn flex items-center gap-1.5 px-2 py-1 bg-orange-400/15 border-orange-300/40 text-orange-100">
+          <button data-curve="rightFinal" class="legend-toggle lg-btn flex items-center gap-1.5 px-2 py-1 bg-orange-400/15 border-orange-300/40 text-orange-100">
             <span class="w-3.5 h-0.5 bg-orange-300 rounded-full inline-block shadow-[0_0_8px_rgba(251,146,60,0.85)]"></span><span>Right</span>
           </button>
-          <button data-curve="baseIem" class="legend-toggle active lg-btn flex items-center gap-1.5 px-2 py-1 text-slate-100" title="Compensated headphone base">
+          <button data-curve="baseIem" class="legend-toggle lg-btn flex items-center gap-1.5 px-2 py-1 text-slate-100" title="Compensated headphone base">
             <span class="w-3.5 h-0.5 border-t-2 border-dotted border-slate-300 inline-block"></span><span>Headphone</span>
           </button>
           <button data-curve="netEqCurve" class="legend-toggle lg-btn flex items-center gap-1.5 px-2 py-1 text-slate-200/80 opacity-45" title="Show Net EQ (L/R)">
@@ -2657,7 +2355,7 @@
           <button data-curve="surroundDf" class="legend-toggle lg-btn flex items-center gap-1.5 px-2 py-1 text-slate-200/80" title="Diffuse-field average of all Virtual Surround BRIR paths">
             <span class="w-3.5 h-0.5 bg-pink-400 rounded-full inline-block"></span><span>Surround</span>
           </button>
-          <button data-curve="liveFft" class="legend-toggle active lg-btn flex items-center gap-1.5 px-2 py-1 bg-sky-400/15 border-sky-300/35 text-sky-100" title="Playback FFT">
+          <button data-curve="liveFft" class="legend-toggle lg-btn flex items-center gap-1.5 px-2 py-1 bg-sky-400/15 border-sky-300/35 text-sky-100" title="Playback FFT">
             <span class="w-3.5 h-2.5 rounded-sm bg-sky-300/25 border border-sky-300/50 inline-block"></span><span>Playback</span>
           </button>
           <span id="spectrumOptions" class="inline-flex items-center gap-1.5">
@@ -2678,7 +2376,7 @@
           </span>
           <span class="flex-1"></span>
           <div class="inline-flex items-center gap-1.5 min-w-0">
-            <button data-curve="speakerTarget" class="legend-toggle active lg-btn flex items-center gap-1.5 px-2 py-1 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Toggle selected target curve">
+            <button data-curve="speakerTarget" class="legend-toggle lg-btn flex items-center gap-1.5 px-2 py-1 bg-emerald-400/15 border-emerald-300/40 text-emerald-100" title="Toggle selected target curve">
               <span class="w-3.5 h-0.5 border-t-2 border-dashed border-emerald-300 inline-block"></span><span>Target</span>
             </button>
             <span id="speakerTargetLegendLabel" class="hidden">Olive et al. — All Listeners</span>
@@ -3358,176 +3056,6 @@
     </div>
   </div>
 
-  <div id="introOverlay" class="intro-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="introTitle">
-    <div class="intro-backdrop" id="introBackdrop"></div>
-    <div class="intro-card lg-panel">
-      <div class="flex items-start justify-between gap-3">
-        <div>
-          <div class="intro-eyebrow">MyBRIR · Introduction</div>
-          <div id="introCounter" class="text-xs font-mono" style="color: var(--text-secondary); margin-top: 4px;">1 / 6</div>
-        </div>
-        <button type="button" id="introCloseBtn" class="intro-x" aria-label="Close introduction">
-          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>
-        </button>
-      </div>
-  
-      <div class="intro-stage">
-        <!-- Slide 1: welcome -->
-        <section class="intro-slide" data-intro-slide aria-label="Welcome">
-          <h2 id="introTitle">One graph for your whole chain</h2>
-          <p><strong style="color: var(--text-primary);">MyBRIR</strong> puts your headphone response, preset, APO and BRIR on one graph — and plays back what you see. A template track is loaded: press play.</p>
-          <div class="intro-visual">
-            <svg class="intro-svg" viewBox="0 0 560 190" role="img" aria-label="Animated frequency response curve over a speaker target with bounds band">
-              <defs>
-                <linearGradient id="introLineGrad" x1="0" y1="0" x2="1" y2="0">
-                  <stop offset="0" stop-color="#ff45fc"/>
-                  <stop offset="0.55" stop-color="#8b5cf6"/>
-                  <stop offset="1" stop-color="#38bdf8"/>
-                </linearGradient>
-              </defs>
-              <text class="intro-band-label" x="70" y="16" text-anchor="middle" fill="#38bdf8">BASS</text>
-              <text class="intro-band-label" x="235" y="16" text-anchor="middle" fill="#a78bfa">MIDRANGE</text>
-              <text class="intro-band-label" x="385" y="16" text-anchor="middle" fill="#f472b6">EAR GAIN</text>
-              <text class="intro-band-label" x="505" y="16" text-anchor="middle" fill="#f59e0b">TREBLE</text>
-              <line class="intro-grid" x1="0" y1="38" x2="560" y2="38"/>
-              <line class="intro-grid" x1="0" y1="78" x2="560" y2="78"/>
-              <line class="intro-grid" x1="0" y1="118" x2="560" y2="118"/>
-              <line class="intro-grid" x1="0" y1="158" x2="560" y2="158"/>
-              <path class="intro-fadein" d="M0,72 C90,64 160,80 240,72 C330,63 430,70 560,66 L560,94 C430,90 330,97 240,96 C160,104 90,96 0,100 Z" fill="#ff45fc" fill-opacity="0.14"/>
-              <path class="intro-fadein" d="M0,86 C90,72 160,88 240,80 C330,71 430,80 560,78" fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="7 6"/>
-              <path class="intro-draw" pathLength="100" d="M0,122 C70,110 120,118 180,94 C240,70 300,58 370,68 C440,78 500,100 560,86" fill="none" stroke="url(#introLineGrad)" stroke-width="3.5" stroke-linecap="round"/>
-              <circle class="intro-dotpulse" cx="180" cy="94" r="5" fill="#ff45fc"/>
-              <circle class="intro-dotpulse" cx="370" cy="68" r="5" fill="#8b5cf6" style="animation-delay: 0.5s;"/>
-              <circle class="intro-dotpulse" cx="505" cy="97" r="5" fill="#38bdf8" style="animation-delay: 1s;"/>
-              <text class="intro-axis" x="4" y="185">20 Hz</text>
-              <text class="intro-axis" x="262" y="185">1 kHz</text>
-              <text class="intro-axis" x="500" y="185">20 kHz</text>
-            </svg>
-          </div>
-        </section>
-  
-        <!-- Slide 2: load sources -->
-        <section class="intro-slide" data-intro-slide aria-label="Load your files">
-          <h2>Load up to four sources</h2>
-          <p>Under <strong style="color: var(--text-primary);">Files</strong>, each source works on its own — upload, drop, paste or remove, any time.</p>
-          <div class="intro-visual">
-            <div class="intro-src-grid">
-              <div class="intro-src" style="--d: 0.15s;"><span class="intro-src-num">1</span><div class="intro-src-name">Headphone FR</div><div class="intro-src-sub">Compensated headphone measurement file</div></div>
-              <div class="intro-src" style="--d: 0.45s;"><span class="intro-src-num">2</span><div class="intro-src-name">EffeTune Preset</div><div class="intro-src-sub">.effetune_preset — volume, IR reverb, PEQs, balance</div></div>
-              <div class="intro-src" style="--d: 0.75s;"><span class="intro-src-num">3</span><div class="intro-src-name">4ch BRIR</div><div class="intro-src-sub">True-stereo WAV (LL, LR, RL, RR)</div></div>
-              <div class="intro-src" style="--d: 1.05s;"><span class="intro-src-num">4</span><div class="intro-src-name">APO Overlay</div><div class="intro-src-sub">Equalizer APO .txt</div></div>
-            </div>
-          </div>
-        </section>
-  
-        <!-- Slide 3: read the graph -->
-        <section class="intro-slide" data-intro-slide aria-label="Read the graph">
-          <h2>Read the response</h2>
-          <p>Dashed: your speaker target (default Olive et al.), shaded ±2.5 dB. Drag to draw EQ. Y-span, smoothing and calibration are under <strong style="color: var(--text-primary);">Display</strong>.</p>
-          <div class="intro-visual">
-            <svg class="intro-svg" viewBox="0 0 560 190" role="img" aria-label="Animated graph with frequency bands, target curve and bounds">
-              <defs>
-                <linearGradient id="introLineGrad3" x1="0" y1="0" x2="1" y2="0">
-                  <stop offset="0" stop-color="#ff45fc"/>
-                  <stop offset="0.55" stop-color="#8b5cf6"/>
-                  <stop offset="1" stop-color="#38bdf8"/>
-                </linearGradient>
-              </defs>
-              <rect x="0" y="24" width="150" height="140" fill="#38bdf8" fill-opacity="0.07"/>
-              <rect x="150" y="24" width="170" height="140" fill="#a78bfa" fill-opacity="0.07"/>
-              <rect x="320" y="24" width="130" height="140" fill="#f472b6" fill-opacity="0.07"/>
-              <rect x="450" y="24" width="110" height="140" fill="#f59e0b" fill-opacity="0.07"/>
-              <text class="intro-band-label" x="75" y="42" text-anchor="middle" fill="#38bdf8">BASS</text>
-              <text class="intro-band-label" x="235" y="42" text-anchor="middle" fill="#a78bfa">MIDRANGE</text>
-              <text class="intro-band-label" x="385" y="42" text-anchor="middle" fill="#f472b6">EAR GAIN</text>
-              <text class="intro-band-label" x="505" y="42" text-anchor="middle" fill="#f59e0b">TREBLE</text>
-              <line class="intro-grid" x1="0" y1="70" x2="560" y2="70"/>
-              <line class="intro-grid" x1="0" y1="110" x2="560" y2="110"/>
-              <line class="intro-grid" x1="0" y1="150" x2="560" y2="150"/>
-              <path class="intro-fadein" d="M0,80 C100,72 200,88 300,80 C400,72 480,84 560,80 L560,102 C480,102 400,94 300,100 C200,106 100,96 0,100 Z" fill="#ff45fc" fill-opacity="0.14"/>
-              <path class="intro-fadein" d="M0,90 C100,80 200,96 300,90 C400,82 480,92 560,90" fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="7 6"/>
-              <path class="intro-draw" pathLength="100" d="M0,100 C80,132 150,130 220,106 C290,82 350,88 420,74 C480,62 520,76 560,72" fill="none" stroke="url(#introLineGrad3)" stroke-width="3.5" stroke-linecap="round"/>
-              <circle class="intro-dotpulse" cx="220" cy="106" r="5" fill="#8b5cf6"/>
-              <circle class="intro-dotpulse" cx="420" cy="74" r="5" fill="#f472b6" style="animation-delay: 0.6s;"/>
-              <text class="intro-axis" x="4" y="185">20 Hz</text>
-              <text class="intro-axis" x="262" y="185">1 kHz</text>
-              <text class="intro-axis" x="500" y="185">20 kHz</text>
-            </svg>
-          </div>
-        </section>
-  
-        <!-- Slide 4: playback tuning -->
-        <section class="intro-slide" data-intro-slide aria-label="Tune playback">
-          <h2>Tune the playback</h2>
-          <p><strong style="color: var(--text-primary);">Display</strong>, <strong style="color: var(--text-primary);">Summing</strong> and <strong style="color: var(--text-primary);">Effects</strong> shape playback: view settings, BRIR summing, and Volume / Tilt / Crossfeed / Blend / Balance.</p>
-          <div class="intro-visual">
-            <div class="intro-pop-grid">
-              <div class="intro-pop" style="--d: 0.15s;"><div class="intro-pop-title">Display</div><div class="intro-skel" style="width: 82%;"></div><div class="intro-skel" style="width: 58%;"></div><div class="intro-skel" style="width: 70%; margin-bottom: 0;"></div></div>
-              <div class="intro-pop" style="--d: 0.5s;"><div class="intro-pop-title">Summing</div><div class="intro-skel" style="width: 64%;"></div><div class="intro-skel" style="width: 78%;"></div><div class="intro-skel" style="width: 52%; margin-bottom: 0;"></div></div>
-              <div class="intro-pop" style="--d: 0.85s;"><div class="intro-pop-title">Effects</div><div class="intro-skel" style="width: 74%;"></div><div class="intro-skel" style="width: 60%;"></div><div class="intro-skel" style="width: 84%; margin-bottom: 0;"></div></div>
-            </div>
-            <div class="intro-chain">
-              <span class="intro-chip" style="--d: 1.2s;">Volume</span><span class="intro-arrow" style="--d: 1.45s;">→</span><span class="intro-chip" style="--d: 1.55s;">Tilt</span><span class="intro-arrow" style="--d: 1.8s;">→</span><span class="intro-chip" style="--d: 1.9s;">Crossfeed</span><span class="intro-arrow" style="--d: 2.15s;">→</span><span class="intro-chip" style="--d: 2.25s;">Stereo Blend</span><span class="intro-arrow" style="--d: 2.5s;">→</span><span class="intro-chip" style="--d: 2.6s;">Balance</span>
-            </div>
-          </div>
-        </section>
-  
-        <!-- Slide 5: binaural studio -->
-        <section class="intro-slide" data-intro-slide aria-label="Synthesize a BRIR">
-          <h2>Synthesize a BRIR</h2>
-          <p>Under <strong style="color: var(--text-primary);">Room</strong>, pick a room and listener (or your own .sofa), press <strong style="color: var(--text-primary);">Generate IR</strong> — the BRIR loads into the analyzer. Data caches after the first download.</p>
-          <div class="intro-visual">
-            <div class="intro-selectpill"><span>AS-043 — Listening Room, 3W (RT60 ~0.38s)</span><span aria-hidden="true">⌄</span></div>
-            <div class="intro-genbtn"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v3m0 12v3m9-9h-3M6 12H3m14.5-6.5-2 2m-7 7-2 2m11 0-2-2m-7-7-2-2"/></svg>Generate IR</div>
-            <div class="intro-progress-track"><div class="intro-progress-fill"></div></div>
-            <div class="intro-loaded"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m5 13 4 4L19 7"/></svg>4ch BRIR loaded into the analyzer</div>
-          </div>
-        </section>
-  
-        <!-- Slide 6: export + MUSHRA -->
-        <section class="intro-slide" data-intro-slide aria-label="Export and MUSHRA">
-          <h2>Export — and test blind</h2>
-          <p>Export the preset, APO or BRIR under <strong style="color: var(--text-primary);">Files</strong> → Save, the graph from its toolbar. In <strong style="color: var(--text-primary);">MUSHRA</strong>: rate blind stimuli 0–100, then <strong style="color: var(--text-primary);">Reveal &amp; Analyze</strong>.</p>
-          <div class="intro-visual">
-            <div class="flex flex-wrap items-center gap-2">
-              <span class="intro-chip" style="--d: 0.15s;">Preset</span>
-              <span class="intro-chip" style="--d: 0.4s;">APO .txt</span>
-              <span class="intro-chip" style="--d: 0.65s;">BRIR WAV</span>
-              <span class="intro-chip" style="--d: 0.9s;">PNG / CSV</span>
-            </div>
-            <div class="text-xs font-semibold" style="color: var(--text-primary); margin-top: 18px;">Stimulus C — your score</div>
-            <div class="intro-range"><div class="intro-thumb"></div></div>
-            <div class="flex justify-between text-[10px] font-mono" style="color: var(--text-secondary);"><span>0</span><span>50</span><span>100</span></div>
-          </div>
-        </section>
-      </div>
-  
-      <div class="intro-auto"><div id="introAutoFill" class="intro-auto-fill"></div></div>
-      <div class="flex items-center" style="margin-top: 10px;">
-        <label class="intro-check" for="introSuppressChk">
-          <input type="checkbox" id="introSuppressChk" />
-          <span>Do not show again</span>
-        </label>
-      </div>
-      <div class="flex items-center justify-between gap-3" style="margin-top: 10px;">
-        <button type="button" id="introSkipBtn" class="lg-btn px-3.5 py-2 text-xs font-semibold">Skip tour</button>
-        <div class="flex items-center gap-1.5" role="tablist" aria-label="Introduction slides">
-          <button type="button" class="intro-dot" data-intro-dot="0" aria-label="Go to slide 1: Welcome"></button>
-          <button type="button" class="intro-dot" data-intro-dot="1" aria-label="Go to slide 2: Load sources"></button>
-          <button type="button" class="intro-dot" data-intro-dot="2" aria-label="Go to slide 3: Read the graph"></button>
-          <button type="button" class="intro-dot" data-intro-dot="3" aria-label="Go to slide 4: Tune playback"></button>
-          <button type="button" class="intro-dot" data-intro-dot="4" aria-label="Go to slide 5: Synthesize a BRIR"></button>
-          <button type="button" class="intro-dot" data-intro-dot="5" aria-label="Go to slide 6: Export and MUSHRA"></button>
-        </div>
-        <div class="flex items-center gap-2">
-          <button type="button" id="introPrevBtn" class="lg-btn px-3.5 py-2 text-xs font-semibold">Back</button>
-          <button type="button" id="introNextBtn" class="lg-btn px-4 py-2 text-xs font-semibold" style="background: linear-gradient(135deg, #ff45fc, #8b5cf6); color: #fff;">Next</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
-
   <!--
     Application JavaScript split from the former inline <script> block into js/.
     Load order below is significant: these are classic (non-module) scripts sharing
@@ -3538,35 +3066,35 @@
       pipeline-rendering, ui-wiring,
       main-corrections, graph-interaction, export-handlers, audio engine/controls,
       live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
-      theme, layout, undo-redo, preset-library, intro-screen, upmix71
+      theme, layout, undo-redo, preset-library, upmix71
   -->
-  <script src="js/targets-and-state.js?v=20261226-29"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261226-29"></script>
-  <script src="js/calculation-engine.js?v=20261226-29"></script>
-  <script src="js/pipeline-rendering.js?v=20261226-29"></script>
-  <script src="js/ui-wiring.js?v=20261226-29"></script>
-  <script src="js/main-corrections.js?v=20261226-29"></script>
-  <script src="js/graph-interaction.js?v=20261226-29"></script>
-  <script src="js/export-handlers.js?v=20261226-29"></script>
-  <script src="js/audio-engine.js?v=20261226-29"></script>
-  <script src="js/audio-controls.js?v=20261226-29"></script>
-  <script src="js/live-routing.js?v=20261226-29"></script>
-  <script src="js/briq-worklet.js?v=20261226-29"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261226-29"></script>
-  <script src="js/mushra-audition.js?v=20261226-29"></script>
-  <script src="js/ash-toolset.js?v=20261226-29"></script>
-  <script src="js/ash-synthesis.js?v=20261226-29"></script>
-  <script src="vendor/ash-host/ash_host.js?v=20261226-29"></script>
-  <script src="js/ash-worker-pool.js?v=20261226-29"></script>
-  <script src="js/undo-redo.js?v=20261226-29"></script>
-  <script src="js/upmix71.js?v=20261226-29"></script>
-  <script src="js/upmix71-synth.js?v=20261226-29"></script>
+  <script src="js/targets-and-state.js?v=20261226-31"></script>
+  <script src="js/brir-fft-and-parsers.js?v=20261226-31"></script>
+  <script src="js/calculation-engine.js?v=20261226-31"></script>
+  <script src="js/pipeline-rendering.js?v=20261226-31"></script>
+  <script src="js/ui-wiring.js?v=20261226-31"></script>
+  <script src="js/main-corrections.js?v=20261226-31"></script>
+  <script src="js/graph-interaction.js?v=20261226-31"></script>
+  <script src="js/export-handlers.js?v=20261226-31"></script>
+  <script src="js/audio-engine.js?v=20261226-31"></script>
+  <script src="js/audio-controls.js?v=20261226-31"></script>
+  <script src="js/live-routing.js?v=20261226-31"></script>
+  <script src="js/briq-worklet.js?v=20261226-31"></script>
+  <script src="js/mushra-loudness-and-generation.js?v=20261226-31"></script>
+  <script src="js/mushra-audition.js?v=20261226-31"></script>
+  <script src="js/ash-toolset.js?v=20261226-31"></script>
+  <script src="js/ash-synthesis.js?v=20261226-31"></script>
+  <script src="vendor/ash-host/ash_host.js?v=20261226-31"></script>
+  <script src="js/ash-worker-pool.js?v=20261226-31"></script>
+  <script src="js/undo-redo.js?v=20261226-31"></script>
+  <script src="js/upmix71.js?v=20261226-31"></script>
+  <script src="js/upmix71-synth.js?v=20261226-31"></script>
   <script type="module">
     // Boot shim (ui-core: layout, islands, graph). The trunk glue only
     // exports init; served pages must call it. The WASM URL is versioned
     // too, so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261226-29";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261226-29" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261226-31";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261226-31" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /

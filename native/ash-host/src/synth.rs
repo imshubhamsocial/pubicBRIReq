@@ -465,6 +465,7 @@ pub async fn synthesize(job: JsValue) -> Result<JsValue, JsValue> {
     let core = state::core()?;
     let hooks = state::hooks()?;
     let gpu = gpu::ready();
+    gpu::start(); // for the next one, after a release
     job.say(8.0, "Stage 1/6: Building HRIR grid dataset (25x72)... ").await?;
 
     let process = process_elevs(job.spatial_res);
