@@ -68,12 +68,36 @@ pub struct TargetsFile {
     pub targets: Vec<SpeakerTarget>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 static CATALOG_BYTES: &[u8] = include_bytes!("../assets/catalog.rkyv");
 static TARGETS_BYTES: &[u8] = include_bytes!("../assets/targets.rkyv");
 
+thread_local! {
+    static CATALOG_STORE: std::cell::RefCell<Option<rkyv::util::AlignedVec>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Load `vendor/app-core/catalog.rkyv` into app-core on demand so the
+/// 226 KB catalog does not inflate boot WASM or stay pinned when unused.
+/// Returns 1 on valid archive, 0 on error.
+#[no_mangle]
+pub extern "C" fn load_catalog(ptr: usize, len: i32) -> i32 {
+    let n = super::n32(len);
+    if ptr == 0 || n == 0 {
+        return 0;
+    }
+    let raw = super::sl_u8_c(ptr, n);
+    let mut v = rkyv::util::AlignedVec::with_capacity(n);
+    v.extend_from_slice(raw);
+    if rkyv::access::<ArchivedCatalog, rkyv::rancor::Error>(v.as_slice()).is_err() {
+        return 0;
+    }
+    CATALOG_STORE.with(|slot| *slot.borrow_mut() = Some(v));
+    1
+}
+
 /// `include_bytes!` data is only 1-aligned; archives containing relative
-/// pointers / f64s require natural alignment. Cold-path copy into an
-/// aligned buffer (226 KB for the catalog — negligible at query time).
+/// pointers / f64s require natural alignment.
 fn aligned(bytes: &[u8]) -> rkyv::util::AlignedVec {
     let mut v = rkyv::util::AlignedVec::with_capacity(bytes.len());
     v.extend_from_slice(bytes);
@@ -81,9 +105,27 @@ fn aligned(bytes: &[u8]) -> rkyv::util::AlignedVec {
 }
 
 pub fn catalog() -> Result<Catalog, rkyv::rancor::Error> {
-    let bytes = aligned(CATALOG_BYTES);
-    let archived = rkyv::access::<ArchivedCatalog, rkyv::rancor::Error>(bytes.as_slice())?;
-    rkyv::deserialize::<Catalog, rkyv::rancor::Error>(archived)
+    let loaded = CATALOG_STORE.with(|slot| {
+        slot.borrow().as_ref().map(|bytes| {
+            let archived = rkyv::access::<ArchivedCatalog, rkyv::rancor::Error>(bytes.as_slice())?;
+            rkyv::deserialize::<Catalog, rkyv::rancor::Error>(archived)
+        })
+    });
+    if let Some(res) = loaded {
+        return res;
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let bytes = aligned(CATALOG_BYTES);
+        let archived = rkyv::access::<ArchivedCatalog, rkyv::rancor::Error>(bytes.as_slice())?;
+        return rkyv::deserialize::<Catalog, rkyv::rancor::Error>(archived);
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let empty = aligned(&[]);
+        rkyv::access::<ArchivedCatalog, rkyv::rancor::Error>(empty.as_slice())
+            .and_then(|a| rkyv::deserialize::<Catalog, rkyv::rancor::Error>(a))
+    }
 }
 
 pub fn targets() -> Result<TargetsFile, rkyv::rancor::Error> {

@@ -313,8 +313,9 @@ pub fn normalize_band_db_sum(
     (sum_db, count)
 }
 
-/// js/calculation-engine.js `applyOctaveSmoothing` (split interior/boundary loops so interior
-/// avoids weight summation and division and auto-vectorizes cleanly).
+/// js/calculation-engine.js `applyOctaveSmoothing` — cached symmetric Gaussian
+/// kernel, reusable scratch buffer, and 4-wide unrolled symmetry-folded
+/// interior loop (halves multiplies, breaks f64 add latency chain).
 pub fn octave_smoothing(
     input: &[f64],
     step_oct: f64,
@@ -335,67 +336,108 @@ pub fn octave_smoothing(
         out[..n].copy_from_slice(&input[..n]);
         return;
     }
-    let radius = (((sigma_bins * 3.2).ceil() as i64).min(n as i64 - 1)).max(0) as usize;
-    let klen = 2 * radius + 1;
-    let mut kernel = vec![0.0f64; klen];
-    let inv_2s2 = -0.5 / (sigma_bins * sigma_bins);
-    kernel[radius] = 1.0;
-    let mut k_sum = 1.0f64;
-    for d in 1..=radius {
-        let w = (inv_2s2 * (d as f64) * (d as f64)).exp();
-        kernel[radius - d] = w;
-        kernel[radius + d] = w;
-        k_sum += 2.0 * w;
+    struct SmoothCache {
+        n: usize,
+        step_bits: u64,
+        oct_bits: u64,
+        radius: usize,
+        kernel: Vec<f64>, // length radius + 1 (half-kernel: [0]=center, [d]=side)
+        src: Vec<f64>,
     }
-    let inv_ksum = 1.0 / k_sum;
-    for v in kernel.iter_mut() {
-        *v *= inv_ksum;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<SmoothCache>> = const { std::cell::RefCell::new(None) };
     }
-    let mut src = vec![0.0f64; n];
-    if power {
-        for i in 0..n {
-            src[i] = (input[i] * LN10_DIV_10).exp();
+    let step_bits = step_oct.to_bits();
+    let oct_bits = octaves.to_bits();
+    CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let need_rebuild = match slot.as_ref() {
+            Some(c) => c.n != n || c.step_bits != step_bits || c.oct_bits != oct_bits,
+            None => true,
+        };
+        if need_rebuild {
+            let radius = (((sigma_bins * 3.2).ceil() as i64).min(n as i64 - 1)).max(0) as usize;
+            let mut half = vec![0.0f64; radius + 1];
+            let inv_2s2 = -0.5 / (sigma_bins * sigma_bins);
+            half[0] = 1.0;
+            let mut k_sum = 1.0f64;
+            for d in 1..=radius {
+                let w = (inv_2s2 * (d as f64) * (d as f64)).exp();
+                half[d] = w;
+                k_sum += 2.0 * w;
+            }
+            let inv_ksum = 1.0 / k_sum;
+            for v in half.iter_mut() {
+                *v *= inv_ksum;
+            }
+            let src = slot.take().map(|mut c| { c.src.resize(n, 0.0); c.src }).unwrap_or_else(|| vec![0.0; n]);
+            *slot = Some(SmoothCache { n, step_bits, oct_bits, radius, kernel: half, src });
         }
-    } else {
-        src.copy_from_slice(&input[..n]);
-    }
-    let left_end = radius.min(n);
-    let right_start = n.saturating_sub(radius).max(left_end);
-    // Left boundary
-    for i in 0..left_end {
-        let k_min = -(i as isize);
-        let k_max = (radius as isize).min((n - 1 - i) as isize);
-        let mut acc = 0.0f64;
-        let mut w_acc = 0.0f64;
-        for k in k_min..=k_max {
-            let w = kernel[(k + radius as isize) as usize];
-            acc += src[(i as isize + k) as usize] * w;
-            w_acc += w;
+        let c = slot.as_mut().unwrap();
+        let radius = c.radius;
+        let half = &c.kernel;
+        let src = &mut c.src[..n];
+        if power {
+            for i in 0..n {
+                src[i] = (input[i] * LN10_DIV_10).exp();
+            }
+        } else {
+            src.copy_from_slice(&input[..n]);
         }
-        let val = acc / w_acc.max(1e-30);
-        out[i] = if power { 10.0 * val.max(1e-30).log10() } else { val };
-    }
-    // Interior: full kernel fits inside [0..n], so w_acc == 1.0 identically!
-    for i in left_end..right_start {
-        let s = &src[i - radius..i + radius + 1];
-        let mut acc = 0.0f64;
-        for k in 0..klen {
-            acc += s[k] * kernel[k];
+        let center_w = half[0];
+        let left_end = radius.min(n);
+        let right_start = n.saturating_sub(radius).max(left_end);
+        // Left boundary
+        for i in 0..left_end {
+            let k_min = -(i as isize);
+            let k_max = (radius as isize).min((n - 1 - i) as isize);
+            let mut acc = 0.0f64;
+            let mut w_acc = 0.0f64;
+            for k in k_min..=k_max {
+                let d = k.unsigned_abs();
+                let w = half[d];
+                acc += src[(i as isize + k) as usize] * w;
+                w_acc += w;
+            }
+            let val = acc / w_acc.max(1e-30);
+            out[i] = if power { 10.0 * val.max(1e-30).log10() } else { val };
         }
-        out[i] = if power { 10.0 * acc.max(1e-30).log10() } else { acc };
-    }
-    // Right boundary
-    for i in right_start..n {
-        let k_min = (-(radius as isize)).max(-(i as isize));
-        let k_max = (n - 1 - i) as isize;
-        let mut acc = 0.0f64;
-        let mut w_acc = 0.0f64;
-        for k in k_min..=k_max {
-            let w = kernel[(k + radius as isize) as usize];
-            acc += src[(i as isize + k) as usize] * w;
-            w_acc += w;
+        // Interior: symmetry-folded + 4-wide unrolled (half the multiplies, zero w_acc!)
+        const INV_LN10: f64 = 1.0 / std::f64::consts::LN_10;
+        for i in left_end..right_start {
+            let mut acc0 = src[i] * center_w;
+            let mut acc1 = 0.0f64;
+            let mut acc2 = 0.0f64;
+            let mut acc3 = 0.0f64;
+            let mut d = 1usize;
+            while d + 3 <= radius {
+                acc0 += (src[i - d] + src[i + d]) * half[d];
+                acc1 += (src[i - d - 1] + src[i + d + 1]) * half[d + 1];
+                acc2 += (src[i - d - 2] + src[i + d + 2]) * half[d + 2];
+                acc3 += (src[i - d - 3] + src[i + d + 3]) * half[d + 3];
+                d += 4;
+            }
+            while d <= radius {
+                acc0 += (src[i - d] + src[i + d]) * half[d];
+                d += 1;
+            }
+            let acc = (acc0 + acc1) + (acc2 + acc3);
+            out[i] = if power { (10.0 * INV_LN10) * acc.max(1e-30).ln() } else { acc };
         }
-        let val = acc / w_acc.max(1e-30);
-        out[i] = if power { 10.0 * val.max(1e-30).log10() } else { val };
-    }
+        // Right boundary
+        for i in right_start..n {
+            let k_min = (-(radius as isize)).max(-(i as isize));
+            let k_max = (n - 1 - i) as isize;
+            let mut acc = 0.0f64;
+            let mut w_acc = 0.0f64;
+            for k in k_min..=k_max {
+                let d = k.unsigned_abs();
+                let w = half[d];
+                acc += src[(i as isize + k) as usize] * w;
+                w_acc += w;
+            }
+            let val = acc / w_acc.max(1e-30);
+            out[i] = if power { 10.0 * val.max(1e-30).log10() } else { val };
+        }
+    });
 }

@@ -39,10 +39,11 @@ STACK="-C link-arg=-zstack-size=262144"
 OUT="$ROOT/vendor/app-core"; mkdir -p "$OUT"
 cargo build --release --target wasm32-unknown-unknown --features role-app
 cp "$ART" "$OUT/app-core.wasm"
+cp "../app-core/assets/catalog.rkyv" "$OUT/catalog.rkyv"
 opt_wasm "$OUT/app-core.wasm" "--enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 version_txt "$OUT" \
   "app-core WASM core (undo hash, live-routing decisions, MUSHRA bias math, share-link base64url; ABI 1)" \
-  "app-core.wasm (scalar, role-app)" "app-core.wasm"
+  "app-core.wasm (scalar, role-app) + catalog.rkyv (lazy)" "app-core.wasm catalog.rkyv"
 echo "built: $OUT/app-core.wasm"
 
 # --- ash-core (+simd128) ---

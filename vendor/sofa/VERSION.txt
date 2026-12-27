@@ -1,0 +1,4 @@
+sofa WASM core (lazy HDF5/SOFA reader split from ash-core; ABI 1)
+source: native/sofa/ (Rust, wasm32-unknown-unknown, hdf5-pure)
+rustc: rustc 1.100.1 (20ddd0171 2026-11-25)
+built: 2026-12-27T07:11:28Z

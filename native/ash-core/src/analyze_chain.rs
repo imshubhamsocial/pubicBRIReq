@@ -338,11 +338,11 @@ pub extern "C" fn analyze_chain(
         return -1;
     }
     let freqs: &[f64] = unsafe { crate::sl_f64_c(freq_ptr, n) };
-    let slice = |ptr: usize, len: usize| -> Vec<f64> {
+    let slice = |ptr: usize, len: usize| -> &'static [f64] {
         if ptr == 0 || len == 0 {
-            Vec::new()
+            &[]
         } else {
-            unsafe { crate::sl_f64_c(ptr, len) }.to_vec()
+            unsafe { crate::sl_f64_c(ptr, len) }
         }
     };
     let iem_lf = slice(iem_lf_ptr, crate::n32(iem_l_n));
@@ -351,16 +351,32 @@ pub extern "C" fn analyze_chain(
     let iem_rd = slice(iem_rd_ptr, crate::n32(iem_r_n));
     let power_domain = smooth_power != 0;
 
-    let preset: Option<Value> = if preset_len > 0 && preset_ptr != 0 {
-        let raw = unsafe { bytes_at(preset_ptr, crate::n32(preset_len)) };
-        match serde_json::from_slice::<Value>(raw) {
-            Ok(v) => Some(v),
-            Err(_) => return -2,
+    let preset: Option<std::rc::Rc<Value>> = if preset_len > 0 && preset_ptr != 0 {
+        let raw = bytes_at(preset_ptr, crate::n32(preset_len));
+        thread_local! {
+            static PRESET_CACHE: std::cell::RefCell<Option<(Vec<u8>, std::rc::Rc<Value>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let parsed = PRESET_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some((ref bytes, ref val)) = *slot {
+                if bytes.as_slice() == raw {
+                    return Some(std::rc::Rc::clone(val));
+                }
+            }
+            let v = serde_json::from_slice::<Value>(raw).ok()?;
+            let rc = std::rc::Rc::new(v);
+            *slot = Some((raw.to_vec(), std::rc::Rc::clone(&rc)));
+            Some(rc)
+        });
+        match parsed {
+            Some(v) => Some(v),
+            None => return -2,
         }
     } else {
         None
     };
-    let pipe = pipeline_of(preset.as_ref());
+    let pipe = pipeline_of(preset.as_deref());
 
     // 1. Base IEM curves, smoothing, 1 kHz references.
     let eval_points = |pf: &[f64], pd: &[f64], out: &mut [f64]| {
@@ -386,26 +402,63 @@ pub extern "C" fn analyze_chain(
     let ref_base_l = band_1k(&smooth_base_l, freqs, power_domain);
     let ref_base_r = band_1k(&smooth_base_r, freqs, power_domain);
 
-    // 2. Trig tables.
-    let mut cos_w = vec![0.0; n];
-    let mut sin_w = vec![0.0; n];
-    let mut cos2_w = vec![0.0; n];
-    let mut sin2_w = vec![0.0; n];
-    for i in 0..n {
-        let w = 2.0 * std::f64::consts::PI * freqs[i] / fs;
-        let (s, c) = w.sin_cos();
-        let (s2, c2) = (2.0 * w).sin_cos();
-        cos_w[i] = c;
-        sin_w[i] = s;
-        cos2_w[i] = c2;
-        sin2_w[i] = s2;
+    // 2. Trig tables (cached by exact fs bits + frequency grid bytes: Rc clone = O(1), bit-identical).
+    struct TrigCache {
+        fs_bits: u64,
+        freqs: Vec<f64>,
+        cos_w: std::rc::Rc<[f64]>,
+        sin_w: std::rc::Rc<[f64]>,
+        cos2_w: std::rc::Rc<[f64]>,
+        sin2_w: std::rc::Rc<[f64]>,
     }
+    thread_local! {
+        static TRIG_CACHE: std::cell::RefCell<Option<TrigCache>> = const { std::cell::RefCell::new(None) };
+    }
+    let fs_bits = fs.to_bits();
+    let (cos_w, sin_w, cos2_w, sin2_w) = TRIG_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let hit = slot
+            .as_ref()
+            .map(|c| c.fs_bits == fs_bits && c.freqs.as_slice() == freqs)
+            .unwrap_or(false);
+        if !hit {
+            let mut cw = vec![0.0; n];
+            let mut sw = vec![0.0; n];
+            let mut c2w = vec![0.0; n];
+            let mut s2w = vec![0.0; n];
+            let two_pi_over_fs = 2.0 * std::f64::consts::PI / fs;
+            for i in 0..n {
+                let w = two_pi_over_fs * freqs[i];
+                let (s, c) = w.sin_cos();
+                let (s2, c2) = (2.0 * w).sin_cos();
+                cw[i] = c;
+                sw[i] = s;
+                c2w[i] = c2;
+                s2w[i] = s2;
+            }
+            *slot = Some(TrigCache {
+                fs_bits,
+                freqs: freqs.to_vec(),
+                cos_w: cw.into(),
+                sin_w: sw.into(),
+                cos2_w: c2w.into(),
+                sin2_w: s2w.into(),
+            });
+        }
+        let c = slot.as_ref().unwrap();
+        (
+            std::rc::Rc::clone(&c.cos_w),
+            std::rc::Rc::clone(&c.sin_w),
+            std::rc::Rc::clone(&c.cos2_w),
+            std::rc::Rc::clone(&c.sin2_w),
+        )
+    });
 
-    // BRIR spectra views + 1 kHz norm (step 3 preamble).
-    let sp_all: Vec<f64> = if brir_loaded != 0 {
+    // BRIR spectra views (zero-copy borrow from linear memory) + 1 kHz norm (step 3 preamble).
+    let sp_all: &[f64] = if brir_loaded != 0 {
         slice(sp_ptr, 12 * n)
     } else {
-        Vec::new()
+        &[]
     };
     let spectra = BrirSpectra {
         blocks: [
@@ -424,10 +477,10 @@ pub extern "C" fn analyze_chain(
         ],
     };
     // Surround aggregate (packed magSqL||magSqR) when mode==2.
-    let surround_packed: Vec<f64> = if surround_mode == 2 {
+    let surround_packed: &[f64] = if surround_mode == 2 {
         slice(surround_ptr, 2 * n)
     } else {
-        Vec::new()
+        &[]
     };
     let mut brir_norm_linear = 1.0;
     if brir_loaded != 0 {
@@ -735,11 +788,24 @@ pub extern "C" fn analyze_chain(
     let mut apo_l = vec![0.0; n];
     let mut apo_r = vec![0.0; n];
     if apo_len > 0 && apo_ptr != 0 {
-        let raw = unsafe { bytes_at(apo_ptr, crate::n32(apo_len)) };
-        let apo: Value = match serde_json::from_slice(raw) {
-            Ok(v) => v,
-            Err(_) => return -2,
-        };
+        let raw = bytes_at(apo_ptr, crate::n32(apo_len));
+        thread_local! {
+            static APO_CACHE: std::cell::RefCell<Option<(Vec<u8>, std::rc::Rc<Value>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let apo = APO_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if let Some((ref bytes, ref val)) = *slot {
+                if bytes.as_slice() == raw {
+                    return Some(std::rc::Rc::clone(val));
+                }
+            }
+            let v = serde_json::from_slice::<Value>(raw).ok()?;
+            let rc = std::rc::Rc::new(v);
+            *slot = Some((raw.to_vec(), std::rc::Rc::clone(&rc)));
+            Some(rc)
+        });
+        let Some(apo) = apo else { return -2 };
         if truthy(apo.get("enabled")) {
             let pre = num_or(apo.get("preampDb"), 0.0);
             if pre.abs() > 1e-6 {

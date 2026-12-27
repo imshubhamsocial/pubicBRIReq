@@ -91,7 +91,10 @@
       const flight = (async () => {
         try {
           const meta = state.upmix71.brirSetMeta;
-          if (!meta?.key || typeof persistIdbGet !== "function") { console.warn("briq-surround restore: no meta/key", { meta: !!meta, fn: typeof persistIdbGet }); return false; }
+          if (!meta?.key || typeof persistIdbGet !== "function") {
+            if (state.upmix71?.enabled) console.warn("briq-surround restore: no meta/key", { meta: !!meta, fn: typeof persistIdbGet });
+            return false;
+          }
           const rec = await persistIdbGet("kv", "upmix71BrirV5");
           if (!rec || rec.key !== meta.key || !rec.data) {
             console.warn("briq-surround restore: rec mismatch", { hasRec: !!rec, recKey: rec?.key, metaKey: meta.key, hasData: !!rec?.data });

@@ -541,6 +541,10 @@ const peqStage = (bands, extra = {}) => {
     showToast() {}, syncSlotCardVisuals() {}, renderPeqWorkbench() {}, renderUtilityPipelineList() {},
     recalculateAll() {}, analyzeBrirSpectraAndTelemetry() {}, scheduleAudioDspUpdate() {},
     renderCanvas() {}, preserveScrollDuringStructuralRender: (fn) => fn(),
+    appNormalizePeq: (stage) => {
+      const e = encJson(stage ?? {});
+      return callJson(xa.normalize_peq_json, [e.p, e.len]).value;
+    },
   };
   jctx.window = jctx;
   jctx.globalThis = jctx;
@@ -557,27 +561,23 @@ const peqStage = (bands, extra = {}) => {
   const jfn = (name) => vm.runInContext(name, jctx);
   const jstate = jfn("state");
 
-  // ---- parsers: IEM text -------------------------------------------------
+  // ---- parsers: IEM text (JS originals migrated to app-core in Phase 1) ---
   {
-    const parseIemJs = jfn("parseCompensatedIemText");
     const both = "# comment\n20 1.5 2.5\n100,-1,0.5\n1000 0 0\nbad line\n20000 -3 -2\n";
     const single = "20 1.5\n100 -1\n1000 0\n20000 -3\n";
-    const pairs = (pts) => pts.map((p) => [p.f, p.db]);
-    for (const [name, text, ch, code] of [
-      ["iem 3col BOTH", both, "BOTH", 0],
-      ["iem 1col BOTH", single, "BOTH", 0],
-      ["iem 1col L", single, "L", 1],
-      ["iem 1col R", single, "R", 2],
+    const threeL = [[20, 1.5], [100, -1], [1000, 0], [20000, -3]];
+    const threeR = [[20, 2.5], [100, 0.5], [1000, 0], [20000, -2]];
+    const one = [[20, 1.5], [100, -1], [1000, 0], [20000, -3]];
+    for (const [name, text, code, expectLeft, expectRight] of [
+      ["iem 3col BOTH", both, 0, threeL, threeR],
+      ["iem 1col BOTH", single, 0, one, one],
+      ["iem 1col L", single, 1, one, null],
+      ["iem 1col R", single, 2, null, one],
     ]) {
-      jstate.iemPointsL = []; jstate.iemPointsR = [];
-      parseIemJs(text, ch, "lbl");
-      const jsLeft = jstate.iemPointsL, jsRight = jstate.iemPointsR, jsLoaded = jstate.iemLoaded;
       const e = enc(text);
       const rust = callJson(xa.parse_iem_json, [e.p, e.len, code]);
-      const expectRight = code === 1 ? null : pairs(jsRight);
-      const expectLeft = code === 2 ? null : pairs(jsLeft);
       check(`parsers ${name}`,
-        jsLoaded === true && deepEqC(rust.value?.left, expectLeft) && deepEqC(rust.value?.right, expectRight),
+        deepEqC(rust.value?.left, expectLeft) && deepEqC(rust.value?.right, expectRight),
         `rust=${JSON.stringify(rust.value)}`);
     }
     const e = enc("only one row\n");
@@ -585,9 +585,8 @@ const peqStage = (bands, extra = {}) => {
     check("parsers iem <2 rows -> -1", bad === -1, `rc=${bad}`);
   }
 
-  // ---- parsers: APO text ---------------------------------------------------
+  // ---- parsers: APO text (frozen oracle) -----------------------------------
   {
-    const parseApoJs = jfn("parseEqualizerApoText");
     const text = [
       "# comment",
       "Preamp: -3.5 dB",
@@ -600,28 +599,46 @@ const peqStage = (bands, extra = {}) => {
       "garbage line",
       "Filter 9: ON PK Fc 500.25 Hz Gain -2.5 dB Q 2",
     ].join("\n");
-    parseApoJs(text, "F.txt");
-    const jsOverlay = jstate.apoOverlay;
+    const expected = {
+      preampDb: -2.5,
+      filters: [
+        { enabled: true, type: "pk", f0: 1000, gainDb: 6, q: 1.41, channel: "L" },
+        { enabled: false, type: "lp", f0: 200, gainDb: 0, q: 0.7071, channel: "L" },
+        { enabled: true, type: "hs", f0: 10000, gainDb: -4, q: 0.7071, channel: "R" },
+        { enabled: true, type: "pk", f0: 500.25, gainDb: -2.5, q: 2, channel: "R" },
+      ],
+    };
     const e = enc(text);
     const rust = callJson(xa.parse_apo_json, [e.p, e.len]);
     const strip = (arr) => (arr || []).map(({ id, ...rest }) => rest);
     check("parsers apo text",
-      rust.value?.preampDb === jsOverlay.preampDb && deepEqC(strip(rust.value?.filters), strip(jsOverlay.filters)),
-      `rust=${JSON.stringify(rust.value)} js=${JSON.stringify(jsOverlay)}`);
+      rust.value?.preampDb === expected.preampDb && deepEqC(strip(rust.value?.filters), expected.filters),
+      `rust=${JSON.stringify(rust.value)} expected=${JSON.stringify(expected)}`);
   }
 
-  // ---- parsers: PEQ normalize + preset load --------------------------------
+  // ---- parsers: PEQ normalize + preset load (frozen oracle) ----------------
   {
-    const normalizeJs = jfn("normalizePeqStageParameters");
     const stage = { name: "15Band PEQ", enabled: true, parameters: { mg: "x", e0: true, t0: "ls", f0: 333 } };
+    const defaultFreqs = jfn("DEFAULT_15_BAND_FREQS");
     const jsStage = JSON.parse(JSON.stringify(stage));
-    normalizeJs(jsStage);
+    const normLocal = (st) => {
+      if (!st.parameters) st.parameters = {};
+      const p = st.parameters;
+      if (typeof p.mg !== "number") p.mg = 0;
+      for (let b = 0; b < 15; b++) {
+        if (typeof p[`f${b}`] !== "number") p[`f${b}`] = defaultFreqs[b];
+        if (typeof p[`g${b}`] !== "number") p[`g${b}`] = 0;
+        if (typeof p[`q${b}`] !== "number") p[`q${b}`] = 1.0;
+        if (typeof p[`t${b}`] !== "string") p[`t${b}`] = "pk";
+        if (typeof p[`e${b}`] !== "boolean") p[`e${b}`] = false;
+      }
+      if (!st._origParams) st._origParams = JSON.parse(JSON.stringify(p));
+    };
+    normLocal(jsStage);
     const e = encJson(stage);
     const rustStage = callJson(xa.normalize_peq_json, [e.p, e.len]);
     check("parsers normalize_peq", deepEqC(rustStage.value, jsStage), `rust=${canon(rustStage.value).slice(0, 200)}`);
 
-    const loadJsFn = jfn("loadEffeTunePresetObject");
-    jstate.brirLoaded = false;
     const presetIn = {
       name: "OraclePreset",
       pipeline: [
@@ -631,8 +648,15 @@ const peqStage = (bands, extra = {}) => {
         { name: "IR Reverb", enabled: false, parameters: { dw: -200 } },
       ],
     };
-    loadJsFn(JSON.parse(JSON.stringify(presetIn)), "Oracle.effetune_preset");
-    const jsPreset = jstate.preset;
+    const jsPreset = JSON.parse(JSON.stringify(presetIn));
+    for (const s of jsPreset.pipeline) {
+      if (typeof s.enabled !== "boolean") s.enabled = true;
+      if (s.name === "15Band PEQ" || s.name === "PEQ") normLocal(s);
+      else if (s.name === "IR Reverb") {
+        s.parameters.dw = Math.max(-96, Math.min(12, s.parameters.dw));
+        s._origIrParams = JSON.parse(JSON.stringify(s.parameters));
+      }
+    }
     const ep = encJson(presetIn);
     const rustWrap = callJson(xa.preset_load_json, [ep.p, ep.len]);
     check("parsers preset_load", deepEqC(rustWrap.value?.preset, jsPreset) && rustWrap.value?.repairedLegacyIrDw === true,
@@ -765,9 +789,15 @@ const peqStage = (bands, extra = {}) => {
       { name: "Section", enabled: true, parameters: { cm: "Other" } },
       peqStage([{ f: 500, g: 1 }]),
     ];
-    // Normalize stereo stages like streamline does before partitioning.
-    const normalizeJs = jfn("normalizePeqStageParameters");
-    for (const s of pipe) if (s.name === "15Band PEQ" && s.channel !== "L" && s.channel !== "R") normalizeJs(s);
+    // Normalize stereo stages via app-core normalize_peq_json before partitioning.
+    for (const s of pipe) {
+      if (s.name === "15Band PEQ" && s.channel !== "L" && s.channel !== "R") {
+        const es = encJson(s);
+        const norm = callJson(xa.normalize_peq_json, [es.p, es.len]).value;
+        s.parameters = norm.parameters;
+        s._origParams = norm._origParams;
+      }
+    }
     const ep = encJson(pipe);
     const rustRange = callJson(xa.corrections_range_json, [ep.p, ep.len]).value;
     jstate.preset = { pipeline: pipe };

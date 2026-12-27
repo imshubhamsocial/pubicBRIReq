@@ -410,13 +410,11 @@ fn observe_size(window: &Window, wrapper: &Element) {
             });
             if !pending {
                 let w3 = w.clone();
-                let raf_cb = Closure::wrap(Box::new(move || {
+                let f = Closure::once_into_js(move || {
                     OBSERVER_RAF.with(|r| *r.borrow_mut() = false);
                     render(&w3);
-                }) as Box<dyn FnMut()>);
-                let f: JsValue = raf_cb.as_ref().unchecked_ref::<js_sys::Function>().clone().into();
+                });
                 let _ = dom::call_method(&dom::window_js(&w), "requestAnimationFrame", &[f]);
-                raf_cb.forget();
             }
         }
     }) as Box<dyn FnMut(JsValue)>);

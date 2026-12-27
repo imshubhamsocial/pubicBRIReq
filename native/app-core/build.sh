@@ -26,6 +26,7 @@ opt_wasm() {
 
 cargo build --release --target wasm32-unknown-unknown
 cp ../target/wasm32-unknown-unknown/release/app_core.wasm "$OUT/app-core.wasm"
+cp assets/catalog.rkyv "$OUT/catalog.rkyv"
 opt_wasm "$OUT/app-core.wasm" "--enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 
 # --- rexie IDB artifact (wasm-bindgen glue; feature idb) ---

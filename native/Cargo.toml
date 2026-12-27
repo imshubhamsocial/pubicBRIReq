@@ -6,14 +6,14 @@
 # `cargo build` in the workspace never tries to host-build the UI.
 [workspace]
 resolver = "2"
-members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "briq-surround", "ui-core", "sw-core", "recorder", "spatial"]
-default-members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "briq-surround", "recorder", "spatial"]
+members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "briq-surround", "ui-core", "sw-core", "recorder", "spatial", "sofa"]
+default-members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "briq-surround", "recorder", "spatial", "sofa"]
 
 [workspace.dependencies]
 rustfft = { version = "6.4", default-features = false }
 realfft = { version = "3.5", default-features = false }
 wide = { version = "1.8", default-features = false }
-serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip", "preserve_order"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 talc = "5"
 hdf5-pure = "0.47"
 base64 = "0.22"
@@ -53,3 +53,24 @@ strip = true
 # Orchestration only (the DSP is in ash-core): size over speed.
 [profile.release.package.ash-host]
 opt-level = "s"
+
+# Cold/UI/codec crates: optimize for binary size (hot DSP crates briq,
+# ash-core, briq-surround AND latency-sensitive app-core stay at opt-level = 3).
+[profile.release.package.ui-core]
+opt-level = "z"
+
+[profile.release.package.sw-core]
+opt-level = "z"
+
+[profile.release.package.spatial]
+opt-level = "s"
+
+[profile.release.package.recorder]
+opt-level = "s"
+
+# Cold HDF5/SOFA parser (lazy module): shrink size cleanly.
+[profile.release.package.sofa]
+opt-level = "z"
+
+[profile.release.package.hdf5-pure]
+opt-level = "z"

@@ -5,19 +5,67 @@
 //! toasts) stay JS-side until wiring lands; these functions return the
 //! computed values only.
 
+use std::fmt::Write;
 use serde_json::{json, Value};
 
-fn write_json_text(text: &str, out_ptr: usize, out_cap: i32) -> i32 {
-    let bytes = text.as_bytes();
-    let cap = super::n32(out_cap);
-    if cap < bytes.len() {
-        return bytes.len() as i32;
+#[inline]
+fn is_canonical_json_num(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.is_empty() {
+        return false;
     }
-    let out = super::sl_u8(out_ptr, cap);
-    out[..bytes.len()].copy_from_slice(bytes);
-    bytes.len() as i32
+    let mut i = 0;
+    if b[i] == b'-' {
+        i += 1;
+        if i == b.len() {
+            return false;
+        }
+    }
+    if b[i] == b'0' {
+        i += 1;
+        if i < b.len() && b[i].is_ascii_digit() {
+            return false; // leading zero like 01 is invalid JSON
+        }
+    } else if b[i].is_ascii_digit() {
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+    } else {
+        return false;
+    }
+    if i == b.len() {
+        return !(b.len() == 2 && b[0] == b'-' && b[1] == b'0');
+    }
+    if b[i] == b'.' {
+        i += 1;
+        let d0 = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        return i > d0 && i == b.len();
+    }
+    false
 }
 
+#[inline]
+fn push_num_tok_or_val(out: &mut String, tok: &str, val: f64) {
+    if is_canonical_json_num(tok) {
+        out.push_str(tok);
+    } else {
+        push_js_num(out, val);
+    }
+}
+
+#[inline]
+fn push_js_num(out: &mut String, x: f64) {
+    if x.fract() == 0.0 && x.abs() < 9.0e15 {
+        let _ = write!(out, "{}", x as i64);
+    } else {
+        let _ = write!(out, "{x}");
+    }
+}
+
+#[inline]
 fn js_number_token(tok: &str) -> f64 {
     // JS Number(token): "" -> 0, junk -> NaN.
     if tok.is_empty() {
@@ -26,13 +74,26 @@ fn js_number_token(tok: &str) -> f64 {
     tok.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// parseCompensatedIemText core. channel: 0=BOTH, 1=L, 2=R (ignored when
-/// a valid 3-column row exists, exactly as JS). Returns
-/// {"left":[[f,db]..],"right":[[f,db]..]|null} — null right = leave the
-/// current side unchanged. Err(()) when < 2 valid rows (JS throws).
-pub fn parse_iem(raw: &str, channel: i32) -> Result<Value, ()> {
-    let mut pts_l: Vec<(f64, f64)> = Vec::new();
-    let mut pts_r: Vec<(f64, f64)> = Vec::new();
+#[inline]
+fn write_pairs_tok_json(out: &mut String, pts: &[(&str, &str, f64, f64)]) {
+    out.push('[');
+    for (i, &(tf, td, f, d)) in pts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push('[');
+        push_num_tok_or_val(out, tf, f);
+        out.push(',');
+        push_num_tok_or_val(out, td, d);
+        out.push(']');
+    }
+    out.push(']');
+}
+
+fn parse_iem_scan<'a>(raw: &'a str) -> (Vec<(&'a str, &'a str, f64, f64)>, Vec<(&'a str, &'a str, f64, f64)>, bool) {
+    let est = (raw.len() / 20).max(16);
+    let mut pts_l = Vec::with_capacity(est);
+    let mut pts_r = Vec::new();
     let mut has_three = false;
     for line in raw.split('\n') {
         let trimmed = line.trim();
@@ -43,37 +104,67 @@ pub fn parse_iem(raw: &str, channel: i32) -> Result<Value, ()> {
         {
             continue;
         }
-        let parts: Vec<f64> = trimmed
-            .split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '|')
-            .map(js_number_token)
-            .collect();
-        if parts.len() >= 2 && parts[0].is_finite() && parts[0] > 0.0 && parts[1].is_finite() {
-            let (f, v1) = (parts[0], parts[1]);
-            if parts.len() >= 3 && parts[2].is_finite() {
-                has_three = true;
-                pts_l.push((f, v1));
-                pts_r.push((f, parts[2]));
-            } else {
-                pts_l.push((f, v1));
+        let mut it = trimmed.split(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '|');
+        let (Some(t0), Some(t1)) = (it.next(), it.next()) else { continue };
+        let f = js_number_token(t0);
+        if !(f.is_finite() && f > 0.0) {
+            continue;
+        }
+        let v1 = js_number_token(t1);
+        if !v1.is_finite() {
+            continue;
+        }
+        if let Some(t2) = it.next() {
+            let v2 = js_number_token(t2);
+            if v2.is_finite() {
+                if !has_three {
+                    has_three = true;
+                    pts_r.reserve(pts_l.capacity());
+                }
+                pts_l.push((t0, t1, f, v1));
+                pts_r.push((t0, t2, f, v2));
+                continue;
             }
         }
+        pts_l.push((t0, t1, f, v1));
     }
+    (pts_l, pts_r, has_three)
+}
+
+/// Zero-alloc JSON string serialization for parseCompensatedIemText.
+pub fn parse_iem_str(raw: &str, channel: i32) -> Result<String, ()> {
+    let (pts_l, pts_r, has_three) = parse_iem_scan(raw);
     if pts_l.len() < 2 {
         return Err(());
     }
-    let pairs = |pts: &[(f64, f64)]| -> Value {
-        Value::Array(pts.iter().map(|&(f, d)| json!([f, d])).collect())
-    };
-    let out = if has_three {
-        json!({ "left": pairs(&pts_l), "right": pairs(&pts_r) })
+    let mut out = String::with_capacity(pts_l.len() * 28 + 32);
+    out.push_str("{\"left\":");
+    if has_three {
+        write_pairs_tok_json(&mut out, &pts_l);
+        out.push_str(",\"right\":");
+        write_pairs_tok_json(&mut out, &pts_r);
     } else if channel == 1 {
-        json!({ "left": pairs(&pts_l), "right": Value::Null })
+        write_pairs_tok_json(&mut out, &pts_l);
+        out.push_str(",\"right\":null");
     } else if channel == 2 {
-        json!({ "left": Value::Null, "right": pairs(&pts_l) })
+        out.push_str("null,\"right\":");
+        write_pairs_tok_json(&mut out, &pts_l);
     } else {
-        json!({ "left": pairs(&pts_l), "right": pairs(&pts_l) })
-    };
+        write_pairs_tok_json(&mut out, &pts_l);
+        out.push_str(",\"right\":");
+        write_pairs_tok_json(&mut out, &pts_l);
+    }
+    out.push('}');
     Ok(out)
+}
+
+/// parseCompensatedIemText core. channel: 0=BOTH, 1=L, 2=R (ignored when
+/// a valid 3-column row exists, exactly as JS). Returns
+/// {"left":[[f,db]..],"right":[[f,db]..]|null} — null right = leave the
+/// current side unchanged. Err(()) when < 2 valid rows (JS throws).
+pub fn parse_iem(raw: &str, channel: i32) -> Result<Value, ()> {
+    let s = parse_iem_str(raw, channel)?;
+    serde_json::from_str(&s).map_err(|_| ())
 }
 
 #[no_mangle]
@@ -85,9 +176,12 @@ pub extern "C" fn parse_iem_json(
     out_cap: i32,
 ) -> i32 {
     let raw = super::sl_u8_c(text_ptr, super::n32(text_len));
-    let text = String::from_utf8_lossy(raw);
-    match parse_iem(&text, channel) {
-        Ok(v) => write_json_text(&v.to_string(), out_ptr, out_cap),
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(raw),
+    };
+    match parse_iem_str(&text, channel) {
+        Ok(s) => super::write_text_out(&s, out_ptr, out_cap),
         Err(()) => -1,
     }
 }
@@ -140,25 +234,47 @@ fn eat_ci(s: &[u8], i: usize, word: &[u8]) -> Option<usize> {
     }
 }
 
-/// parseEqualizerApoText core (filter ids excluded — JS stamps
-/// `apo_${Date.now()}_${idx}`; callers assign ids when wiring).
-pub fn parse_apo(raw: &str) -> Value {
+#[inline]
+fn apo_type_code(raw: &[u8]) -> &'static str {
+    if raw.eq_ignore_ascii_case(b"pk") || raw.eq_ignore_ascii_case(b"peaking") {
+        "pk"
+    } else if raw.eq_ignore_ascii_case(b"ls")
+        || raw.eq_ignore_ascii_case(b"lsc")
+        || raw.eq_ignore_ascii_case(b"lowshelf")
+    {
+        "ls"
+    } else if raw.eq_ignore_ascii_case(b"hs")
+        || raw.eq_ignore_ascii_case(b"hsc")
+        || raw.eq_ignore_ascii_case(b"highshelf")
+    {
+        "hs"
+    } else if raw.eq_ignore_ascii_case(b"lp")
+        || raw.eq_ignore_ascii_case(b"lpq")
+        || raw.eq_ignore_ascii_case(b"lowpass")
+    {
+        "lp"
+    } else if raw.eq_ignore_ascii_case(b"hp")
+        || raw.eq_ignore_ascii_case(b"hpq")
+        || raw.eq_ignore_ascii_case(b"highpass")
+    {
+        "hp"
+    } else if raw.eq_ignore_ascii_case(b"bp") || raw.eq_ignore_ascii_case(b"bandpass") {
+        "bp"
+    } else if raw.eq_ignore_ascii_case(b"no") || raw.eq_ignore_ascii_case(b"notch") {
+        "no"
+    } else if raw.eq_ignore_ascii_case(b"ap") || raw.eq_ignore_ascii_case(b"allpass") {
+        "ap"
+    } else {
+        "pk"
+    }
+}
+
+/// Zero-alloc JSON string serialization for parseEqualizerApoText.
+pub fn parse_apo_str(raw: &str) -> String {
     let mut preamp_db = 0.0f64;
     let mut current_channel = "BOTH";
-    let mut filters: Vec<Value> = Vec::new();
-    let type_map = |t: &str| -> &'static str {
-        match t {
-            "pk" | "peaking" => "pk",
-            "ls" | "lsc" | "lowshelf" => "ls",
-            "hs" | "hsc" | "highshelf" => "hs",
-            "lp" | "lpq" | "lowpass" => "lp",
-            "hp" | "hpq" | "highpass" => "hp",
-            "bp" | "bandpass" => "bp",
-            "no" | "notch" => "no",
-            "ap" | "allpass" => "ap",
-            _ => "pk",
-        }
-    };
+    let mut filters_json = String::with_capacity(raw.len().min(4096) + 64);
+    let mut first = true;
     for raw_line in raw.split('\n') {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -172,7 +288,6 @@ pub fn parse_apo(raw: &str) -> Value {
                 let k = skip_ws(b, j);
                 if eat_ci(b, k, b"db").is_some() {
                     preamp_db += v;
-                    continue;
                 }
             }
             continue;
@@ -180,22 +295,23 @@ pub fn parse_apo(raw: &str) -> Value {
         // Channel: ^Channel:\s*(.+)$
         if let Some(mut i) = eat_ci(b, 0, b"channel:") {
             i = skip_ws(b, i);
-            let tok = line[i.min(line.len())..].trim().to_uppercase();
-            current_channel = if tok == "L" || tok == "LEFT" || tok == "1" {
+            let tok = line[i.min(line.len())..].trim().as_bytes();
+            current_channel = if tok.eq_ignore_ascii_case(b"l")
+                || tok.eq_ignore_ascii_case(b"left")
+                || tok == b"1"
+            {
                 "L"
-            } else if tok == "R" || tok == "RIGHT" || tok == "2" {
+            } else if tok.eq_ignore_ascii_case(b"r")
+                || tok.eq_ignore_ascii_case(b"right")
+                || tok == b"2"
+            {
                 "R"
             } else {
                 "BOTH"
             };
             continue;
         }
-        // Filter line (prefix grammar; trailing junk tolerated like the
-        // unanchored-at-end JS regex).
-        let Some(mut i) = eat_ci(b, 0, b"filter") else {
-            continue;
-        };
-        // Optional index: (?:\s+\d+)?
+        let Some(mut i) = eat_ci(b, 0, b"filter") else { continue };
         if let Some(j) = skip_ws1(b, i) {
             if let Some((_, k)) = scan_unsigned(b, j) {
                 i = k;
@@ -207,7 +323,6 @@ pub fn parse_apo(raw: &str) -> Value {
         i += 1;
         i = skip_ws(b, i);
         let enabled = if let Some(j) = eat_ci(b, i, b"on") {
-            // word boundary: next char must be whitespace (regex \s+ after)
             if b.get(j).map(|c| (*c as char).is_whitespace()).unwrap_or(false) {
                 i = j;
                 true
@@ -233,7 +348,7 @@ pub fn parse_apo(raw: &str) -> Value {
         if i == tstart {
             continue;
         }
-        let raw_type = line[tstart..i].to_lowercase();
+        let ty = apo_type_code(&b[tstart..i]);
         let Some(j) = skip_ws1(b, i) else { continue };
         i = j;
         let Some(j) = eat_ci(b, i, b"fc") else { continue };
@@ -241,32 +356,49 @@ pub fn parse_apo(raw: &str) -> Value {
         let Some(j) = skip_ws1(b, i) else { continue };
         i = j;
         let Some((f0v, j)) = scan_unsigned(b, i) else { continue };
-        i = j;
-        i = skip_ws(b, i);
+        i = skip_ws(b, j);
         let Some(j) = eat_ci(b, i, b"hz") else { continue };
         i = j;
-        // Optional Gain clause.
         let mut gain_db = 0.0f64;
         if let Some(mark) = try_gain_clause(b, i) {
             gain_db = mark.0;
             i = mark.1;
         }
-        // Optional Q clause.
-        let mut q = 0.7071f64;
-        if let Some(mark) = try_q_clause(b, i) {
-            q = mark.0;
-        }
+        let q = try_q_clause(b, i).map(|m| m.0).unwrap_or(0.7071);
         let f0 = if f0v == 0.0 { 1000.0 } else { f0v };
-        filters.push(json!({
-            "enabled": enabled,
-            "type": type_map(&raw_type),
-            "f0": f0,
-            "gainDb": gain_db,
-            "q": q,
-            "channel": current_channel,
-        }));
+        if !first {
+            filters_json.push(',');
+        }
+        first = false;
+        filters_json.push_str(if enabled {
+            "{\"enabled\":true,\"type\":\""
+        } else {
+            "{\"enabled\":false,\"type\":\""
+        });
+        filters_json.push_str(ty);
+        filters_json.push_str("\",\"f0\":");
+        push_js_num(&mut filters_json, f0);
+        filters_json.push_str(",\"gainDb\":");
+        push_js_num(&mut filters_json, gain_db);
+        filters_json.push_str(",\"q\":");
+        push_js_num(&mut filters_json, q);
+        filters_json.push_str(",\"channel\":\"");
+        filters_json.push_str(current_channel);
+        filters_json.push_str("\"}");
     }
-    json!({ "preampDb": preamp_db, "filters": filters })
+    let mut out = String::with_capacity(filters_json.len() + 48);
+    out.push_str("{\"preampDb\":");
+    push_js_num(&mut out, preamp_db);
+    out.push_str(",\"filters\":[");
+    out.push_str(&filters_json);
+    out.push_str("]}");
+    out
+}
+
+/// parseEqualizerApoText core (filter ids excluded — JS stamps
+/// `apo_${Date.now()}_${idx}`; callers assign ids when wiring).
+pub fn parse_apo(raw: &str) -> Value {
+    serde_json::from_str(&parse_apo_str(raw)).unwrap()
 }
 
 fn scan_signed_pre(s: &[u8], i: usize) -> Option<(f64, usize)> {
@@ -306,8 +438,11 @@ pub extern "C" fn parse_apo_json(
     out_cap: i32,
 ) -> i32 {
     let raw = super::sl_u8_c(text_ptr, super::n32(text_len));
-    let text = String::from_utf8_lossy(raw);
-    write_json_text(&parse_apo(&text).to_string(), out_ptr, out_cap)
+    let text = match std::str::from_utf8(raw) {
+        Ok(s) => std::borrow::Cow::Borrowed(s),
+        Err(_) => String::from_utf8_lossy(raw),
+    };
+    super::write_text_out(&parse_apo_str(&text), out_ptr, out_cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +450,15 @@ pub extern "C" fn parse_apo_json(
 // ---------------------------------------------------------------------------
 
 const NON_GAIN_TYPES: [&str; 6] = ["lp", "hp", "bp", "no", "notch", "ap"];
+const DEFAULT_15_BAND_FREQS: [f64; 15] = [
+    25.0, 40.0, 63.0, 100.0, 160.0, 250.0, 400.0, 630.0, 1000.0, 1600.0, 2500.0, 4000.0, 6300.0,
+    10000.0, 16000.0,
+];
+const FK: [&str; 15] = ["f0","f1","f2","f3","f4","f5","f6","f7","f8","f9","f10","f11","f12","f13","f14"];
+const GK: [&str; 15] = ["g0","g1","g2","g3","g4","g5","g6","g7","g8","g9","g10","g11","g12","g13","g14"];
+const QK: [&str; 15] = ["q0","q1","q2","q3","q4","q5","q6","q7","q8","q9","q10","q11","q12","q13","q14"];
+const TK: [&str; 15] = ["t0","t1","t2","t3","t4","t5","t6","t7","t8","t9","t10","t11","t12","t13","t14"];
+const EK: [&str; 15] = ["e0","e1","e2","e3","e4","e5","e6","e7","e8","e9","e10","e11","e12","e13","e14"];
 
 pub fn is_non_gain_type(t: &str) -> bool {
     NON_GAIN_TYPES.contains(&t)
@@ -331,9 +475,6 @@ fn json_num(x: f64) -> Value {
 
 /// normalizePeqStageParameters core (mutates the stage Value).
 pub fn normalize_peq_stage(stage: &mut Value) {
-    let default_freqs: Vec<f64> = super::assets::targets()
-        .map(|t| t.default_15_band_freqs)
-        .unwrap_or_default();
     let obj = stage.as_object_mut().expect("stage object");
     if !obj.get("parameters").map(|p| p.is_object()).unwrap_or(false) {
         obj.insert("parameters".into(), json!({}));
@@ -344,26 +485,20 @@ pub fn normalize_peq_stage(stage: &mut Value) {
         params.insert("mg".into(), json!(0));
     }
     for b in 0..15 {
-        let fk = format!("f{b}");
-        if !params.get(&fk).map(|v| v.is_number()).unwrap_or(false) {
-            let d = default_freqs.get(b).copied().unwrap_or(1000.0);
-            params.insert(fk, json_num(d));
+        if !params.get(FK[b]).map(|v| v.is_number()).unwrap_or(false) {
+            params.insert(FK[b].into(), json_num(DEFAULT_15_BAND_FREQS[b]));
         }
-        let gk = format!("g{b}");
-        if !params.get(&gk).map(|v| v.is_number()).unwrap_or(false) {
-            params.insert(gk, json!(0));
+        if !params.get(GK[b]).map(|v| v.is_number()).unwrap_or(false) {
+            params.insert(GK[b].into(), json!(0));
         }
-        let qk = format!("q{b}");
-        if !params.get(&qk).map(|v| v.is_number()).unwrap_or(false) {
-            params.insert(qk, json!(1));
+        if !params.get(QK[b]).map(|v| v.is_number()).unwrap_or(false) {
+            params.insert(QK[b].into(), json!(1));
         }
-        let tk = format!("t{b}");
-        if !params.get(&tk).map(|v| v.is_string()).unwrap_or(false) {
-            params.insert(tk, json!("pk"));
+        if !params.get(TK[b]).map(|v| v.is_string()).unwrap_or(false) {
+            params.insert(TK[b].into(), json!("pk"));
         }
-        let ek = format!("e{b}");
-        if !params.get(&ek).map(|v| v.is_boolean()).unwrap_or(false) {
-            params.insert(ek, json!(false));
+        if !params.get(EK[b]).map(|v| v.is_boolean()).unwrap_or(false) {
+            params.insert(EK[b].into(), json!(false));
         }
     }
     let need_snapshot = match obj.get("_origParams") {
@@ -380,15 +515,9 @@ pub fn normalize_peq_stage(stage: &mut Value) {
 }
 
 /// loadEffeTunePresetObject pure transform. Returns (preset, repaired).
-pub fn preset_load_transform(parsed: &Value) -> Result<(Value, bool), ()> {
-    let pipeline = parsed
-        .get("pipeline")
-        .and_then(|p| p.as_array())
-        .ok_or(())?;
-    let _ = pipeline;
-    let mut cloned = parsed.clone();
+pub fn preset_load_transform_in_place(parsed: &mut Value) -> Result<bool, ()> {
     let mut repaired = false;
-    let stages = cloned
+    let stages = parsed
         .get_mut("pipeline")
         .and_then(|p| p.as_array_mut())
         .ok_or(())?;
@@ -398,10 +527,14 @@ pub fn preset_load_transform(parsed: &Value) -> Result<(Value, bool), ()> {
                 o.insert("enabled".into(), json!(true));
             }
         }
-        let name = stage.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        if name == "15Band PEQ" || name == "PEQ" {
+        let kind = match stage.get("name").and_then(|v| v.as_str()).unwrap_or("") {
+            "15Band PEQ" | "PEQ" => 1u8,
+            "IR Reverb" => 2u8,
+            _ => 0u8,
+        };
+        if kind == 1 {
             normalize_peq_stage(stage);
-        } else if name == "IR Reverb" {
+        } else if kind == 2 {
             let needs_params = !stage
                 .get("parameters")
                 .map(|p| p.is_object())
@@ -433,6 +566,12 @@ pub fn preset_load_transform(parsed: &Value) -> Result<(Value, bool), ()> {
             }
         }
     }
+    Ok(repaired)
+}
+
+pub fn preset_load_transform(parsed: &Value) -> Result<(Value, bool), ()> {
+    let mut cloned = parsed.clone();
+    let repaired = preset_load_transform_in_place(&mut cloned)?;
     Ok((cloned, repaired))
 }
 
@@ -449,7 +588,7 @@ pub extern "C" fn normalize_peq_json(
         Err(_) => return -1,
     };
     normalize_peq_stage(&mut stage);
-    write_json_text(&stage.to_string(), out_ptr, out_cap)
+    super::write_text_out(&stage.to_string(), out_ptr, out_cap)
 }
 
 #[no_mangle]
@@ -460,14 +599,23 @@ pub extern "C" fn preset_load_json(
     out_cap: i32,
 ) -> i32 {
     let raw = super::sl_u8_c(preset_ptr, super::n32(preset_len));
-    let parsed: Value = match serde_json::from_slice(raw) {
+    let mut parsed: Value = match serde_json::from_slice(raw) {
         Ok(v) => v,
         Err(_) => return -1,
     };
-    match preset_load_transform(&parsed) {
-        Ok((preset, repaired)) => {
-            let wrapped = json!({ "preset": preset, "repairedLegacyIrDw": repaired });
-            write_json_text(&wrapped.to_string(), out_ptr, out_cap)
+    match preset_load_transform_in_place(&mut parsed) {
+        Ok(repaired) => {
+            let mut out = String::with_capacity(raw.len() + 256);
+            out.push_str("{\"preset\":");
+            if serde_json::to_writer(unsafe { out.as_mut_vec() }, &parsed).is_err() {
+                return -1;
+            }
+            out.push_str(if repaired {
+                ",\"repairedLegacyIrDw\":true}"
+            } else {
+                ",\"repairedLegacyIrDw\":false}"
+            });
+            super::write_text_out(&out, out_ptr, out_cap)
         }
         Err(()) => -1,
     }
@@ -579,6 +727,12 @@ mod tests {
         assert_eq!(p["f14"], json!(16000));
         assert_eq!(p["t0"], json!("ls"));
         assert!(stage.get("_origParams").is_some());
+    }
+
+    #[test]
+    fn default_freqs_match_targets_asset() {
+        let t = super::super::assets::targets().unwrap();
+        assert_eq!(t.default_15_band_freqs.as_slice(), &DEFAULT_15_BAND_FREQS);
     }
 
     #[test]

@@ -310,7 +310,7 @@
         persistRexiePromise = (async () => {
           const qs = (typeof ASH_WORKER_SCRIPT_VERSION !== "undefined" && ASH_WORKER_SCRIPT_VERSION) ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
           const mod = await import(new URL(`vendor/app-core/idb/app_core.js${qs}`, document.baseURI).href);
-          await mod.default(new URL(`vendor/app-core/idb/app_core_bg.wasm${qs}`, document.baseURI).href);
+          await mod.default({ module_or_path: new URL(`vendor/app-core/idb/app_core_bg.wasm${qs}`, document.baseURI).href });
           return mod;
         })().catch(() => null);
       }

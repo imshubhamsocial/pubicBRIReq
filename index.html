@@ -1071,10 +1071,118 @@
     #trackList:not(:empty) + .track-empty { display: none; }
 
     /* Toasts float over the graph and text: solid, with the type's tint on top */
-    #toastContainer > * { --tint: rgba(14, 165, 233, 0.16); background: linear-gradient(var(--tint), var(--tint)), var(--bg-dark); border-radius: 10px; font-weight: 600; }
-    #toastContainer > .text-emerald-100 { --tint: rgba(16, 185, 129, 0.18); }
-    #toastContainer > .text-rose-100 { --tint: rgba(244, 63, 94, 0.18); }
-    #toastContainer > .text-amber-100 { --tint: rgba(245, 158, 11, 0.18); }
+    @keyframes toastSlideIn {
+      from { opacity: 0; transform: translate3d(0, 10px, 0) scale(0.975); }
+      to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+    }
+    #toastContainer > * {
+      --tint: rgba(56, 189, 248, 0.16);
+      --tint-edge: rgba(125, 211, 252, 0.34);
+      background: linear-gradient(160deg, var(--tint), color-mix(in srgb, var(--tint) 65%, transparent)), var(--bg-dark);
+      border: 1px solid var(--tint-edge);
+      border-radius: 12px;
+      font-weight: 600;
+      box-shadow: 0 12px 30px -10px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+      animation: toastSlideIn 0.24s var(--lg-spring) both;
+    }
+    #toastContainer > .text-emerald-100 { --tint: rgba(52, 211, 153, 0.18); --tint-edge: rgba(110, 231, 183, 0.36); }
+    #toastContainer > .text-rose-100 { --tint: rgba(244, 63, 94, 0.18); --tint-edge: rgba(253, 164, 175, 0.36); }
+    #toastContainer > .text-amber-100 { --tint: rgba(251, 191, 36, 0.18); --tint-edge: rgba(253, 230, 138, 0.36); }
+    [data-theme="light"] #toastContainer > * {
+      box-shadow: 0 10px 24px -10px rgba(15, 23, 42, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.65);
+    }
+
+    /* Subtle machined-glass edge polish & smooth GPU-only micro-interactions */
+    @keyframes panelSoftIn {
+      from { opacity: 0; transform: translate3d(0, 4px, 0); }
+      to { opacity: 1; transform: translate3d(0, 0, 0); }
+    }
+    [data-theme="dark"] .lg-panel,
+    [data-theme="dark"] .spatial-details > .lg-subcard {
+      box-shadow: var(--surface-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    }
+    [data-theme="light"] .lg-panel,
+    [data-theme="light"] .spatial-details > .lg-subcard {
+      box-shadow: var(--surface-shadow), inset 0 1px 0 rgba(255, 255, 255, 0.72);
+    }
+    .lg-btn {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+    }
+    .lg-btn:hover:not(:disabled) {
+      transform: translateY(-1px);
+      box-shadow: 0 6px 16px -8px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+    }
+    .lg-btn:focus-visible,
+    .lg-pill:focus-visible,
+    .legend-toggle:focus-visible {
+      outline: 2px solid color-mix(in srgb, var(--accent-pink) 72%, transparent);
+      outline-offset: 2px;
+    }
+    .lg-btn-emerald:hover:not(:disabled) {
+      box-shadow: 0 10px 26px -8px rgba(52, 211, 153, 0.55), inset 0 1.25px 0 rgba(255, 255, 255, 0.62);
+    }
+    .lg-btn-purple:hover:not(:disabled) {
+      box-shadow: 0 10px 26px -8px rgba(192, 132, 252, 0.55), inset 0 1.25px 0 rgba(255, 255, 255, 0.62);
+    }
+    .lg-btn-sky:hover:not(:disabled) {
+      box-shadow: 0 10px 26px -8px rgba(56, 189, 248, 0.55), inset 0 1.25px 0 rgba(255, 255, 255, 0.66);
+    }
+    .lg-btn-amber:hover:not(:disabled) {
+      box-shadow: 0 10px 26px -8px rgba(251, 191, 36, 0.50), inset 0 1.25px 0 rgba(255, 255, 255, 0.62);
+    }
+    .legend-toggle {
+      transition: transform 0.16s var(--lg-spring), border-color 0.18s ease, background-color 0.18s ease, opacity 0.18s ease;
+    }
+    .legend-toggle:hover {
+      transform: translateY(-1px);
+      border-color: color-mix(in srgb, var(--accent-pink) 42%, var(--pill-border));
+    }
+    input[type="range"].lg-range:hover:not(:disabled)::-webkit-slider-thumb {
+      transform: scale(1.1);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-pink) 24%, transparent), 0 3px 8px rgba(0, 0, 0, 0.45);
+    }
+    input[type="range"].lg-range:focus-visible::-webkit-slider-thumb {
+      box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent-pink) 36%, transparent), 0 3px 8px rgba(0, 0, 0, 0.45);
+    }
+    .spatial-track {
+      border-radius: 6px;
+      transition: background-color 0.16s ease, border-color 0.16s ease;
+    }
+    .spatial-track[aria-current] {
+      background: linear-gradient(90deg, color-mix(in srgb, var(--accent-pink) 18%, transparent), transparent 82%);
+    }
+    #trackList li,
+    #roomList button {
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    #roomList button:hover {
+      background: color-mix(in srgb, var(--accent-pink) 8%, transparent);
+      border-radius: 6px;
+    }
+    [data-drawer-panel]:not([hidden]),
+    [data-room-panel]:not([hidden]) {
+      animation: panelSoftIn 0.18s var(--lg-spring) both;
+    }
+    #canvasWrapper {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 10px 28px -18px rgba(0, 0, 0, 0.65);
+    }
+    #spatialSpeakerStage {
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 10px 28px -18px rgba(0, 0, 0, 0.6);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #toastContainer > *,
+      [data-drawer-panel]:not([hidden]),
+      [data-room-panel]:not([hidden]) {
+        animation: none !important;
+      }
+      .legend-toggle,
+      .spatial-track,
+      #trackList li,
+      #roomList button,
+      input[type="range"].lg-range::-webkit-slider-thumb {
+        transition-duration: 0.01ms !important;
+      }
+    }
 
     /* The toast reports the finished time; the bar only shows while generating */
     #ashSynthProgressWrap.is-done { display: none; }

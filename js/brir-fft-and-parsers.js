@@ -215,44 +215,17 @@
     }
 
     function parseCompensatedIemText(rawText, targetChannel = "BOTH", label = "Compensated headphone FR") {
-      const lines = rawText.split(/\r?\n/);
-      const ptsL = [];
-      const ptsR = [];
-      let hasThreeCols = false;
-
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("*") || trimmed.startsWith(";")) continue;
-        const parts = trimmed.split(/[\s,;|\t]+/).map(Number);
-        if (parts.length >= 2 && isFinite(parts[0]) && parts[0] > 0 && isFinite(parts[1])) {
-          const f = parts[0];
-          const v1 = parts[1];
-          if (parts.length >= 3 && isFinite(parts[2])) {
-            hasThreeCols = true;
-            ptsL.push({ f, db: v1 });
-            ptsR.push({ f, db: parts[2] });
-          } else {
-            ptsL.push({ f, db: v1 });
-          }
-        }
-      }
-
-      if (ptsL.length < 2) {
+      const chCode = targetChannel === "L" ? 1 : targetChannel === "R" ? 2 : 0;
+      const parsed = appParseIem(rawText, chCode);
+      if (!parsed) {
         throw new Error("Could not find at least 2 valid (Frequency, dB) data rows.");
       }
-
-      if (hasThreeCols) {
-        state.iemPointsL = ptsL;
-        state.iemPointsR = ptsR;
-      } else if (targetChannel === "L") {
-        state.iemPointsL = ptsL;
-      } else if (targetChannel === "R") {
-        state.iemPointsR = ptsL;
-      } else {
-        state.iemPointsL = ptsL;
-        state.iemPointsR = ptsL.map((p) => ({ ...p }));
+      if (Array.isArray(parsed.left)) {
+        state.iemPointsL = parsed.left.map((p) => ({ f: p[0], db: p[1] }));
       }
-
+      if (Array.isArray(parsed.right)) {
+        state.iemPointsR = parsed.right.map((p) => ({ f: p[0], db: p[1] }));
+      }
       state.iemLoaded = true;
       state.iemLabel = label;
       syncSlotCardVisuals();
@@ -260,66 +233,21 @@
     }
 
     function parseEqualizerApoText(rawText, fileName = "APO Overlay.txt") {
-      const lines = rawText.split(/\r?\n/);
-      let preampDb = 0.0;
-      let currentChannel = "BOTH";
-      const filters = [];
-
-      const typeMap = {
-        pk: "pk", peaking: "pk",
-        ls: "ls", lsc: "ls", lowshelf: "ls",
-        hs: "hs", hsc: "hs", highshelf: "hs",
-        lp: "lp", lpq: "lp", lowpass: "lp",
-        hp: "hp", hpq: "hp", highpass: "hp",
-        bp: "bp", bandpass: "bp",
-        no: "no", notch: "no",
-        ap: "ap", allpass: "ap"
-      };
-
-      for (const rawLine of lines) {
-        const line = rawLine.split("#")[0].trim();
-        if (!line) continue;
-
-        const preMatch = line.match(/^Preamp:\s*([+-]?\d+(?:\.\d+)?)\s*dB/i);
-        if (preMatch) {
-          preampDb += parseFloat(preMatch[1]);
-          continue;
-        }
-
-        const chMatch = line.match(/^Channel:\s*(.+)$/i);
-        if (chMatch) {
-          const chTok = chMatch[1].trim().toUpperCase();
-          if (chTok === "L" || chTok === "LEFT" || chTok === "1") currentChannel = "L";
-          else if (chTok === "R" || chTok === "RIGHT" || chTok === "2") currentChannel = "R";
-          else currentChannel = "BOTH";
-          continue;
-        }
-
-        const filtMatch = line.match(
-          /^Filter(?:\s+\d+)?:\s*(ON|OFF)\s+([A-Za-z]+)\s+Fc\s+(\d+(?:\.\d+)?)\s*Hz(?:\s+Gain\s+([+-]?\d+(?:\.\d+)?)\s*dB)?(?:\s+Q\s+(\d+(?:\.\d+)?))?/i
-        );
-        if (filtMatch) {
-          const enabled = filtMatch[1].toUpperCase() === "ON";
-          const rawType = filtMatch[2].toLowerCase();
-          const type = typeMap[rawType] || "pk";
-          const f0 = parseFloat(filtMatch[3]) || 1000;
-          const gainDb = filtMatch[4] !== undefined ? parseFloat(filtMatch[4]) : 0.0;
-          const q = filtMatch[5] !== undefined ? parseFloat(filtMatch[5]) : 0.7071;
-          filters.push({
-            id: `apo_${Date.now()}_${filters.length}`,
-            enabled,
-            type,
-            f0,
-            gainDb,
-            q,
-            channel: currentChannel
-          });
-        }
-      }
-
+      const parsed = appParseApo(rawText);
+      if (!parsed) throw new Error("Failed to parse Equalizer APO text.");
+      const now = Date.now();
+      const filters = (parsed.filters || []).map((f, idx) => ({
+        id: `apo_${now}_${idx}`,
+        enabled: !!f.enabled,
+        type: f.type,
+        f0: f.f0,
+        gainDb: f.gainDb,
+        q: f.q,
+        channel: f.channel
+      }));
       state.apoOverlay = {
         enabled: true,
-        preampDb,
+        preampDb: parsed.preampDb || 0.0,
         filters,
         fileName
       };
@@ -329,49 +257,25 @@
     }
 
     function normalizePeqStageParameters(stage) {
-      if (!stage.parameters) stage.parameters = {};
-      const p = stage.parameters;
-      if (typeof p.mg !== "number") p.mg = 0;
-      for (let b = 0; b < 15; b++) {
-        if (typeof p[`f${b}`] !== "number") p[`f${b}`] = DEFAULT_15_BAND_FREQS[b];
-        if (typeof p[`g${b}`] !== "number") p[`g${b}`] = 0;
-        if (typeof p[`q${b}`] !== "number") p[`q${b}`] = 1.0;
-        if (typeof p[`t${b}`] !== "string") p[`t${b}`] = "pk";
-        if (typeof p[`e${b}`] !== "boolean") p[`e${b}`] = false;
-      }
-      if (!stage._origParams) {
-        stage._origParams = JSON.parse(JSON.stringify(p));
-      }
+      const norm = appNormalizePeq(stage);
+      if (!norm) throw new Error("Failed to normalize PEQ stage parameters.");
+      stage.parameters = norm.parameters;
+      if (norm._origParams) stage._origParams = norm._origParams;
     }
 
     function loadEffeTunePresetObject(parsed, fileName = "Preset.effetune_preset") {
       if (!parsed || !Array.isArray(parsed.pipeline)) {
         throw new Error("Invalid EffeTune preset JSON: missing 'pipeline' array.");
       }
-
-      const cloned = JSON.parse(JSON.stringify(parsed));
-      let repairedLegacyIrDw = false;
-      for (const stage of cloned.pipeline) {
-        if (typeof stage.enabled !== "boolean") stage.enabled = true;
-        if (stage.name === "15Band PEQ" || stage.name === "PEQ") {
-          normalizePeqStageParameters(stage);
-        } else if (stage.name === "IR Reverb") {
-          if (!stage.parameters) stage.parameters = {};
-          // EffeTune IR Reverb `dw` is Wet Level in dB (-96 to +12 dB), clamped
-          // to that range by the upstream kernel parameter limits.
-          if (typeof stage.parameters.dw === "number" && (stage.parameters.dw > 12 || stage.parameters.dw < -96)) {
-            stage.parameters.dw = Math.max(-96, Math.min(12, stage.parameters.dw));
-            repairedLegacyIrDw = true;
-          }
-          stage._origIrParams = JSON.parse(JSON.stringify(stage.parameters));
-        }
+      const res = appPresetLoad(parsed);
+      if (!res || !res.preset) {
+        throw new Error("Invalid EffeTune preset JSON: missing 'pipeline' array.");
       }
-
-      state.preset = cloned;
+      state.preset = res.preset;
       state.presetFileName = fileName;
 
       // Preserve `irStage.parameters` untouched so exported presets keep their exact original wet gain.
-      if (repairedLegacyIrDw) {
+      if (res.repairedLegacyIrDw) {
         showToast("Detected out-of-range IR Reverb wet level (legacy export) and clamped it to the EffeTune range (-96 to +12 dB).", "warn");
       }
 

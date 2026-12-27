@@ -56,6 +56,14 @@ const expectedBounds = Number(tsSrc.match(/const TARGET_BOUNDS_DB = ([\d.]+);/)[
 const bytes = fs.readFileSync(path.join(ROOT, "vendor", "app-core", "app-core.wasm"));
 const { instance } = await WebAssembly.instantiate(bytes, {});
 const ex = instance.exports;
+if (typeof ex.load_catalog === "function") {
+  const cat = fs.readFileSync(path.join(ROOT, "vendor", "app-core", "catalog.rkyv"));
+  const cp = ex.alloc_bytes(cat.byteLength);
+  new Uint8Array(ex.memory.buffer, cp, cat.byteLength).set(cat);
+  const ok = ex.load_catalog(cp, cat.byteLength);
+  ex.free_bytes(cp, cat.byteLength);
+  if (!ok) throw new Error("load_catalog failed");
+}
 const callJson = (fn, ...extraArgs) => {
   const need = fn(...extraArgs, 0, 0);
   if (!(need > 0)) return { need, value: null };

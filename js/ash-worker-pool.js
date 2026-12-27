@@ -553,53 +553,60 @@ function evalCrossfeedGridDbWasm(xGainSq, b0, a1, freqs, fs, out) {
 // (boot compile window) or inputs cannot be staged; the caller then
 // falls through to the JS math below. Upmix71 surround graph mode is
 // excluded by the caller (its JS hooks have Rust-side gap noted there).
+const _ashEnc = new TextEncoder();
+let _ashArena = { ex: null, ptr: 0, cap: 0, pos: 0, packed: null, packedN: 0, iemLf: null, iemLd: null, iemRf: null, iemRd: null, tf: null, td: null, sp: null };
+function _ashResetArena(ex) {
+  if (_ashArena.ex !== ex) {
+    _ashArena = { ex, ptr: 0, cap: 0, pos: 0, packed: null, packedN: 0, iemLf: null, iemLd: null, iemRf: null, iemRd: null, tf: null, td: null, sp: null };
+  }
+  _ashArena.pos = 0;
+}
+function _ashReserve(ex, totalBytes) {
+  if (_ashArena.cap < totalBytes) {
+    if (_ashArena.ptr) { try { ex.free_bytes(_ashArena.ptr, _ashArena.cap); } catch (_) {} }
+    const cap = Math.max(totalBytes, 131072, (_ashArena.cap << 1) | 0);
+    _ashArena.ptr = ex.alloc_bytes(cap);
+    _ashArena.cap = cap;
+  }
+  _ashArena.pos = 0;
+}
+function _ashBump(bytes) {
+  const aligned = (Math.max(8, bytes) + 7) & ~7;
+  const off = _ashArena.pos;
+  _ashArena.pos = off + aligned;
+  return _ashArena.ptr + off;
+}
+function _ashGrowF64(slot, len) {
+  let a = _ashArena[slot];
+  if (!a || a.length < len) { a = new Float64Array(Math.max(len, 64)); _ashArena[slot] = a; }
+  return a;
+}
 function analyzeChainWasm() {
   const ex = ashMainCoreState.ex;
   if (!ex || typeof ex.analyze_chain !== "function" || typeof freqGrid === "undefined" || typeof state === "undefined") return null;
   const n = freqGrid.length;
   if (!n || n < 2) return null;
-  const allocs = [];
-  const allocBytes = (bytes) => {
-    const need = Math.max(8, bytes);
-    const ptr = ex.alloc_bytes(need);
-    allocs.push([ptr, need]);
-    return ptr;
-  };
-  const allocF64 = (arr) => {
-    const ptr = allocBytes(arr.length * 8);
-    new Float64Array(ex.memory.buffer, ptr, arr.length).set(arr);
-    return ptr;
-  };
-  const allocText = (text) => {
-    const bytes = new TextEncoder().encode(text || "");
-    const ptr = allocBytes(bytes.byteLength);
-    if (bytes.byteLength) new Uint8Array(ex.memory.buffer, ptr, bytes.byteLength).set(bytes);
-    return { ptr, len: bytes.byteLength };
-  };
   try {
+    _ashResetArena(ex);
     const iemL = state.iemPointsL || [];
     const iemR = state.iemPointsR || [];
-    const presetJson = state.preset ? allocText(JSON.stringify(state.preset)) : { ptr: 0, len: 0 };
-    const apoJson = state.apoOverlay ? allocText(JSON.stringify(state.apoOverlay)) : { ptr: 0, len: 0 };
+    const presetBytes = state.preset ? _ashEnc.encode(JSON.stringify(state.preset)) : null;
+    const apoBytes = state.apoOverlay ? _ashEnc.encode(JSON.stringify(state.apoOverlay)) : null;
 
     const spectra = state.brirGridSpectra;
     const brirLive = !!(state.brirLoaded && spectra);
-    let spPtr = 0;
+    let order = null;
     if (brirLive) {
-      const packed = new Float64Array(12 * n);
-      const order = [];
+      order = [];
       for (const key of ["LL", "LR", "RL", "RR"]) {
         const ch = spectra[key];
         if (!ch || !ch.re || !ch.im || !ch.magSq || ch.re.length < n || ch.im.length < n || ch.magSq.length < n) return null;
         order.push(ch.re, ch.im, ch.magSq);
       }
-      order.forEach((arr, i) => packed.set(arr.subarray(0, n), i * n));
-      spPtr = allocF64(packed);
     }
 
     // Surround aggregate (mode 1 = on/no-agg, 2 = packed magSqL||magSqR).
     let surroundMode = 0;
-    let surroundPtr = 0;
     let surroundNormSq = 0;
     let surroundAgg = null;
     if (state.upmix71?.enabled) {
@@ -611,10 +618,6 @@ function analyzeChainWasm() {
       } catch (_) { surroundAgg = null; }
       if (surroundAgg && surroundAgg.magSqL && surroundAgg.magSqR
         && surroundAgg.magSqL.length >= n && surroundAgg.magSqR.length >= n) {
-        const packedS = new Float64Array(2 * n);
-        packedS.set(surroundAgg.magSqL.subarray(0, n), 0);
-        packedS.set(surroundAgg.magSqR.subarray(0, n), n);
-        surroundPtr = allocF64(packedS);
         surroundNormSq = Number(surroundAgg.normSq) || 0;
         surroundMode = 2;
       }
@@ -623,14 +626,10 @@ function analyzeChainWasm() {
     const spec = SPEAKER_TARGETS[state.speakerTargetId || "olive_all"] || SPEAKER_TARGETS.olive_all;
     let targetKind = 0;
     let targetSlope = 0;
-    let targetFPtr = 0;
-    let targetDPtr = 0;
     let targetN = 0;
     if (spec?.points?.length) {
       targetKind = 2;
       targetN = spec.points.length;
-      targetFPtr = allocF64(Float64Array.from(spec.points, (p) => p.f));
-      targetDPtr = allocF64(Float64Array.from(spec.points, (p) => p.db));
     } else if (typeof spec?.evalAt === "function") {
       const probes = [20, 100, 1000, 7777, 20000];
       const vals = probes.map((f) => spec.evalAt(f));
@@ -647,24 +646,72 @@ function analyzeChainWasm() {
 
     const needPreapo = !!state.visibleCurves?.preEqChain;
     const wantPaths = !!(state.visibleCurves?.brirPaths && brirLive);
-    const out = (key, len) => {
-      const ptr = allocBytes(len * 8);
-      outPtrs[key] = ptr;
-      return ptr;
+    const al = (b) => (Math.max(8, b) + 7) & ~7;
+    const freqPtr = ashFreqPtr(ex, freqGrid);
+    const needBytes =
+      (presetBytes ? al(presetBytes.byteLength) : 0) +
+      (apoBytes ? al(apoBytes.byteLength) : 0) +
+      (brirLive ? al(12 * n * 8) : 0) +
+      (surroundMode === 2 ? al(2 * n * 8) : 0) +
+      al(iemL.length * 8) * 2 +
+      al(iemR.length * 8) * 2 +
+      (targetN ? al(targetN * 8) * 2 : 0) +
+      al(n * 8) * (9 + (needPreapo ? 1 : 0) + (wantPaths ? 4 : 0)) +
+      al(64) + 64;
+    _ashReserve(ex, needBytes);
+
+    const putBytes = (b) => {
+      if (!b) return 0;
+      const p = _ashBump(b.byteLength);
+      if (b.byteLength) new Uint8Array(ex.memory.buffer, p, b.byteLength).set(b);
+      return p;
     };
+    const putF64 = (arr, len) => {
+      const p = _ashBump(len * 8);
+      if (len) new Float64Array(ex.memory.buffer, p, len).set(len === arr.length ? arr : arr.subarray(0, len));
+      return p;
+    };
+    const presetPtr = putBytes(presetBytes);
+    const apoPtr = putBytes(apoBytes);
+    let spPtr = 0;
+    if (brirLive) {
+      spPtr = _ashBump(12 * n * 8);
+      const dst = new Float64Array(ex.memory.buffer, spPtr, 12 * n);
+      for (let i = 0; i < 12; i++) dst.set(order[i].subarray(0, n), i * n);
+    }
+    let surroundPtr = 0;
+    if (surroundMode === 2) {
+      surroundPtr = _ashBump(2 * n * 8);
+      const dst = new Float64Array(ex.memory.buffer, surroundPtr, 2 * n);
+      dst.set(surroundAgg.magSqL.subarray(0, n), 0);
+      dst.set(surroundAgg.magSqR.subarray(0, n), n);
+    }
+    let targetFPtr = 0, targetDPtr = 0;
+    if (targetN) {
+      const tf = _ashGrowF64("tf", targetN), td = _ashGrowF64("td", targetN);
+      for (let i = 0; i < targetN; i++) { tf[i] = spec.points[i].f; td[i] = spec.points[i].db; }
+      targetFPtr = putF64(tf, targetN);
+      targetDPtr = putF64(td, targetN);
+    }
+    const iemLf = _ashGrowF64("iemLf", iemL.length), iemLd = _ashGrowF64("iemLd", iemL.length);
+    for (let i = 0; i < iemL.length; i++) { iemLf[i] = iemL[i].f; iemLd[i] = iemL[i].db; }
+    const iemRf = _ashGrowF64("iemRf", iemR.length), iemRd = _ashGrowF64("iemRd", iemR.length);
+    for (let i = 0; i < iemR.length; i++) { iemRf[i] = iemR[i].f; iemRd[i] = iemR[i].db; }
+
     const outPtrs = {};
-    const read = (key, len) => Float64Array.from(new Float64Array(ex.memory.buffer, outPtrs[key], len));
+    const out = (key, len) => { const ptr = _ashBump(len * 8); outPtrs[key] = ptr; return ptr; };
+    const read = (key, len) => new Float64Array(new Float64Array(ex.memory.buffer, outPtrs[key], len));
     const rc = ex.analyze_chain(
-      ashFreqPtr(ex, freqGrid), n,
-      allocF64(Float64Array.from(iemL, (p) => p.f)), allocF64(Float64Array.from(iemL, (p) => p.db)), iemL.length,
-      allocF64(Float64Array.from(iemR, (p) => p.f)), allocF64(Float64Array.from(iemR, (p) => p.db)), iemR.length,
+      freqPtr, n,
+      putF64(iemLf, iemL.length), putF64(iemLd, iemL.length), iemL.length,
+      putF64(iemRf, iemR.length), putF64(iemRd, iemR.length), iemR.length,
       state.sampleRate || 48000,
       Number(state.smoothOctaves) || 0,
       state.smoothDomain === "power" ? 1 : 0,
       state.anchorMode === "linked" ? 1 : state.anchorMode === "independent" ? 2 : 0,
       Number(state.offsetTrimDb) || 0,
-      presetJson.ptr, presetJson.len,
-      apoJson.ptr, apoJson.len,
+      presetPtr, presetBytes ? presetBytes.byteLength : 0,
+      apoPtr, apoBytes ? apoBytes.byteLength : 0,
       brirLive ? 1 : 0,
       state.brirSumMode === "ipsi" ? 1 : state.brirSumMode === "coherent" ? 2 : 0,
       state.brirNorm1k ? 1 : 0,
@@ -682,9 +729,9 @@ function analyzeChainWasm() {
       surroundMode, surroundPtr, surroundNormSq
     );
     if (rc !== 1) return null;
-    const metaArr = read("meta", 8);
-    const pathsFlat = wantPaths ? read("paths", 4 * n) : null;
-    const slicePath = (i) => pathsFlat ? pathsFlat.slice(i * n, (i + 1) * n) : null;
+    const metaArr = new Float64Array(ex.memory.buffer, outPtrs.meta, 8);
+    const pathsView = wantPaths ? new Float64Array(ex.memory.buffer, outPtrs.paths, 4 * n) : null;
+    const slicePath = (i) => pathsView ? pathsView.slice(i * n, (i + 1) * n) : null;
     return {
       computed: {
         baseL: read("baseL", n),
@@ -719,16 +766,13 @@ function analyzeChainWasm() {
         balanceVal: metaArr[5],
         targetRmseDb: metaArr[0],
         targetMatchPct: metaArr[1],
+        hasSurroundAgg: !!surroundAgg,
         netDspL: read("rawNetL", n),
         netDspR: read("rawNetR", n),
       },
     };
   } catch (_) {
     return null;
-  } finally {
-    for (let i = allocs.length - 1; i >= 0; i--) {
-      try { ex.free_bytes(allocs[i][0], allocs[i][1]); } catch (_) {}
-    }
   }
 }
 // PEQ island bridge (ui-core peq_island.rs/peq_handlers.rs): the only
@@ -1018,27 +1062,58 @@ function appWedgeRetryWaitMs(attempt, sinceChangeMs, canRecreate) {
 // convention as above: null means core unavailable -> caller defaults
 // or aborts (JS mirrors deleted). SAB/MSTP transports are feature-detected in
 // js/live-routing.js; there is no silent fallback in the audio path.
+const _appEnc = new TextEncoder();
+const _appDec = new TextDecoder();
+let _appBuf = { ex: null, outPtr: 0, outCap: 0, inFree: [] };
+function _appSyncEx(ex) {
+  if (_appBuf.ex !== ex) _appBuf = { ex, outPtr: 0, outCap: 0, inFree: [] };
+}
 function appEncStr(s) {
   const ex = appCoreEx();
-  const data = new TextEncoder().encode(String(s ?? ""));
-  const ptr = ex.alloc_bytes(Math.max(8, data.byteLength));
-  new Uint8Array(ex.memory.buffer, ptr, data.byteLength).set(data);
-  return { ptr, len: data.byteLength };
+  _appSyncEx(ex);
+  const str = String(s ?? "");
+  const maxBytes = Math.max(8, str.length * 3);
+  let slot = _appBuf.inFree.pop();
+  if (!slot || slot.cap < maxBytes) {
+    if (slot) { try { ex.free_bytes(slot.ptr, slot.cap); } catch (_) {} }
+    const cap = Math.max(maxBytes, 1024);
+    slot = { ptr: ex.alloc_bytes(cap), cap, len: 0 };
+  }
+  const res = _appEnc.encodeInto(str, new Uint8Array(ex.memory.buffer, slot.ptr, slot.cap));
+  slot.len = res.written;
+  return slot;
 }
 function appFreeEnc(e) {
-  try { appCoreEx()?.free_bytes(e.ptr, Math.max(8, e.len)); } catch (_) {}
+  if (!e || !e.cap) return;
+  const ex = appCoreEx();
+  if (ex && _appBuf.ex === ex && _appBuf.inFree.length < 8) {
+    _appBuf.inFree.push(e);
+  } else {
+    try { ex?.free_bytes(e.ptr, e.cap); } catch (_) {}
+  }
 }
 function appCallText(fn, args) {
   const ex = appCoreEx();
   if (!ex || typeof fn !== "function") return null;
+  _appSyncEx(ex);
   try {
-    const need = fn(...args, 0, 0);
-    if (!(need > 0)) return null;
-    const op = ex.alloc_bytes(need);
-    try {
-      const got = fn(...args, op, need);
-      return new TextDecoder().decode(new Uint8Array(ex.memory.buffer, op, got).slice());
-    } finally { try { ex.free_bytes(op, need); } catch (_) {} }
+    if (_appBuf.outCap < 65536) {
+      if (_appBuf.outPtr) { try { ex.free_bytes(_appBuf.outPtr, _appBuf.outCap); } catch (_) {} }
+      _appBuf.outCap = 65536;
+      _appBuf.outPtr = ex.alloc_bytes(_appBuf.outCap);
+    }
+    let got = fn(...args, _appBuf.outPtr, _appBuf.outCap);
+    if (got < 0) return null;
+    if (got === 0) return "";
+    if (got > _appBuf.outCap) {
+      const need = Math.max(got, _appBuf.outCap << 1);
+      try { ex.free_bytes(_appBuf.outPtr, _appBuf.outCap); } catch (_) {}
+      _appBuf.outCap = need;
+      _appBuf.outPtr = ex.alloc_bytes(need);
+      got = fn(...args, _appBuf.outPtr, _appBuf.outCap);
+      if (got < 0 || got > _appBuf.outCap) return null;
+    }
+    return _appDec.decode(new Uint8Array(ex.memory.buffer, _appBuf.outPtr, got));
   } catch (_) { return null; }
 }
 function appLiveSavedIdentity(prefs, kind) {
@@ -1205,6 +1280,36 @@ function appPresetExport(presetObj, timestampMs) {
   try { return appCallJsonText(ex.preset_export_json, [e.ptr, e.len, timestampMs]); }
   catch (_) { return null; } finally { appFreeEnc(e); }
 }
+// R2 parsers (app-core parsers module): IEM text, APO text, PEQ normalize,
+// preset-load transform (oracle-gated in tests/r2-oracle.mjs).
+function appParseIem(rawText, channelCode) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.parse_iem_json !== "function") throw new Error("app-core unavailable (parse_iem_json)");
+  const e = appEncStr(rawText ?? "");
+  try { return appCallJsonText(ex.parse_iem_json, [e.ptr, e.len, channelCode]); }
+  finally { appFreeEnc(e); }
+}
+function appParseApo(rawText) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.parse_apo_json !== "function") throw new Error("app-core unavailable (parse_apo_json)");
+  const e = appEncStr(rawText ?? "");
+  try { return appCallJsonText(ex.parse_apo_json, [e.ptr, e.len]); }
+  finally { appFreeEnc(e); }
+}
+function appNormalizePeq(stage) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.normalize_peq_json !== "function") throw new Error("app-core unavailable (normalize_peq_json)");
+  const e = appEncStr(JSON.stringify(stage ?? {}));
+  try { return appCallJsonText(ex.normalize_peq_json, [e.ptr, e.len]); }
+  finally { appFreeEnc(e); }
+}
+function appPresetLoad(presetObj) {
+  const ex = appCoreEx();
+  if (!ex || typeof ex.preset_load_json !== "function") throw new Error("app-core unavailable (preset_load_json)");
+  const e = appEncStr(JSON.stringify(presetObj ?? null));
+  try { return appCallJsonText(ex.preset_load_json, [e.ptr, e.len]); }
+  finally { appFreeEnc(e); }
+}
 function appApoExport(presetObj, overlayObj) {
   const ex = appCoreEx();
   if (!ex || typeof ex.apo_export_text !== "function") return null;
@@ -1234,6 +1339,32 @@ function appCsvExport() {
 }
 // R1 rkyv catalog assets (app-core assets module): built-in ASH spaces /
 // datasets as JSON. Replaces the generated js/ash-catalog.js payload.
+let _appCatalogLoaded = false;
+let _appCatalogPromise = null;
+async function appLoadCatalog() {
+  if (_appCatalogLoaded) return true;
+  const ex = appCoreEx();
+  if (!ex || typeof ex.load_catalog !== "function") return false;
+  if (!_appCatalogPromise) {
+    _appCatalogPromise = (async () => {
+      const qs = (typeof ASH_WORKER_SCRIPT_VERSION !== "undefined" && ASH_WORKER_SCRIPT_VERSION) ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
+      const url = new URL(`vendor/app-core/catalog.rkyv${qs}`, document.baseURI).href;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`Failed to fetch catalog.rkyv (HTTP ${resp.status})`);
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      const ptr = ex.alloc_bytes(Math.max(8, bytes.byteLength));
+      try {
+        new Uint8Array(ex.memory.buffer, ptr, bytes.byteLength).set(bytes);
+        if (!ex.load_catalog(ptr, bytes.byteLength)) throw new Error("Invalid catalog.rkyv archive");
+      } finally {
+        try { ex.free_bytes(ptr, Math.max(8, bytes.byteLength)); } catch (_) {}
+      }
+      _appCatalogLoaded = true;
+      return true;
+    })().catch((err) => { _appCatalogPromise = null; throw err; });
+  }
+  return _appCatalogPromise;
+}
 function appCatalogSpaces() {
   const ex = appCoreEx();
   if (!ex || typeof ex.catalog_spaces_json !== "function") return null;
@@ -1542,14 +1673,31 @@ async function parseNpyMainWasm(arrayBuffer) {
 async function parseNpyArrayBuffer(arrayBuffer) {
   return parseNpyMainWasm(arrayBuffer);
 }
-// SOFA decode on the main instance (ash-core sofa_info/sofa_decode_*,
-// hdf5-pure; replaces the h5wasm CDN parser in js/ash-toolset.js).
-// Returns raw datasets + SourcePosition Type/Units; normalization stays
-// in ash-toolset.js (sofaNormaliseSourcePositionsAsh).
+// Lazy SOFA (HDF5) reader: vendor/sofa/sofa.wasm (split out of ash-core so
+// hdf5-pure never ships in the boot binary). Compiled once, instantiated fresh
+// per parse so linear memory from large personal SOFAs is freed immediately.
+let _sofaModPromise = null;
+function loadSofaWasmModule() {
+  if (!_sofaModPromise) {
+    _sofaModPromise = (async () => {
+      const qs = (typeof ASH_WORKER_SCRIPT_VERSION !== "undefined" && ASH_WORKER_SCRIPT_VERSION) ? `?v=${ASH_WORKER_SCRIPT_VERSION}` : "";
+      const url = new URL(`vendor/sofa/sofa.wasm${qs}`, document.baseURI).href;
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`Failed to fetch vendor/sofa/sofa.wasm (HTTP ${resp.status})`);
+      if (WebAssembly.compileStreaming) {
+        try { return await WebAssembly.compileStreaming(resp.clone()); } catch (_) {}
+      }
+      return await WebAssembly.compile(await resp.arrayBuffer());
+    })().catch((err) => { _sofaModPromise = null; throw err; });
+  }
+  return _sofaModPromise;
+}
 async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
-  const ex = await ashDecodeCore(arrayBuffer.byteLength);
+  const mod = await loadSofaWasmModule();
+  const inst = await WebAssembly.instantiate(mod, {});
+  const ex = inst.exports;
   if (!ex || typeof ex.sofa_info !== "function" || typeof ex.sofa_decode_f32 !== "function") {
-    throw new Error("ash-core unavailable for SOFA decode");
+    throw new Error("sofa.wasm unavailable for SOFA decode");
   }
   const bytes = new Uint8Array(arrayBuffer);
   let inPtr = 0, metaPtr = 0, strsPtr = 0, outPtr = 0, outBytes = 0;
@@ -1570,8 +1718,7 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
     const delayShape = Array.from({ length: delayNDims }, (_, i) => meta[7 + i] | 0);
     const hasPos = meta[12] !== 0, hasDelay = meta[13] !== 0;
     const strsUsed = Math.min(128, meta[11] | 0);
-    const strs = new TextDecoder("utf-8", { fatal: false })
-      .decode(new Uint8Array(ex.memory.buffer, strsPtr, strsUsed).slice()).split("\0");
+    const strs = _appDec.decode(new Uint8Array(ex.memory.buffer, strsPtr, strsUsed)).split("\0");
     const posType = (strs[0] || "").toLowerCase();
     const posUnits = (strs[1] || "").toLowerCase();
 
@@ -1581,7 +1728,7 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
     if (!ex.sofa_decode_f32(inPtr, bytes.byteLength, 0, outPtr, irElems)) {
       throw new Error("Failed to read Data.IR dataset from SOFA file.");
     }
-    const irFlat = Float32Array.from(new Float32Array(ex.memory.buffer, outPtr, irElems));
+    const irFlat = new Float32Array(ex.memory.buffer, outPtr, irElems).slice();
 
     let sourcePositions = null;
     if (hasPos && posElems > 0) {
@@ -1591,7 +1738,7 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
       if (!ex.sofa_decode_f64(inPtr, bytes.byteLength, 1, outPtr, posElems)) {
         throw new Error("Failed to read SourcePosition dataset from SOFA file.");
       }
-      sourcePositions = Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, posElems));
+      sourcePositions = new Float64Array(ex.memory.buffer, outPtr, posElems).slice();
     }
     let delays = null;
     if (hasDelay && delayElems > 0) {
@@ -1601,7 +1748,7 @@ async function parseSofaMainWasm(arrayBuffer, fileName = "file.sofa") {
       if (!ex.sofa_decode_f64(inPtr, bytes.byteLength, 2, outPtr, delayElems)) {
         throw new Error("Failed to read Data.Delay dataset from SOFA file.");
       }
-      delays = Float64Array.from(new Float64Array(ex.memory.buffer, outPtr, delayElems));
+      delays = new Float64Array(ex.memory.buffer, outPtr, delayElems).slice();
     }
     return {
       name: fileName, fs, nMeasurements: M, nReceivers: R, irLen: N, irFlat,

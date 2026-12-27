@@ -373,6 +373,7 @@
 
     async function refreshAshCuratedCatalog() {
       try { if (typeof initAppCore === "function") await initAppCore(); } catch (_) {}
+      try { if (typeof appLoadCatalog === "function") await appLoadCatalog(); } catch (_) {}
       if (typeof appCatalogSpaces !== "function") return;
       const spaces = appCatalogSpaces();
       if (Array.isArray(spaces) && spaces.length) ASH_CURATED_SPACES = spaces;

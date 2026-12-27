@@ -41,7 +41,7 @@ let spatial = (function(exports) {
             __wbg___wbindgen_string_get_79aced79d7fa0b56: function(arg0, arg1) {
                 const obj = arg1;
                 const ret = typeof(obj) === 'string' ? obj : undefined;
-                var ptr1 = isLikeNone(ret) ? 0 : passStringToWasm0(ret, wasm.__wbindgen_export, wasm.__wbindgen_export2);
+                var ptr1 = isLikeNone(ret) ? 0 : passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
                 var len1 = WASM_VECTOR_LEN;
                 getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
                 getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
@@ -283,18 +283,18 @@ let spatial = (function(exports) {
                 return ret;
             },
             __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 24, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_766);
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 25, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+                const ret = makeMutClosure(arg0, arg1, wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___wasm_bindgen_1a47a3036ef2cc24___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_1a47a3036ef2cc24___JsError___true_);
                 return ret;
             },
             __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 3, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_112);
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 4, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+                const ret = makeMutClosure(arg0, arg1, wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___web_sys_52387cc18d9aa949___features__gen_MessageEvent__MessageEvent______true_);
                 return ret;
             },
             __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 1, ret: F64, inner_ret: Some(F64) }, mutable: false }) -> Externref`.
-                const ret = makeClosure(arg0, arg1, __wasm_bindgen_func_elem_110);
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 5, ret: F64, inner_ret: Some(F64) }, mutable: false }) -> Externref`.
+                const ret = makeClosure(arg0, arg1, wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___f64__true_);
                 return ret;
             },
             __wbindgen_generic_0000000000000004: function(arg0) {
@@ -327,38 +327,31 @@ let spatial = (function(exports) {
         };
     }
 
-    function __wasm_bindgen_func_elem_110(arg0, arg1) {
-        const ret = wasm.__wasm_bindgen_func_elem_110(arg0, arg1);
+    function wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___f64__true_(arg0, arg1) {
+        const ret = wasm.wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___f64__true_(arg0, arg1);
         return ret;
     }
 
-    function __wasm_bindgen_func_elem_112(arg0, arg1, arg2) {
-        wasm.__wasm_bindgen_func_elem_112(arg0, arg1, arg2);
+    function wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___web_sys_52387cc18d9aa949___features__gen_MessageEvent__MessageEvent______true_(arg0, arg1, arg2) {
+        wasm.wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___web_sys_52387cc18d9aa949___features__gen_MessageEvent__MessageEvent______true_(arg0, arg1, arg2);
     }
 
-    function __wasm_bindgen_func_elem_766(arg0, arg1, arg2) {
-        try {
-            const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            wasm.__wasm_bindgen_func_elem_766(retptr, arg0, arg1, arg2);
-            var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
-            var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
-            if (r1) {
-                throw takeFromExternrefTable0(r0);
-            }
-        } finally {
-            wasm.__wbindgen_add_to_stack_pointer(16);
+    function wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___wasm_bindgen_1a47a3036ef2cc24___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_1a47a3036ef2cc24___JsError___true_(arg0, arg1, arg2) {
+        const ret = wasm.wasm_bindgen_1a47a3036ef2cc24___convert__closures_____invoke___wasm_bindgen_1a47a3036ef2cc24___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_1a47a3036ef2cc24___JsError___true_(arg0, arg1, arg2);
+        if (ret[1]) {
+            throw takeFromExternrefTable0(ret[0]);
         }
     }
 
     function addToExternrefTable0(obj) {
-        const idx = wasm.__wbindgen_export5();
+        const idx = wasm.__externref_table_alloc();
         wasm.__wbindgen_externrefs.set(idx, obj);
         return idx;
     }
 
     const CLOSURE_DTORS = (typeof FinalizationRegistry === 'undefined')
         ? { register: () => {}, unregister: () => {} }
-        : new FinalizationRegistry(state => wasm.__wbindgen_export6(state.a, state.b));
+        : new FinalizationRegistry(state => wasm.__wbindgen_destroy_closure(state.a, state.b));
 
     function getArrayF32FromWasm0(ptr, len) {
         ptr = ptr >>> 0;
@@ -433,7 +426,7 @@ let spatial = (function(exports) {
             return f.apply(this, args);
         } catch (e) {
             const idx = addToExternrefTable0(e);
-            wasm.__wbindgen_export4(idx);
+            wasm.__wbindgen_exn_store(idx);
             return null;
         }
     }
@@ -458,7 +451,7 @@ let spatial = (function(exports) {
         };
         real._wbg_cb_unref = () => {
             if (--state.cnt === 0) {
-                wasm.__wbindgen_export6(state.a, state.b);
+                wasm.__wbindgen_destroy_closure(state.a, state.b);
                 state.a = 0;
                 CLOSURE_DTORS.unregister(state);
             }
@@ -486,7 +479,7 @@ let spatial = (function(exports) {
         };
         real._wbg_cb_unref = () => {
             if (--state.cnt === 0) {
-                wasm.__wbindgen_export6(state.a, state.b);
+                wasm.__wbindgen_destroy_closure(state.a, state.b);
                 state.a = 0;
                 CLOSURE_DTORS.unregister(state);
             }
@@ -534,7 +527,7 @@ let spatial = (function(exports) {
 
     function takeFromExternrefTable0(idx) {
         const value = wasm.__wbindgen_externrefs.get(idx);
-        wasm.__wbindgen_export7(idx);
+        wasm.__externref_table_dealloc(idx);
         return value;
     }
 

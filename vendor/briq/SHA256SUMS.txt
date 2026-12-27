@@ -1,1 +1,1 @@
-e718009acae640d6c65445000f65c35bc7ae6ecc24a1c267c9e5bfcbdba205eb  briq-simd.wasm
+67319c4248f9f0277d07add9bf7f54c04aecc15e5441abb29bf1866a3e56bf86  briq-simd.wasm

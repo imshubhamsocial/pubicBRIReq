@@ -52,8 +52,11 @@
       }
     }
 
+    let _legendToggles = null;
     function syncGraphLegend() {
-      for (const btn of document.querySelectorAll(".legend-toggle")) {
+      if (!_legendToggles || !_legendToggles.length) _legendToggles = document.querySelectorAll(".legend-toggle");
+      for (let i = 0; i < _legendToggles.length; i++) {
+        const btn = _legendToggles[i];
         btn.classList.toggle("hidden", !isCurveAvailable(btn.dataset.curve));
       }
     }
@@ -84,8 +87,11 @@
         (!state.preset || state.preset.pipeline.every((s) => !s.enabled || s.name === "Section"));
 
       document.getElementById("emptyCanvasHint").classList.toggle("hidden", !isChainEmpty);
-      const surroundAggOn = state.upmix71?.enabled && typeof computeUpmix71AggregateSpectra === "function"
-        && (() => { try { return !!computeUpmix71AggregateSpectra(); } catch (_) { return false; } })();
+      const surroundAggOn = state.upmix71?.enabled
+        && (meta.hasSurroundAgg !== undefined
+          ? meta.hasSurroundAgg
+          : (typeof computeUpmix71AggregateSpectra === "function"
+            && (() => { try { return !!computeUpmix71AggregateSpectra(); } catch (_) { return false; } })()));
       document.getElementById("complianceBadge").textContent = (isChainEmpty
         ? `Target RMSE: ${targetRmseDb.toFixed(2)} dB (flat)`
         : `Target RMSE: ${targetRmseDb.toFixed(2)} dB (±1.5dB: ${targetMatchPct.toFixed(1)}%)`)

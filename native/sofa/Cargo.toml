@@ -1,0 +1,14 @@
+[package]
+name = "sofa"
+version = "1.0.0"
+edition = "2021"
+description = "Lazy SOFA (HDF5) reader WASM module split from ash-core so hdf5-pure never ships in the boot binary"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+hdf5-pure.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+talc.workspace = true
