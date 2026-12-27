@@ -119,6 +119,9 @@ pub fn undo_diff_label(prev: &Value, cur: &Value) -> String {
     if val_ne(jfield(pj, "upmix71"), jfield(cj, "upmix71")) {
         return "Virtual 7.1 change".to_string();
     }
+    if val_ne(jfield(pj, "spatial"), jfield(cj, "spatial")) {
+        return "Spatial player change".to_string();
+    }
     if val_ne(jfield(pj, "iemPointsL"), jfield(cj, "iemPointsL"))
         || val_ne(jfield(pj, "iemPointsR"), jfield(cj, "iemPointsR"))
     {

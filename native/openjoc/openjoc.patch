@@ -1,0 +1,2973 @@
+diff --git a/crates/openjoc-api/src/lib.rs b/crates/openjoc-api/src/lib.rs
+index 20d2acb..ac2e056 100644
+--- a/crates/openjoc-api/src/lib.rs
++++ b/crates/openjoc-api/src/lib.rs
+@@ -26,7 +26,7 @@ use openjoc_emdf::{
+ };
+ use openjoc_joc::{ParsedJocProof, ReconstructionBasis, ReconstructionOutputTimeline};
+ use openjoc_oamd::{
+-    OAMD_PAYLOAD_ID, OamdDecoderConfig, OamdElement, OamdError, OamdParseProfile, OamdPayload,
++    OAMD_PAYLOAD_ID, OamdElement, OamdError, OamdParseProfile, OamdPayload,
+     ParsedOamdProof,
+ };
+ #[cfg(test)]
+@@ -48,7 +48,7 @@ use openjoc_sofa::{
+     parse_simple_free_field_hrir, resample_loaded_hrir_bank, resolve_hrir, resolve_hrir_f32,
+ };
+ 
+-pub use openjoc_oamd::{Position3, ReferenceScreen};
++pub use openjoc_oamd::{OamdDecoderConfig, Position3, ReferenceScreen};
+ pub use openjoc_sofa::{BuiltinHrtf, SofaLoadLimits};
+ use sha2::{Digest, Sha256};
+ use std::{collections::VecDeque, fmt, fmt::Write as _, time::Duration};
+@@ -705,6 +705,8 @@ pub struct OpenJocObjectPosition {
+     pub z: f64,
+     /// `false` when the object is inactive or its gain is negative infinity.
+     pub active: bool,
++    /// Metadata gain, `None` for negative infinity.
++    pub gain_db: Option<f64>,
+ }
+ 
+ /// Opt-in timing for one successful AU push through the headless session.
+@@ -930,15 +932,21 @@ impl OpenJocSession {
+ 
+ fn new_payload_decoder(
+     config: &OpenJocConfig,
+-    reference_screen: Option<ReferenceScreen>,
++    speaker: &SpeakerRenderer,
+ ) -> PayloadDecoder {
+-    PayloadDecoder::streaming_with_oamd_profile(
++    let reference_screen = speaker.reference_screen;
++    let mut decoder = PayloadDecoder::streaming_with_oamd_profile(
+         PayloadDecoderConfig {
+             reference_screen,
+             oamd: config.oamd,
+         },
+         OamdParseProfile::EtsiStrict,
+-    )
++    );
++    // Only the Flat7 point presentation reads those rows.
++    if speaker.flat7_plan.is_none() {
++        decoder.skip_quadrature();
++    }
++    decoder
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/openjoc-api/src/session.rs b/crates/openjoc-api/src/session.rs
+index c8e1726..4daff39 100644
+--- a/crates/openjoc-api/src/session.rs
++++ b/crates/openjoc-api/src/session.rs
+@@ -10,7 +10,7 @@ use super::{
+     ParsedOamdProof, PreparedBinauralUpdate, RenderMode, RenderedBlock, SofaLoadLimits,
+     SpeakerRenderer, StreamType, ValidationProfile, VecDeque,
+     classify_binding_codec_profile_for_frame, clock_now_ms, dither_values, elapsed_since_ms,
+-    extract_joc_access_unit_for_profile, group_access_units, index_syncframes, joc_profile_name,
++    group_access_units, index_syncframes, joc_profile_name,
+     new_payload_decoder, parse_bsi, parse_joc_access_unit, sha256_hex, validate_complexity_index,
+     validate_joc_access_unit,
+ };
+@@ -238,7 +238,7 @@ impl OpenJocSession {
+         audio_decoder.enable_legacy_flat7_dither();
+         audio_decoder.set_dialnorm_mode(config.dialnorm);
+         Ok(Self {
+-            payload_decoder: new_payload_decoder(&config, reference_screen),
++            payload_decoder: new_payload_decoder(&config, &speaker),
+             audio_decoder,
+             speaker,
+             binaural,
+@@ -537,6 +537,7 @@ impl OpenJocSession {
+                 y: point.y,
+                 z: point.z,
+                 active: update.active && update.gain_db.is_some(),
++                gain_db: update.gain_db,
+             });
+         }
+     }
+@@ -748,7 +749,7 @@ impl OpenJocSession {
+             classify_binding_codec_profile_for_frame(&metadata, parsed_oamd, profile, oamd_profile);
+         #[cfg(not(target_arch = "wasm32"))]
+         let reconstruction_start = decode_timing::start(self.decode_timing.enabled);
+-        let frame = self
++        let mut frame = self
+             .payload_decoder
+             .decode_frame_with_parsed_payloads_to_frame(
+                 input,
+@@ -757,6 +758,8 @@ impl OpenJocSession {
+                 Some(joc_proof),
+                 Some(oamd_proof),
+             )?;
++        // Rendering reads only the synthesized rows; queued frames are cloned.
++        frame.decoded.reconstruction_qmf = Vec::new();
+         if self.object_positions_enabled {
+             self.record_object_positions(&frame);
+         }
+@@ -1004,7 +1007,7 @@ impl OpenJocSession {
+             }
+             let payload = std::mem::replace(
+                 &mut self.payload_decoder,
+-                new_payload_decoder(&self.config, self.speaker.reference_screen),
++                new_payload_decoder(&self.config, &self.speaker),
+             );
+             let (_, reconstruction_tail) = payload.finish_streaming_with_reconstruction_tail()?;
+             let rendered = self
+@@ -1097,7 +1100,7 @@ impl OpenJocSession {
+         }
+         self.audio_decoder.reset();
+         self.audio_decoder.set_dialnorm_mode(self.config.dialnorm);
+-        self.payload_decoder = new_payload_decoder(&self.config, self.speaker.reference_screen);
++        self.payload_decoder = new_payload_decoder(&self.config, &self.speaker);
+         self.object_positions.clear();
+         #[cfg(not(target_arch = "wasm32"))]
+         if self.decode_timing.enabled {
+@@ -1150,9 +1153,10 @@ impl OpenJocSession {
+         frames: &[openjoc_eac3::SyncframeIndexEntry],
+         unit: openjoc_eac3::AccessUnitIndex,
+     ) -> Result<SelectedMetadata, OpenJocError> {
++        let parsed = parse_joc_access_unit(stream, frames, unit)?
++            .ok_or_else(|| OpenJocError::InvalidPacket("JOC metadata is absent".to_owned()))?;
+         let try_profile = |profile| -> Result<SelectedMetadata, OpenJocError> {
+-            let metadata = extract_joc_access_unit_for_profile(stream, frames, unit, profile)?
+-                .ok_or_else(|| OpenJocError::InvalidPacket("JOC metadata is absent".to_owned()))?;
++            let metadata = validate_joc_access_unit(&parsed, profile)?;
+             let oamd_profile = match profile {
+                 JocValidationProfile::EtsiStrict => OamdParseProfile::EtsiStrict,
+                 JocValidationProfile::ObservedVendorCompat => {
+@@ -1184,9 +1188,6 @@ impl OpenJocSession {
+                 try_profile(JocValidationProfile::ObservedVendorCompat)
+             }
+             ValidationProfile::Auto => {
+-                let parsed = parse_joc_access_unit(stream, frames, unit)?.ok_or_else(|| {
+-                    OpenJocError::InvalidPacket("JOC metadata is absent".to_owned())
+-                })?;
+                 if let Ok(metadata) =
+                     validate_joc_access_unit(&parsed, JocValidationProfile::EtsiStrict)
+                 {
+diff --git a/crates/openjoc-api/src/speaker.rs b/crates/openjoc-api/src/speaker.rs
+index 671f967..94b38e6 100644
+--- a/crates/openjoc-api/src/speaker.rs
++++ b/crates/openjoc-api/src/speaker.rs
+@@ -6,6 +6,7 @@ use super::{
+     RenderedBlock, SemanticChannelLayout, SpeakerLayout, SpeakerRenderer, VecDeque,
+     add_stereo_base_downmix, base_coordinate, flat7_speaker,
+ };
++use openjoc_joc::DecodedJocFrame;
+ use openjoc_scene::{ProgrammeAnchor, SpeakerLabel};
+ 
+ #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+@@ -275,7 +276,7 @@ impl SpeakerRenderer {
+             false,
+         )?;
+         self.pending_frames.push_back(PendingRenderFrame {
+-            frame: frame.clone(),
++            frame: without_rows(frame),
+             object_binding,
+             dependent_channels_only,
+             channel_locations: base.channel_locations.clone(),
+@@ -437,7 +438,7 @@ impl SpeakerRenderer {
+             let mut aligned_payload = pending.frame;
+             aligned_payload.decoded.reconstruction_basis = aligned_frame.reconstruction_basis;
+             rendered.push(self.render_aligned_block(
+-                &aligned_payload,
++                aligned_payload,
+                 &aligned_base,
+                 pending.compatibility_pcm.as_ref(),
+                 aligned_frame.timeline.logical_start_sample,
+@@ -461,7 +462,7 @@ impl SpeakerRenderer {
+ 
+     fn render_aligned_block(
+         &mut self,
+-        frame: &DecodedPayloadFrame,
++        mut frame: DecodedPayloadFrame,
+         base: &DecodedAccessUnitPcm,
+         compatibility_pcm: Option<&DecodedAccessUnitPcm>,
+         logical_start_sample: u64,
+@@ -485,7 +486,7 @@ impl SpeakerRenderer {
+             });
+         }
+         let stereo = self.layout.is_stereo();
+-        let common_profile_stereo = self.uses_compatibility_stereo(frame);
++        let common_profile_stereo = self.uses_compatibility_stereo(&frame);
+         let calibrated_base = base.with_dialnorm_applied();
+         if frame.is_null_spliced_standard_bed() {
+             let samples = usize::try_from(frame.sample_range.len())
+@@ -497,7 +498,7 @@ impl SpeakerRenderer {
+                 self.fold_independent_lfe(&mut active, &calibrated_base, 0)?;
+             }
+             return self.finish_aligned_speaker_block(
+-                frame,
++                &frame,
+                 &calibrated_base,
+                 &active,
+                 samples,
+@@ -505,7 +506,7 @@ impl SpeakerRenderer {
+                 false,
+             );
+         }
+-        let mut calibrated_frame = frame.clone();
++        let calibrated_frame = &mut frame;
+         if dependent_channels_only {
+             // The fallback projects decoded channels, not unbound object events.
+             calibrated_frame.oamd.elements.retain(|element| {
+@@ -515,6 +516,7 @@ impl SpeakerRenderer {
+         for row in &mut calibrated_frame.decoded.reconstruction_basis.rows {
+             base.apply_dialnorm_to_samples(row);
+         }
++        let calibrated_frame = &frame;
+         let coordinate_count = base_coordinates
+             .len()
+             .checked_add(frame.decoded.reconstruction_basis.rows.len())
+@@ -529,7 +531,7 @@ impl SpeakerRenderer {
+             self.expected_coordinates = Some(coordinate_count);
+         }
+         let bridge_frame = self.frame_bridge.frame(
+-            &calibrated_frame,
++            calibrated_frame,
+             base_coordinates,
+             &calibrated_base.channels,
+             calibrated_base.lfe.as_deref(),
+@@ -544,14 +546,14 @@ impl SpeakerRenderer {
+             SpeakerPanning::Automatic => self
+                 .assembler
+                 .assemble_automatic_speaker_frame_with_reference_screen(
+-                    &calibrated_frame,
++                    calibrated_frame,
+                     base_coordinates,
+                     object_rows_bound,
+                     self.reference_screen,
+                 )?,
+             policy => (
+                 self.assembler.assemble_frame(
+-                    &calibrated_frame,
++                    calibrated_frame,
+                     base_coordinates,
+                     self.reference_screen,
+                 )?,
+@@ -667,7 +669,7 @@ impl SpeakerRenderer {
+                 .saturating_add(elapsed);
+         }
+         self.finish_aligned_speaker_block(
+-            frame,
++            calibrated_frame,
+             &calibrated_base,
+             &active,
+             sample_count,
+@@ -846,3 +848,23 @@ impl SpeakerRenderer {
+         self.render_decoded_objects = false;
+     }
+ }
++
++/// A queued frame. The timeline returns its rows, delayed, so none are kept.
++fn without_rows(frame: &DecodedPayloadFrame) -> DecodedPayloadFrame {
++    DecodedPayloadFrame {
++        frame_index: frame.frame_index,
++        sample_rate: frame.sample_rate,
++        sample_range: frame.sample_range,
++        joc: frame.joc.clone(),
++        oamd: frame.oamd.clone(),
++        decoded: DecodedJocFrame {
++            stages: Vec::new(),
++            state_reset: frame.decoded.state_reset,
++            reconstruction_qmf: Vec::new(),
++            reconstruction_basis: ReconstructionBasis::default(),
++            quadrature_basis: ReconstructionBasis::default(),
++        },
++        programme_layout: frame.programme_layout.clone(),
++        decoded_joc_binding: frame.decoded_joc_binding.clone(),
++    }
++}
+diff --git a/crates/openjoc-eac3/Cargo.toml b/crates/openjoc-eac3/Cargo.toml
+index e22f362..1d6447f 100644
+--- a/crates/openjoc-eac3/Cargo.toml
++++ b/crates/openjoc-eac3/Cargo.toml
+@@ -13,6 +13,7 @@ allocation-profile = []
+ [dependencies]
+ openjoc-bitio = { version = "0.22.1", path = "../openjoc-bitio" }
+ openjoc-emdf = { version = "0.22.1", path = "../openjoc-emdf" }
++openjoc-qmf = { version = "0.22.1", path = "../openjoc-qmf" }
+ serde = { version = "1", features = ["derive"] }
+ 
+ [dev-dependencies]
+diff --git a/crates/openjoc-eac3/src/audio_block.rs b/crates/openjoc-eac3/src/audio_block.rs
+index cacd281..c6a6caa 100644
+--- a/crates/openjoc-eac3/src/audio_block.rs
++++ b/crates/openjoc-eac3/src/audio_block.rs
+@@ -516,7 +516,7 @@ pub fn reconstruct_enhanced_coupling(
+     let end_mantissa = ENHANCED_COUPLING_SUBBAND_MANTISSA[end];
+     let expected_mantissas = end_mantissa
+         .checked_sub(begin_mantissa)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     if coupling_mantissas.len() != expected_mantissas {
+         return Err(Eac3Error::MantissaExponentLengthMismatch {
+             baps: expected_mantissas,
+@@ -550,7 +550,7 @@ pub fn reconstruct_enhanced_coupling(
+             channel_gains.push(None);
+             continue;
+         }
+-        let amplitudes = amplitudes.as_ref().ok_or(Eac3Error::FrameSizeOverflow)?;
++        let amplitudes = amplitudes.as_ref().ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         if amplitudes.len() != expected_band_count {
+             return Err(Eac3Error::FrameSizeOverflow);
+         }
+@@ -569,7 +569,7 @@ pub fn reconstruct_enhanced_coupling(
+         }
+         let gains = channel_gains[channel]
+             .as_ref()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let mut reconstructed = Vec::with_capacity(expected_mantissas);
+         let mut band = None;
+         for sbnd in begin..end {
+@@ -577,10 +577,10 @@ pub fn reconstruct_enhanced_coupling(
+                 let next = band.map_or(0, |value| value + 1);
+                 band = Some(next);
+             }
+-            let band = band.ok_or(Eac3Error::FrameSizeOverflow)?;
++            let band = band.ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let start = ENHANCED_COUPLING_SUBBAND_MANTISSA[sbnd] - begin_mantissa;
+             let stop = ENHANCED_COUPLING_SUBBAND_MANTISSA[sbnd + 1] - begin_mantissa;
+-            let gain = *gains.get(band).ok_or(Eac3Error::FrameSizeOverflow)?;
++            let gain = *gains.get(band).ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             reconstructed.extend(
+                 coupling_mantissas[start..stop]
+                     .iter()
+@@ -631,16 +631,16 @@ pub fn reconstruct_standard_coupling(
+         .checked_add(
+             usize::from(coupling.begin_frequency_code)
+                 .checked_mul(12)
+-                .ok_or(Eac3Error::FrameSizeOverflow)?,
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+         )
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let end_mantissa = begin_mantissa
+         .checked_add(
+             subbands
+                 .checked_mul(12)
+-                .ok_or(Eac3Error::FrameSizeOverflow)?,
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+         )
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     if end_mantissa > 253 {
+         return Err(Eac3Error::InvalidCouplingRange {
+             begin: i16::try_from(begin_mantissa).unwrap_or(i16::MAX),
+@@ -649,7 +649,7 @@ pub fn reconstruct_standard_coupling(
+     }
+     let expected_mantissas = end_mantissa
+         .checked_sub(begin_mantissa)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     if coupling_mantissas.len() != expected_mantissas {
+         return Err(Eac3Error::MantissaExponentLengthMismatch {
+             baps: expected_mantissas,
+@@ -689,7 +689,7 @@ pub fn reconstruct_standard_coupling(
+         }
+         let coordinate = coupling.coordinates[channel]
+             .as_ref()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         if coordinate.bands.len() != usize::from(coupling.band_count) {
+             return Err(Eac3Error::InvalidCouplingCoordinateDimensions {
+                 expected: usize::from(coupling.band_count),
+@@ -730,7 +730,7 @@ pub fn reconstruct_standard_coupling(
+         if !structure[subband] {
+             band = Some(band.map_or(0, |value| value + 1));
+         }
+-        let band = band.ok_or(Eac3Error::FrameSizeOverflow)?;
++        let band = band.ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let start = subband * 12;
+         let stop = start + 12;
+         for channel in 0..output.len() {
+@@ -741,7 +741,7 @@ pub fn reconstruct_standard_coupling(
+                 .as_ref()
+                 .and_then(|values| values.get(band))
+                 .copied()
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let phase = channel == 1 && coupling.phase_flags.get(band).copied().unwrap_or(false);
+             for bin in start..stop {
+                 let value = coupling_mantissas[bin] * coordinate * 8.0;
+@@ -781,8 +781,8 @@ fn enhanced_coupling_amplitude(code: u8) -> Result<f64, Eac3Error> {
+         return Ok(0.0);
+     }
+     let index = usize::from(code);
+-    let mantissa = *MANTISSA.get(index).ok_or(Eac3Error::FrameSizeOverflow)?;
+-    let exponent = *EXPONENT.get(index).ok_or(Eac3Error::FrameSizeOverflow)?;
++    let mantissa = *MANTISSA.get(index).ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
++    let exponent = *EXPONENT.get(index).ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     Ok(f64::from(mantissa) / 32.0 / 2_f64.powi(i32::from(exponent)))
+ }
+ 
+@@ -870,7 +870,7 @@ fn consume_conventional_mantissas(
+         }
+         let bit_offset_bits = frame_bits
+             .checked_sub(bits.bits_remaining())
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let code = match grouping.next_code(bits, bap) {
+             Ok(code) => code,
+             Err(
+@@ -879,7 +879,7 @@ fn consume_conventional_mantissas(
+             ) => {
+                 *malformed_mantissa_count = malformed_mantissa_count
+                     .checked_add(1)
+-                    .ok_or(Eac3Error::FrameSizeOverflow)?;
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+                 if first_mantissa_failure.is_none() {
+                     let (Eac3Error::InvalidMantissaCode {
+                         actual: raw_code, ..
+@@ -930,7 +930,7 @@ fn consume_audio_block_mantissas(
+     let fast_gain = state
+         .fast_gain_codes
+         .clone()
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let mut coupling_decoded = false;
+     let mut grouping = MantissaGroupingState::default();
+     for channel in 0..usize::from(frame.full_bandwidth_channels) {
+@@ -938,12 +938,12 @@ fn consume_audio_block_mantissas(
+             .channel_exponents
+             .get(channel)
+             .and_then(Option::as_ref)
+-            .ok_or(Eac3Error::FrameSizeOverflow)?
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?
+             .clone();
+         let fine = *snr
+             .channel_fine_codes
+             .get(channel)
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let delta = state
+             .delta_bit_allocation
+             .as_ref()
+@@ -951,12 +951,12 @@ fn consume_audio_block_mantissas(
+         let fast_gain_code = *fast_gain
+             .channels
+             .get(channel)
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         if frame
+             .channel_aht_in_use
+             .get(channel)
+             .copied()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?
+         {
+             let baps = high_efficiency_element_baps(
+                 state.channel_aht[channel].as_ref(),
+@@ -977,7 +977,7 @@ fn consume_audio_block_mantissas(
+                 state
+                     .channel_aht
+                     .get_mut(channel)
+-                    .ok_or(Eac3Error::FrameSizeOverflow)?,
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                 &baps,
+                 &information.decoded,
+                 block_index,
+@@ -1015,7 +1015,7 @@ fn consume_audio_block_mantissas(
+             let information = state
+                 .coupling_exponents
+                 .clone()
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let leaks = state
+                 .coupling_leak
+                 .map(|leak| (leak.fast_code, leak.slow_code));
+@@ -1023,7 +1023,7 @@ fn consume_audio_block_mantissas(
+                 .delta_bit_allocation
+                 .as_ref()
+                 .and_then(|value| value.coupling.as_ref());
+-            let fast_gain_code = fast_gain.coupling.ok_or(Eac3Error::FrameSizeOverflow)?;
++            let fast_gain_code = fast_gain.coupling.ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             if frame.coupling_aht_in_use {
+                 let baps = high_efficiency_element_baps(
+                     state.coupling_aht.as_ref(),
+@@ -1031,7 +1031,7 @@ fn consume_audio_block_mantissas(
+                     parameter_codes,
+                     fast_gain_code,
+                     snr.coarse_code,
+-                    snr.coupling_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?,
++                    snr.coupling_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                     fscod,
+                     delta,
+                     leaks,
+@@ -1050,7 +1050,7 @@ fn consume_audio_block_mantissas(
+                     parameter_codes,
+                     fast_gain_code,
+                     snr.coarse_code,
+-                    snr.coupling_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?,
++                    snr.coupling_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                     fscod,
+                     delta,
+                     leaks,
+@@ -1077,7 +1077,7 @@ fn consume_audio_block_mantissas(
+     }
+ 
+     if let Some(information) = state.lfe_exponents.clone() {
+-        let fast_gain_code = fast_gain.lfe.ok_or(Eac3Error::FrameSizeOverflow)?;
++        let fast_gain_code = fast_gain.lfe.ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         if frame.lfe_aht_in_use {
+             let baps = high_efficiency_element_baps(
+                 state.lfe_aht.as_ref(),
+@@ -1085,7 +1085,7 @@ fn consume_audio_block_mantissas(
+                 parameter_codes,
+                 fast_gain_code,
+                 snr.coarse_code,
+-                snr.lfe_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?,
++                snr.lfe_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                 fscod,
+                 None,
+                 None,
+@@ -1104,7 +1104,7 @@ fn consume_audio_block_mantissas(
+                 parameter_codes,
+                 fast_gain_code,
+                 snr.coarse_code,
+-                snr.lfe_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?,
++                snr.lfe_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                 fscod,
+                 None,
+                 None,
+@@ -1162,7 +1162,7 @@ where
+         .header
+         .frame_size
+         .checked_mul(8)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let fscod = match frame.bsi.header.sample_rate {
+         48_000 => 0,
+         44_100 => 1,
+@@ -1175,7 +1175,7 @@ where
+     for block_index in 0..usize::from(frame.bsi.header.audio_blocks) {
+         let prefix_start_offset_bits = frame_bits
+             .checked_sub(bits.bits_remaining())
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let prefix = if frame.bsi.header.stream_type == StreamType::LegacyIndependent {
+             parse_ac3_audio_block_prefix_reader(&mut bits, &mut frame, block_index, &mut state)
+                 .map_err(|source| Eac3Error::Ac3AudioBlock {
+@@ -1187,11 +1187,11 @@ where
+         };
+         let parameter_codes = state
+             .bit_allocation_parameters
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let snr = state
+             .snr_offsets
+             .clone()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let mut fine_codes = Vec::with_capacity(usize::from(frame.full_bandwidth_channels) + 2);
+         if let Some(code) = snr.coupling_fine_code {
+             fine_codes.push(code);
+@@ -1281,7 +1281,7 @@ pub fn decode_first_audio_block_with_policy(
+     )?
+     .into_iter()
+     .next()
+-    .ok_or(Eac3Error::FrameSizeOverflow)
++    .ok_or_else(|| Eac3Error::FrameSizeOverflow)
+ }
+ 
+ /// Decodes every audio block in one E-AC-3 syncframe.
+@@ -1837,7 +1837,7 @@ fn decode_audio_blocks_until(
+         .header
+         .frame_size
+         .checked_mul(8)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let allocation_start = timing.is_some().then(Instant::now);
+     let mut state = AudioBlockState::new(usize::from(frame.full_bandwidth_channels));
+     let block_count = usize::from(frame.bsi.header.audio_blocks).min(max_blocks);
+@@ -1857,7 +1857,7 @@ fn decode_audio_blocks_until(
+     for block_index in 0..block_count {
+         let block_start_offset_bits = frame_bits
+             .checked_sub(bits.bits_remaining())
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let prefix = Eac3DecodeStageTiming::measure(
+             timing.as_deref_mut(),
+             |timing| &mut timing.audio_block_syntax_and_exponents,
+@@ -1885,15 +1885,15 @@ fn decode_audio_blocks_until(
+         let allocation_start = timing.is_some().then(Instant::now);
+         let parameter_codes = state
+             .bit_allocation_parameters
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let snr = state
+             .snr_offsets
+             .clone()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let fast_gain = state
+             .fast_gain_codes
+             .clone()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let mut fine_codes = Vec::with_capacity(frame.full_bandwidth_channels as usize + 2);
+         if let Some(code) = snr.coupling_fine_code {
+             fine_codes.push(code);
+@@ -1964,7 +1964,7 @@ fn decode_audio_blocks_until(
+             .as_deref()
+             .map(|mantissas| apply_dynamic_range_gains(&[mantissas.to_vec()], &[primary_gain]))
+             .transpose()?
+-            .map(|mut values| values.pop().ok_or(Eac3Error::FrameSizeOverflow))
++            .map(|mut values| values.pop().ok_or_else(|| Eac3Error::FrameSizeOverflow))
+             .transpose()?;
+         let enhanced_coupling = match prefix.coupling.as_ref() {
+             Some(CouplingInformation::Enhanced(info)) => coupling_mantissas
+@@ -2016,14 +2016,14 @@ fn decode_audio_blocks_until(
+             .as_deref()
+             .map(|mantissas| apply_dynamic_range_gains(&[mantissas.to_vec()], &[primary_gain]))
+             .transpose()?
+-            .map(|mut values| values.pop().ok_or(Eac3Error::FrameSizeOverflow))
++            .map(|mut values| values.pop().ok_or_else(|| Eac3Error::FrameSizeOverflow))
+             .transpose()?;
+         if let (Some(timing), Some(start)) = (timing.as_deref_mut(), tools_start) {
+             timing.coupling_rematrix_and_spx += start.elapsed();
+         }
+         let mantissa_end_offset_bits = frame_bits
+             .checked_sub(bits.bits_remaining())
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let assembly_start = timing.is_some().then(Instant::now);
+         blocks.push(DecodedAudioBlock {
+             block_index,
+@@ -2062,8 +2062,24 @@ fn element_baps(
+     if zero_bap {
+         return Ok(vec![0; information.end_mantissa]);
+     }
+-    compute_element_bap(
+-        &exponents,
++    // A frame is read twice, for its metadata and for its audio, and blocks often
++    // keep the exponents of the one before: remember the latest allocations.
++    let key = BapKey {
++        exponents,
++        range: (information.start_mantissa, information.end_mantissa),
++        parameter_codes,
++        codes: [fast_gain_code, coarse_snr_code, fine_snr_code, fscod],
++        delta: delta.cloned(),
++        coupling_leaks,
++    };
++    if let Some(bap) = RECENT_BAPS.with_borrow(|recent| {
++        let known = recent.iter().find(|(known, _)| *known == key);
++        known.map(|(_, bap)| bap.clone())
++    }) {
++        return Ok(bap);
++    }
++    let bap = compute_element_bap(
++        &key.exponents,
+         information.start_mantissa,
+         information.end_mantissa,
+         parameter_codes,
+@@ -2073,7 +2089,33 @@ fn element_baps(
+         fscod,
+         delta,
+         coupling_leaks,
+-    )
++    )?;
++    RECENT_BAPS.with_borrow_mut(|recent| {
++        if recent.len() == RECENT_BAP_COUNT {
++            recent.pop_front();
++        }
++        recent.push_back((key, bap.clone()));
++    });
++    Ok(bap)
++}
++
++/// Six blocks of up to seven elements, for two substreams.
++const RECENT_BAP_COUNT: usize = 84;
++
++/// Everything `compute_element_bap` depends on.
++#[derive(PartialEq)]
++struct BapKey {
++    range: (usize, usize),
++    codes: [u8; 4],
++    parameter_codes: BitAllocationParameters,
++    coupling_leaks: Option<(u8, u8)>,
++    delta: Option<DeltaBitAllocationElement>,
++    exponents: Vec<u8>,
++}
++
++thread_local! {
++    static RECENT_BAPS: std::cell::RefCell<std::collections::VecDeque<(BapKey, Vec<u8>)>> =
++        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+ }
+ 
+ fn apply_spectral_extension(
+@@ -2096,17 +2138,17 @@ fn apply_spectral_extension(
+     }
+     let begin = *SPX_SUBBAND_MANTISSA
+         .get(usize::from(information.begin_subband))
+-        .ok_or(Eac3Error::InvalidSpectralExtensionRange {
++        .ok_or_else(|| Eac3Error::InvalidSpectralExtensionRange {
+             begin: information.begin_subband,
+             end: information.end_subband,
+         })?;
+     let end = *SPX_SUBBAND_MANTISSA
+         .get(usize::from(information.end_subband))
+-        .ok_or(Eac3Error::InvalidSpectralExtensionRange {
++        .ok_or_else(|| Eac3Error::InvalidSpectralExtensionRange {
+             begin: information.begin_subband,
+             end: information.end_subband,
+         })?;
+-    let noise_count = end.checked_sub(begin).ok_or(Eac3Error::FrameSizeOverflow)?;
++    let noise_count = end.checked_sub(begin).ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     // The bounded syntax fixture includes a zero-width synthetic copy region
+     // (spxstrtf == spxbegf). Annex E's translation loop has no source
+     // coefficient in that malformed case; preserve parsed low-frequency data
+@@ -2121,7 +2163,7 @@ fn apply_spectral_extension(
+         }
+         let coordinates = information.coordinates[channel]
+             .as_ref()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let noise = spectral_extension_noise(noise_seed, noise_count);
+         channels[channel] = synthesize_spectral_extension(
+             &channels[channel],
+@@ -2153,7 +2195,7 @@ fn merge_enhanced_coupling(
+     let region_len = reconstruction
+         .end_mantissa
+         .checked_sub(reconstruction.begin_mantissa)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let mut output = Vec::with_capacity(channels.len());
+     for (channel, source) in channels.iter().enumerate() {
+         if source.len() > 256 {
+@@ -2223,7 +2265,7 @@ fn active_baps_and_exponents(
+     let end = information.end_mantissa;
+     let active_baps = baps
+         .get(start..end)
+-        .ok_or(Eac3Error::MantissaExponentLengthMismatch {
++        .ok_or_else(|| Eac3Error::MantissaExponentLengthMismatch {
+             baps: baps.len(),
+             exponents: end.saturating_sub(start),
+         })?
+@@ -2293,7 +2335,7 @@ fn decode_aht_values(
+     } else {
+         None
+     };
+-    let element = state.as_ref().ok_or(Eac3Error::FrameSizeOverflow)?;
++    let element = state.as_ref().ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     if element.coefficients.len() != exponents.len() {
+         return Err(Eac3Error::MantissaExponentLengthMismatch {
+             baps: element.coefficients.len(),
+@@ -2304,7 +2346,7 @@ fn decode_aht_values(
+     for (coefficient, exponent) in element.coefficients.iter().zip(exponents) {
+         let value = *coefficient
+             .get(block_index)
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         values.push(shift_mantissa(value, *exponent)?);
+     }
+     Ok((values, metadata))
+@@ -2337,10 +2379,10 @@ fn decode_element_mantissas(
+     };
+     let end = dither_index
+         .checked_add(needed)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let values = dither_values
+         .get(*dither_index..end)
+-        .ok_or(Eac3Error::MissingDitherValue {
++        .ok_or_else(|| Eac3Error::MissingDitherValue {
+             index: *dither_index,
+         })?;
+     let decoded = decode_mantissas_with_state_and_trace(
+@@ -2605,7 +2647,7 @@ fn decode_channel_mantissas(
+     let fast_gain = state
+         .fast_gain_codes
+         .clone()
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let mut channel_baps = Vec::with_capacity(usize::from(frame.full_bandwidth_channels));
+     let mut channel_mantissas = Vec::with_capacity(usize::from(frame.full_bandwidth_channels));
+     let mut channel_aht = Vec::with_capacity(usize::from(frame.full_bandwidth_channels));
+@@ -2621,15 +2663,15 @@ fn decode_channel_mantissas(
+         let allocation_start = timing.is_some().then(Instant::now);
+         let information = state.channel_exponents[channel]
+             .clone()
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let fine = *snr
+             .channel_fine_codes
+             .get(channel)
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let use_aht = *frame
+             .channel_aht_in_use
+             .get(channel)
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         if let Some(timing) = timing.as_deref_mut() {
+             timing.aht_elements += u64::from(use_aht);
+         }
+@@ -2648,7 +2690,7 @@ fn decode_channel_mantissas(
+                         *fast_gain
+                             .channels
+                             .get(channel)
+-                            .ok_or(Eac3Error::FrameSizeOverflow)?,
++                            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                         snr.coarse_code,
+                         fine,
+                         fscod,
+@@ -2670,7 +2712,7 @@ fn decode_channel_mantissas(
+                         state
+                             .channel_aht
+                             .get_mut(channel)
+-                            .ok_or(Eac3Error::FrameSizeOverflow)?,
++                            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                         &baps,
+                         &information.decoded,
+                         block_index,
+@@ -2686,7 +2728,7 @@ fn decode_channel_mantissas(
+             let fast_gain_code = *fast_gain
+                 .channels
+                 .get(channel)
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let baps = Eac3DecodeStageTiming::measure(
+                 timing.as_deref_mut(),
+                 |timing| &mut timing.bit_allocation,
+@@ -2708,10 +2750,10 @@ fn decode_channel_mantissas(
+             let dither = *prefix
+                 .dither
+                 .get(channel)
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let mantissa_start_offset_bits = frame_bits
+                 .checked_sub(bits.bits_remaining())
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let diagnostic_input = MantissaDiagnosticInput {
+                 baps: &baps,
+                 exponents: &exponents,
+@@ -2807,7 +2849,7 @@ fn decode_channel_mantissas(
+             let information = state
+                 .coupling_exponents
+                 .clone()
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let leaks = state
+                 .coupling_leak
+                 .map(|leak| (leak.fast_code, leak.slow_code));
+@@ -2824,9 +2866,9 @@ fn decode_channel_mantissas(
+                             state.coupling_aht.as_ref(),
+                             &information,
+                             parameter_codes,
+-                            fast_gain.coupling.ok_or(Eac3Error::FrameSizeOverflow)?,
++                            fast_gain.coupling.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                             snr.coarse_code,
+-                            snr.coupling_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?,
++                            snr.coupling_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                             fscod,
+                             state
+                                 .delta_bit_allocation
+@@ -2856,7 +2898,7 @@ fn decode_channel_mantissas(
+                     .delta_bit_allocation
+                     .as_ref()
+                     .and_then(|value| value.coupling.as_ref());
+-                let fast_gain_code = fast_gain.coupling.ok_or(Eac3Error::FrameSizeOverflow)?;
++                let fast_gain_code = fast_gain.coupling.ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+                 let baps = Eac3DecodeStageTiming::measure(
+                     timing.as_deref_mut(),
+                     |timing| &mut timing.bit_allocation,
+@@ -2866,7 +2908,7 @@ fn decode_channel_mantissas(
+                             parameter_codes,
+                             fast_gain_code,
+                             snr.coarse_code,
+-                            snr.coupling_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?,
++                            snr.coupling_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                             fscod,
+                             delta,
+                             leaks,
+@@ -2878,7 +2920,7 @@ fn decode_channel_mantissas(
+                 let dither_flags = vec![false; baps.len()];
+                 let mantissa_start_offset_bits = frame_bits
+                     .checked_sub(bits.bits_remaining())
+-                    .ok_or(Eac3Error::FrameSizeOverflow)?;
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+                 let diagnostic_input = MantissaDiagnosticInput {
+                     baps: &baps,
+                     exponents: &exponents,
+@@ -3003,9 +3045,9 @@ fn decode_lfe_mantissas(
+                     state.lfe_aht.as_ref(),
+                     &information,
+                     parameter_codes,
+-                    fast_gain.lfe.ok_or(Eac3Error::FrameSizeOverflow)?,
++                    fast_gain.lfe.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                     snr.coarse_code,
+-                    snr.lfe_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?,
++                    snr.lfe_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                     fscod,
+                     None,
+                     None,
+@@ -3028,8 +3070,8 @@ fn decode_lfe_mantissas(
+         )?;
+         (baps, mantissas, metadata)
+     } else {
+-        let fine = snr.lfe_fine_code.ok_or(Eac3Error::FrameSizeOverflow)?;
+-        let fast_gain_code = fast_gain.lfe.ok_or(Eac3Error::FrameSizeOverflow)?;
++        let fine = snr.lfe_fine_code.ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
++        let fast_gain_code = fast_gain.lfe.ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let baps = Eac3DecodeStageTiming::measure(
+             timing.as_deref_mut(),
+             |timing| &mut timing.bit_allocation,
+@@ -3051,7 +3093,7 @@ fn decode_lfe_mantissas(
+         let dither_flags = vec![false; baps.len()];
+         let mantissa_start_offset_bits = frame_bits
+             .checked_sub(bits.bits_remaining())
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let diagnostic_input = MantissaDiagnosticInput {
+             baps: &baps,
+             exponents: &exponents,
+@@ -3193,7 +3235,7 @@ fn parse_audio_block_prefix_reader(
+             previous
+                 .coupling
+                 .clone()
+-                .ok_or(Eac3Error::FrameSizeOverflow)?
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?
+         };
+         let value = parse_following_coupling_coordinates(
+             bits,
+@@ -3302,10 +3344,10 @@ fn parse_audio_block_prefix_reader(
+         .header
+         .frame_size
+         .checked_mul(8)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let next_offset_bits = frame_bits
+         .checked_sub(bits.bits_remaining())
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+ 
+     state.channel_bandwidth_codes = channel_bandwidth_codes
+         .iter()
+@@ -3451,7 +3493,7 @@ fn parse_ac3_audio_block_prefix_reader(
+             } else {
+                 information.coordinates[channel] = previous_standard
+                     .and_then(|value| value.coordinates.get(channel).cloned().flatten())
+-                    .ok_or(Eac3Error::FrameSizeOverflow)
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)
+                     .map(Some)?;
+             }
+         }
+@@ -3610,7 +3652,7 @@ fn parse_ac3_audio_block_prefix_reader(
+         } else {
+             previous
+                 .coupling_leak
+-                .ok_or(Eac3Error::FrameSizeOverflow)
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)
+                 .map(Some)?
+         }
+     } else {
+@@ -3628,10 +3670,10 @@ fn parse_ac3_audio_block_prefix_reader(
+         .header
+         .frame_size
+         .checked_mul(8)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let next_offset_bits = frame_bits
+         .checked_sub(bits.bits_remaining())
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+ 
+     state.channel_bandwidth_codes = channel_bandwidth_codes
+         .iter()
+@@ -3702,7 +3744,7 @@ fn parse_ac3_delta_bit_allocation(
+         match strategy {
+             0 => prior
+                 .cloned()
+-                .ok_or(Eac3Error::InvalidDeltaBitAllocationStrategy { actual: strategy }),
++                .ok_or_else(|| Eac3Error::InvalidDeltaBitAllocationStrategy { actual: strategy }),
+             1 | 2 => parse_delta_element(bits, strategy),
+             actual => Err(Eac3Error::InvalidDeltaBitAllocationStrategy { actual }),
+         }
+@@ -3829,7 +3871,7 @@ fn parse_following_spx_coordinates(
+             } else {
+                 previous
+                     .and_then(|value| value.coordinates.get(channel).cloned().flatten())
+-                    .ok_or(Eac3Error::FrameSizeOverflow)
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)
+                     .map(Some)?
+             };
+             first_coordinates[channel] = false;
+@@ -3968,7 +4010,7 @@ fn parse_following_coupling_coordinates(
+                         Some(
+                             info.coordinates[channel]
+                                 .clone()
+-                                .ok_or(Eac3Error::FrameSizeOverflow)?,
++                                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+                         )
+                     };
+                     first_coordinates[channel] = false;
+@@ -3987,7 +4029,7 @@ fn parse_following_coupling_coordinates(
+                 .channel_in_use
+                 .iter()
+                 .position(|in_use| *in_use)
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             for channel in 0..info.channel_in_use.len() {
+                 if info.channel_in_use[channel] {
+                     let was_first = first_coordinates[channel];
+@@ -4010,7 +4052,7 @@ fn parse_following_coupling_coordinates(
+                     if reserved_fields {
+                         let reserved = usize::from(info.band_count.saturating_sub(1))
+                             .checked_mul(9)
+-                            .ok_or(Eac3Error::FrameSizeOverflow)?;
++                            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+                         read_zero_bits(bits, reserved)?;
+                     }
+                     if channel > first_channel {
+@@ -4061,7 +4103,7 @@ fn parse_following_channel_bandwidths(
+                 *previous
+                     .channel_end_mantissas
+                     .get(channel)
+-                    .ok_or(Eac3Error::FrameSizeOverflow)?,
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+             );
+         }
+     }
+@@ -4088,14 +4130,14 @@ fn coupling_end_mantissa(
+         CouplingInformation::Standard(info) => usize::from(info.begin_frequency_code)
+             .checked_mul(12)
+             .and_then(|value| value.checked_add(37))
+-            .ok_or(Eac3Error::InvalidCouplingRange {
++            .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                 begin: i16::from(info.begin_frequency_code),
+                 end: i16::from(info.end_frequency_code),
+             }),
+         CouplingInformation::Enhanced(info) => ENHANCED_COUPLING_SUBBAND_MANTISSA
+             .get(usize::from(info.end_subband))
+             .copied()
+-            .ok_or(Eac3Error::InvalidCouplingRange {
++            .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                 begin: i16::from(info.begin_subband),
+                 end: i16::from(info.end_subband),
+             }),
+@@ -4115,7 +4157,7 @@ fn spx_end_mantissa(
+     SPX_SUBBAND_MANTISSA
+         .get(usize::from(spx.begin_subband))
+         .copied()
+-        .ok_or(Eac3Error::InvalidSpectralExtensionRange {
++        .ok_or_else(|| Eac3Error::InvalidSpectralExtensionRange {
+             begin: spx.begin_subband,
+             end: spx.end_subband,
+         })
+@@ -4135,7 +4177,7 @@ fn parse_following_coupling_exponents(
+         return previous
+             .cloned()
+             .map(Some)
+-            .ok_or(Eac3Error::FrameSizeOverflow);
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow);
+     }
+     parse_coupling_exponents_for_strategy(
+         bits,
+@@ -4155,7 +4197,7 @@ fn parse_coupling_exponents_for_strategy(
+             let start = usize::from(value.begin_frequency_code)
+                 .checked_mul(12)
+                 .and_then(|value| value.checked_add(37))
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let end_code = i16::from(value.end_frequency_code) + 3;
+             let end_code =
+                 usize::try_from(end_code).map_err(|_| Eac3Error::InvalidCouplingRange {
+@@ -4165,19 +4207,19 @@ fn parse_coupling_exponents_for_strategy(
+             let end = end_code
+                 .checked_mul(12)
+                 .and_then(|value| value.checked_add(37))
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             (start, end)
+         }
+         CouplingInformation::Enhanced(value) => (
+             *ENHANCED_COUPLING_SUBBAND_MANTISSA
+                 .get(usize::from(value.begin_subband))
+-                .ok_or(Eac3Error::InvalidCouplingRange {
++                .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                     begin: i16::from(value.begin_subband),
+                     end: i16::from(value.end_subband),
+                 })?,
+             *ENHANCED_COUPLING_SUBBAND_MANTISSA
+                 .get(usize::from(value.end_subband))
+-                .ok_or(Eac3Error::InvalidCouplingRange {
++                .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                     begin: i16::from(value.begin_subband),
+                     end: i16::from(value.end_subband),
+                 })?,
+@@ -4185,15 +4227,15 @@ fn parse_coupling_exponents_for_strategy(
+     };
+     let initial_exponent = read_u8(bits, 4)?
+         .checked_mul(2)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let length =
+         end_mantissa
+             .checked_sub(start_mantissa)
+-            .ok_or(Eac3Error::InvalidCouplingRange {
++            .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                 begin: i16::try_from(start_mantissa).unwrap_or(i16::MAX),
+                 end: i16::try_from(end_mantissa).unwrap_or(i16::MAX),
+             })?;
+-    let decoded_length = length.checked_add(1).ok_or(Eac3Error::FrameSizeOverflow)?;
++    let decoded_length = length.checked_add(1).ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let group_count = channel_exponent_group_count(decoded_length, strategy)?;
+     let grouped_exponents = read_grouped_exponents(bits, group_count)?;
+     let mut decoded = decode_exponents(
+@@ -4232,7 +4274,7 @@ fn parse_following_channel_exponents(
+                     .get(channel)
+                     .and_then(Clone::clone)
+                     .map(Some)
+-                    .ok_or(Eac3Error::FrameSizeOverflow);
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow);
+             }
+             let initial_exponent = read_u8(bits, 4)?;
+             let group_count = channel_exponent_group_count(end_mantissa, strategy)?;
+@@ -4266,7 +4308,7 @@ fn parse_following_lfe_exponents(
+         return previous
+             .cloned()
+             .map(Some)
+-            .ok_or(Eac3Error::FrameSizeOverflow);
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow);
+     }
+     let initial_exponent = read_u8(bits, 4)?;
+     let grouped_exponents = read_grouped_exponents(bits, 2)?;
+@@ -4345,7 +4387,7 @@ fn parse_following_coupling_leak(
+             slow_code: read_u8(bits, 3)?,
+         }))
+     } else {
+-        previous.ok_or(Eac3Error::FrameSizeOverflow).map(Some)
++        previous.ok_or_else(|| Eac3Error::FrameSizeOverflow).map(Some)
+     }
+ }
+ 
+@@ -4388,7 +4430,7 @@ fn parse_following_delta_bit_allocation(
+         })
+         .collect::<Result<Vec<Option<_>>, _>>()?
+         .into_iter()
+-        .map(|value| value.ok_or(Eac3Error::FrameSizeOverflow))
++        .map(|value| value.ok_or_else(|| Eac3Error::FrameSizeOverflow))
+         .collect::<Result<Vec<_>, _>>()?;
+     Ok(Some(DeltaBitAllocation { coupling, channels }))
+ }
+@@ -4402,7 +4444,7 @@ fn parse_following_delta_element(
+         0 => previous
+             .cloned()
+             .map(Some)
+-            .ok_or(Eac3Error::FrameSizeOverflow),
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow),
+         1 => parse_delta_element(bits, strategy).map(Some),
+         2 => Ok(Some(no_delta_allocation())),
+         actual => Err(Eac3Error::InvalidDeltaBitAllocationStrategy { actual }),
+@@ -4482,10 +4524,10 @@ fn parse_first_prefix_reader(
+         .header
+         .frame_size
+         .checked_mul(8)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let next_offset_bits = frame_bits
+         .checked_sub(bits.bits_remaining())
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     Ok(AudioBlockPrefix {
+         block_switch,
+         dither,
+@@ -4524,12 +4566,12 @@ fn parse_channel_bandwidths(
+                 usize::from(value.begin_frequency_code)
+                     .checked_mul(12)
+                     .and_then(|value| value.checked_add(37))
+-                    .ok_or(Eac3Error::FrameSizeOverflow)?,
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)?,
+             ),
+             Some(CouplingInformation::Enhanced(value)) if value.channel_in_use[channel] => Some(
+                 *ENHANCED_COUPLING_SUBBAND_MANTISSA
+                     .get(usize::from(value.begin_subband))
+-                    .ok_or(Eac3Error::InvalidCouplingRange {
++                    .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                         begin: i16::from(value.begin_subband),
+                         end: i16::from(value.end_subband),
+                     })?,
+@@ -4576,7 +4618,7 @@ fn parse_coupling_exponents(
+             let start = usize::from(value.begin_frequency_code)
+                 .checked_mul(12)
+                 .and_then(|value| value.checked_add(37))
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             let end_code = i16::from(value.end_frequency_code) + 3;
+             let end_code =
+                 usize::try_from(end_code).map_err(|_| Eac3Error::InvalidCouplingRange {
+@@ -4586,19 +4628,19 @@ fn parse_coupling_exponents(
+             let end = end_code
+                 .checked_mul(12)
+                 .and_then(|value| value.checked_add(37))
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             (start, end)
+         }
+         CouplingInformation::Enhanced(value) => (
+             *ENHANCED_COUPLING_SUBBAND_MANTISSA
+                 .get(usize::from(value.begin_subband))
+-                .ok_or(Eac3Error::InvalidCouplingRange {
++                .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                     begin: i16::from(value.begin_subband),
+                     end: i16::from(value.end_subband),
+                 })?,
+             *ENHANCED_COUPLING_SUBBAND_MANTISSA
+                 .get(usize::from(value.end_subband))
+-                .ok_or(Eac3Error::InvalidCouplingRange {
++                .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                     begin: i16::from(value.begin_subband),
+                     end: i16::from(value.end_subband),
+                 })?,
+@@ -4606,15 +4648,15 @@ fn parse_coupling_exponents(
+     };
+     let initial_exponent = read_u8(bits, 4)?
+         .checked_mul(2)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let length =
+         end_mantissa
+             .checked_sub(start_mantissa)
+-            .ok_or(Eac3Error::InvalidCouplingRange {
++            .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+                 begin: i16::try_from(start_mantissa).unwrap_or(i16::MAX),
+                 end: i16::try_from(end_mantissa).unwrap_or(i16::MAX),
+             })?;
+-    let decoded_length = length.checked_add(1).ok_or(Eac3Error::FrameSizeOverflow)?;
++    let decoded_length = length.checked_add(1).ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let group_count = channel_exponent_group_count(decoded_length, strategy)?;
+     let grouped_exponents = read_grouped_exponents(bits, group_count)?;
+     let mut decoded = decode_exponents(
+@@ -4885,13 +4927,13 @@ fn parse_skip_field(
+         .header
+         .frame_size
+         .checked_mul(8)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let start_offset_bits = frame_bits
+         .checked_sub(bits.bits_remaining())
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let bit_len = byte_len
+         .checked_mul(8)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let bytes = (0..byte_len)
+         .map(|_| read_u8(bits, 8))
+         .collect::<Result<Vec<_>, _>>()?;
+@@ -4951,7 +4993,7 @@ fn parse_first_spx(
+     let band_count = u8::try_from(additional_bands)
+         .map_err(|_| Eac3Error::FrameSizeOverflow)?
+         .checked_add(1)
+-        .ok_or(Eac3Error::FrameSizeOverflow)?;
++        .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+     let mut coordinates = vec![None; channels];
+     for (channel, in_use) in channel_in_use.iter().copied().enumerate() {
+         if in_use {
+@@ -5003,7 +5045,7 @@ fn standard_coupling_structure(
+     let count = usize::from(subband_count);
+     let boundaries = absolute
+         .get(start..start + count)
+-        .ok_or(Eac3Error::InvalidCouplingRange {
++        .ok_or_else(|| Eac3Error::InvalidCouplingRange {
+             begin: i16::from(begin),
+             end: i16::from(end),
+         })?;
+@@ -5112,7 +5154,7 @@ fn parse_enhanced_coupling(
+     let band_count =
+         count_unmerged(&band_structure[usize::from(begin_subband)..usize::from(end_subband)])?;
+     read_zero_bits(bits, 1)?;
+-    let first_channel = channel_in_use.iter().position(|in_use| *in_use).ok_or(
++    let first_channel = channel_in_use.iter().position(|in_use| *in_use).ok_or_else(|| 
+         Eac3Error::InvalidCouplingRange {
+             begin: i16::from(begin_subband),
+             end: i16::from(end_subband),
+@@ -5129,7 +5171,7 @@ fn parse_enhanced_coupling(
+             if channel > first_channel {
+                 let reserved = usize::from(band_count.saturating_sub(1))
+                     .checked_mul(9)
+-                    .ok_or(Eac3Error::FrameSizeOverflow)?;
++                    .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+                 read_zero_bits(bits, reserved)?;
+                 read_zero_bits(bits, 1)?;
+             }
+diff --git a/crates/openjoc-eac3/src/bit_allocation.rs b/crates/openjoc-eac3/src/bit_allocation.rs
+index 945b873..99ebc2f 100644
+--- a/crates/openjoc-eac3/src/bit_allocation.rs
++++ b/crates/openjoc-eac3/src/bit_allocation.rs
+@@ -241,20 +241,17 @@ pub fn integrate_psd(psd: &[i16], start: usize, end: usize) -> Result<Vec<i16>,
+     while bin < end {
+         let definition = BIT_ALLOCATION_BANDS
+             .get(band)
+-            .ok_or(Eac3Error::InvalidPsdRange { start, end })?;
++            .ok_or_else(|| Eac3Error::InvalidPsdRange { start, end })?;
+         let last_bin = (usize::from(definition.start) + usize::from(definition.size)).min(end);
+         let mut value = *psd
+             .get(bin)
+-            .ok_or(Eac3Error::InvalidPsdRange { start, end })?;
++            .ok_or_else(|| Eac3Error::InvalidPsdRange { start, end })?;
+         bin += 1;
+-        while bin < last_bin {
+-            value = log_add(
+-                value,
+-                *psd.get(bin)
+-                    .ok_or(Eac3Error::InvalidPsdRange { start, end })?,
+-            );
+-            bin += 1;
++        // `end` is within `psd` here
++        for &next in &psd[bin..last_bin.max(bin)] {
++            value = log_add(value, next);
+         }
++        bin = last_bin.max(bin);
+         integrated[band] = value;
+         band += 1;
+     }
+@@ -267,7 +264,7 @@ pub fn integrate_psd(psd: &[i16], start: usize, end: usize) -> Result<Vec<i16>,
+ /// Returns [`Eac3Error::InvalidBitAllocationTableIndex`] for band numbers above
+ /// 49.
+ pub fn bit_allocation_band(index: u8) -> Result<BitAllocationBand, Eac3Error> {
+-    BIT_ALLOCATION_BANDS.get(usize::from(index)).copied().ok_or(
++    BIT_ALLOCATION_BANDS.get(usize::from(index)).copied().ok_or_else(|| 
+         Eac3Error::InvalidBitAllocationTableIndex {
+             table: "band",
+             actual: u16::from(index),
+@@ -284,7 +281,7 @@ pub fn bit_allocation_band_for_bin(bin: u16) -> Result<u8, Eac3Error> {
+         .iter()
+         .position(|band| bin >= band.start && bin < band.start + u16::from(band.size))
+         .and_then(|index| u8::try_from(index).ok())
+-        .ok_or(Eac3Error::InvalidBitAllocationTableIndex {
++        .ok_or_else(|| Eac3Error::InvalidBitAllocationTableIndex {
+             table: "bin",
+             actual: bin,
+         })
+@@ -299,7 +296,7 @@ pub fn bit_allocation_pointer(address: u8) -> Result<u8, Eac3Error> {
+     BIT_ALLOCATION_POINTERS
+         .get(usize::from(address))
+         .copied()
+-        .ok_or(Eac3Error::InvalidBitAllocationTableIndex {
++        .ok_or_else(|| Eac3Error::InvalidBitAllocationTableIndex {
+             table: "pointer",
+             actual: u16::from(address),
+         })
+@@ -314,7 +311,7 @@ pub fn high_efficiency_bit_allocation_pointer(address: u8) -> Result<u8, Eac3Err
+     HIGH_EFFICIENCY_BIT_ALLOCATION_POINTERS
+         .get(usize::from(address))
+         .copied()
+-        .ok_or(Eac3Error::InvalidBitAllocationTableIndex {
++        .ok_or_else(|| Eac3Error::InvalidBitAllocationTableIndex {
+             table: "high-efficiency pointer",
+             actual: u16::from(address),
+         })
+@@ -546,7 +543,7 @@ fn table_value<const N: usize>(
+     table
+         .get(usize::from(code))
+         .copied()
+-        .ok_or(Eac3Error::InvalidBitAllocationParameterCode {
++        .ok_or_else(|| Eac3Error::InvalidBitAllocationParameterCode {
+             parameter,
+             actual: code,
+         })
+@@ -744,10 +741,10 @@ impl crate::DeltaBitAllocationSegment {
+     ) -> Result<core::ops::Range<usize>, Eac3Error> {
+         let start = previous_end
+             .checked_add(usize::from(self.offset))
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         let end = start
+             .checked_add(usize::from(self.length))
+-            .ok_or(Eac3Error::FrameSizeOverflow)?;
++            .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+         if end > BIT_ALLOCATION_BANDS.len() || self.delta > 7 {
+             return Err(Eac3Error::InvalidPsdRange { start, end });
+         }
+@@ -847,7 +844,7 @@ fn compute_bap_with_pointer(
+     end: usize,
+     snroffset: i16,
+     floor: i16,
+-    pointer: fn(u8) -> Result<u8, Eac3Error>,
++    pointer: impl Fn(u8) -> Result<u8, Eac3Error>,
+ ) -> Result<Vec<u8>, Eac3Error> {
+     let (bndstrt, bndend) = active_band_range(start, end, psd.len(), mask.len())?;
+     if mask.len() < 50 {
+diff --git a/crates/openjoc-eac3/src/mantissa.rs b/crates/openjoc-eac3/src/mantissa.rs
+index 991062e..20574c3 100644
+--- a/crates/openjoc-eac3/src/mantissa.rs
++++ b/crates/openjoc-eac3/src/mantissa.rs
+@@ -207,7 +207,12 @@ pub fn shift_mantissa(value: f64, exponent: u8) -> Result<f64, Eac3Error> {
+ /// the product of the quantizer levels, or [`Eac3Error::InvalidMantissaBap`]
+ /// for a non-grouped bap.
+ pub fn ungroup_mantissa_code(bap: u8, group_code: u16) -> Result<Vec<u16>, Eac3Error> {
+-    let quantizer = mantissa_quantizer(bap)?;
++    let size = usize::from(mantissa_quantizer(bap)?.group_size);
++    Ok(ungroup(bap, group_code)?[..size].to_vec())
++}
++
++/// The values of one group; a pair leaves the last at zero.
++fn ungroup(bap: u8, group_code: u16) -> Result<[u16; 3], Eac3Error> {
+     let values = match bap {
+         1 => {
+             if group_code >= 27 {
+@@ -216,7 +221,7 @@ pub fn ungroup_mantissa_code(bap: u8, group_code: u16) -> Result<Vec<u16>, Eac3E
+                     actual: group_code,
+                 });
+             }
+-            vec![group_code / 9, (group_code % 9) / 3, group_code % 3]
++            [group_code / 9, (group_code % 9) / 3, group_code % 3]
+         }
+         2 => {
+             if group_code >= 125 {
+@@ -225,7 +230,7 @@ pub fn ungroup_mantissa_code(bap: u8, group_code: u16) -> Result<Vec<u16>, Eac3E
+                     actual: group_code,
+                 });
+             }
+-            vec![group_code / 25, (group_code % 25) / 5, group_code % 5]
++            [group_code / 25, (group_code % 25) / 5, group_code % 5]
+         }
+         4 => {
+             if group_code >= 121 {
+@@ -234,13 +239,12 @@ pub fn ungroup_mantissa_code(bap: u8, group_code: u16) -> Result<Vec<u16>, Eac3E
+                     actual: group_code,
+                 });
+             }
+-            vec![group_code / 11, group_code % 11]
++            [group_code / 11, group_code % 11, 0]
+         }
+         _ => {
+             return Err(Eac3Error::InvalidMantissaBap { actual: bap });
+         }
+     };
+-    debug_assert_eq!(values.len(), usize::from(quantizer.group_size));
+     Ok(values)
+ }
+ 
+@@ -309,14 +313,14 @@ impl MantissaGroupingState {
+             let max_code = quantizer
+                 .levels
+                 .checked_pow(u32::from(quantizer.group_size))
+-                .ok_or(Eac3Error::FrameSizeOverflow)?;
++                .ok_or_else(|| Eac3Error::FrameSizeOverflow)?;
+             if u32::from(raw_code) >= max_code {
+                 return Err(Eac3Error::InvalidMantissaGroupCode {
+                     bap,
+                     actual: raw_code,
+                 });
+             }
+-            let values = ungroup_mantissa_code(bap, raw_code)?;
++            let values = ungroup(bap, raw_code)?;
+             for (slot, value) in values.into_iter().enumerate() {
+                 self.values[index][slot] = value;
+             }
+@@ -461,7 +465,7 @@ pub(crate) fn decode_mantissas_with_state_and_trace<R: BitRead>(
+             let dither_value = if dither_flags[index] {
+                 let value = *dither_values
+                     .get(dither_index)
+-                    .ok_or(Eac3Error::MissingDitherValue { index })?;
++                    .ok_or_else(|| Eac3Error::MissingDitherValue { index })?;
+                 dither_index += 1;
+                 value
+             } else {
+diff --git a/crates/openjoc-eac3/src/transform.rs b/crates/openjoc-eac3/src/transform.rs
+index c88d2be..7718112 100644
+--- a/crates/openjoc-eac3/src/transform.rs
++++ b/crates/openjoc-eac3/src/transform.rs
+@@ -6,13 +6,13 @@ use core::f64::consts::PI;
+ use std::sync::LazyLock;
+ 
+ use crate::Eac3Error;
++use openjoc_qmf::InverseFft;
+ 
+ const TRANSFORM_COEFFICIENTS: usize = 256;
+ const TRANSFORM_SAMPLES: usize = 512;
+ const HALF_SAMPLES: usize = 256;
+ const QUARTER_SAMPLES: usize = 128;
+ const EIGHTH_SAMPLES: usize = 64;
+-const DFT_TILE_WIDTH: usize = 8;
+ 
+ // ETSI TS 102 366 V1.4.1 Table 6.33, rendered and visually inspected on page
+ // 86 at 300 DPI. The table address is (10 * A) + B.
+@@ -71,10 +71,8 @@ static SHORT_ROTATIONS: LazyLock<[Complex; EIGHTH_SAMPLES]> = LazyLock::new(|| {
+     })
+ });
+ 
+-static LONG_INVERSE_ROTATIONS: LazyLock<Vec<RotationTile>> =
+-    LazyLock::new(|| inverse_rotation_table(QUARTER_SAMPLES, 8.0));
+-static SHORT_INVERSE_ROTATIONS: LazyLock<Vec<RotationTile>> =
+-    LazyLock::new(|| inverse_rotation_table(EIGHTH_SAMPLES, 16.0));
++static LONG_FFT: LazyLock<InverseFft<QUARTER_SAMPLES>> = LazyLock::new(InverseFft::new);
++static SHORT_FFT: LazyLock<InverseFft<EIGHTH_SAMPLES>> = LazyLock::new(InverseFft::new);
+ 
+ /// The bit-exact intermediate values of one inverse transform.
+ ///
+@@ -203,7 +201,7 @@ fn inverse_long(coefficients: &[f64]) -> Result<Vec<f64>, Eac3Error> {
+             imag: even * rotation.real + odd * rotation.imag,
+         };
+     }
+-    let z = inverse_dft_unnormalized(&z, &LONG_INVERSE_ROTATIONS);
++    let z = inverse_dft_unnormalized(&z, &LONG_FFT);
+     let mut y = [Complex::default(); QUARTER_SAMPLES];
+     for n in 0..QUARTER_SAMPLES {
+         let rotation = LONG_ROTATIONS[n];
+@@ -236,8 +234,8 @@ fn inverse_short(coefficients: &[f64]) -> Result<Vec<f64>, Eac3Error> {
+     }
+     let z1 = pre_rotate_short_transform(&first);
+     let z2 = pre_rotate_short_transform(&second);
+-    let raw_y1 = inverse_dft_unnormalized(&z1, &SHORT_INVERSE_ROTATIONS);
+-    let raw_y2 = inverse_dft_unnormalized(&z2, &SHORT_INVERSE_ROTATIONS);
++    let raw_y1 = inverse_dft_unnormalized(&z1, &SHORT_FFT);
++    let raw_y2 = inverse_dft_unnormalized(&z2, &SHORT_FFT);
+     let y1: [Complex; EIGHTH_SAMPLES] =
+         std::array::from_fn(|index| post_rotate_short_transform(raw_y1[index], index));
+     let y2: [Complex; EIGHTH_SAMPLES] =
+@@ -282,97 +280,20 @@ fn post_rotate_short_transform(value: Complex, index: usize) -> Complex {
+     }
+ }
+ 
+-struct RotationTile {
+-    real: [f64; DFT_TILE_WIDTH],
+-    imag: [f64; DFT_TILE_WIDTH],
+-}
+-
+-fn inverse_rotation(length_stride: f64, input: usize, output: usize) -> Complex {
+-    let angle = length_stride * PI * input as f64 * output as f64 / TRANSFORM_SAMPLES as f64;
+-    Complex {
+-        real: angle.cos(),
+-        imag: angle.sin(),
+-    }
+-}
+-
+-fn inverse_rotation_table(length: usize, stride: f64) -> Vec<RotationTile> {
+-    let mut rotations = Vec::with_capacity(length * (length / DFT_TILE_WIDTH));
+-    for tile_start in (0..length).step_by(DFT_TILE_WIDTH) {
+-        for input in 0..length {
+-            let phases: [Complex; DFT_TILE_WIDTH] =
+-                std::array::from_fn(|lane| inverse_rotation(stride, input, tile_start + lane));
+-            rotations.push(RotationTile {
+-                real: phases.map(|phase| phase.real),
+-                imag: phases.map(|phase| phase.imag),
+-            });
+-        }
+-    }
+-    rotations
+-}
+-
+-#[inline]
+-fn accumulate_dft_tile(
+-    input: Complex,
+-    rotation: &RotationTile,
+-    real: &mut [f64; DFT_TILE_WIDTH],
+-    imag: &mut [f64; DFT_TILE_WIDTH],
+-) {
+-    for lane in 0..DFT_TILE_WIDTH {
+-        real[lane] += input.real * rotation.real[lane] - input.imag * rotation.imag[lane];
+-        imag[lane] += input.real * rotation.imag[lane] + input.imag * rotation.real[lane];
+-    }
+-}
+-
+-// Vectorize across independent output bins. Each bin visits the input bins in
+-// their original order, so the two f64 reductions keep their original rounding.
+ fn inverse_dft_unnormalized<const N: usize>(
+     input: &[Complex; N],
+-    rotations: &[RotationTile],
++    fft: &InverseFft<N>,
+ ) -> [Complex; N] {
+-    debug_assert_eq!(N % DFT_TILE_WIDTH, 0);
+-    debug_assert_eq!(rotations.len(), N * (N / DFT_TILE_WIDTH));
+-    // LFE and other sparse blocks can skip zero complex inputs. Each term
+-    // contributes only signed zero, and a sum started at +0 cannot become -0.
+-    let mut active_bins = [0; DFT_TILE_WIDTH];
+-    let mut nonzero = input
+-        .iter()
+-        .enumerate()
+-        .filter(|(_, value)| value.real != 0.0 || value.imag != 0.0)
+-        .map(|(index, _)| index);
+-    let mut count = 0;
+-    for index in nonzero.by_ref().take(DFT_TILE_WIDTH) {
+-        active_bins[count] = index;
+-        count += 1;
+-    }
+-    let sparse = nonzero.next().is_none();
+-    if sparse && count == 0 {
++    let mut re = input.map(|value| value.real);
++    let mut im = input.map(|value| value.imag);
++    if re.iter().chain(&im).all(|&value| value == 0.0) {
+         return [Complex::default(); N];
+     }
+-
+-    let mut output = [Complex::default(); N];
+-    for (output, tile) in output
+-        .chunks_exact_mut(DFT_TILE_WIDTH)
+-        .zip(rotations.chunks_exact(N))
+-    {
+-        let mut real = [0.0; DFT_TILE_WIDTH];
+-        let mut imag = [0.0; DFT_TILE_WIDTH];
+-        if sparse {
+-            for &bin in &active_bins[..count] {
+-                accumulate_dft_tile(input[bin], &tile[bin], &mut real, &mut imag);
+-            }
+-        } else {
+-            for (&input, rotation) in input.iter().zip(tile) {
+-                accumulate_dft_tile(input, rotation, &mut real, &mut imag);
+-            }
+-        }
+-        for (lane, value) in output.iter_mut().enumerate() {
+-            *value = Complex {
+-                real: real[lane],
+-                imag: imag[lane],
+-            };
+-        }
+-    }
+-    output
++    fft.process(&mut re, &mut im);
++    std::array::from_fn(|index| Complex {
++        real: re[index],
++        imag: im[index],
++    })
+ }
+ 
+ fn window(index: usize) -> f64 {
+@@ -402,7 +323,15 @@ fn validate_transform_coefficients(coefficients: &[f64]) -> Result<(), Eac3Error
+ mod tests {
+     use super::*;
+ 
+-    fn assert_dft_bits<const N: usize>(stride: f64, rotations: &[RotationTile]) {
++    fn inverse_rotation(length_stride: f64, input: usize, output: usize) -> Complex {
++        let angle = length_stride * PI * input as f64 * output as f64 / TRANSFORM_SAMPLES as f64;
++        Complex {
++            real: angle.cos(),
++            imag: angle.sin(),
++        }
++    }
++
++    fn assert_dft<const N: usize>(stride: f64, fft: &InverseFft<N>) {
+         for pattern in 0..16 {
+             let input: [Complex; N] = std::array::from_fn(|index| {
+                 let real = ((index * 19 + pattern * 17) % 101) as f64 / 32.0 - 1.0;
+@@ -426,7 +355,7 @@ mod tests {
+                     _ => Complex { real, imag },
+                 }
+             });
+-            let actual = inverse_dft_unnormalized(&input, rotations);
++            let actual = inverse_dft_unnormalized(&input, fft);
+             for (bin, value) in actual.iter().enumerate() {
+                 let mut expected = Complex::default();
+                 for (input_bin, input) in input.iter().enumerate() {
+@@ -434,14 +363,12 @@ mod tests {
+                     expected.real += input.real * rotation.real - input.imag * rotation.imag;
+                     expected.imag += input.real * rotation.imag + input.imag * rotation.real;
+                 }
+-                assert_eq!(
+-                    value.real.to_bits(),
+-                    expected.real.to_bits(),
++                assert!(
++                    (value.real - expected.real).abs() < 1e-11,
+                     "real bin {bin}"
+                 );
+-                assert_eq!(
+-                    value.imag.to_bits(),
+-                    expected.imag.to_bits(),
++                assert!(
++                    (value.imag - expected.imag).abs() < 1e-11,
+                     "imag bin {bin}"
+                 );
+             }
+@@ -449,8 +376,8 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn tiled_inverse_dft_matches_original_bits_for_long_and_short_blocks() {
+-        assert_dft_bits::<QUARTER_SAMPLES>(8.0, &LONG_INVERSE_ROTATIONS);
+-        assert_dft_bits::<EIGHTH_SAMPLES>(16.0, &SHORT_INVERSE_ROTATIONS);
++    fn inverse_fft_matches_direct_equation() {
++        assert_dft::<QUARTER_SAMPLES>(8.0, &LONG_FFT);
++        assert_dft::<EIGHTH_SAMPLES>(16.0, &SHORT_FFT);
+     }
+ }
+diff --git a/crates/openjoc-joc/src/decoder.rs b/crates/openjoc-joc/src/decoder.rs
+index b59a8c7..c7653c8 100644
+--- a/crates/openjoc-joc/src/decoder.rs
++++ b/crates/openjoc-joc/src/decoder.rs
+@@ -4,7 +4,7 @@ use crate::flat7_reconstruction::Flat7Reconstruction;
+ use crate::{
+     InterpolatedMatrix, JocBandCount, JocFrame, JocParseError, JocPayloadData, ReconstructionError,
+     decode_full_coefficients, decode_sparse_coefficients, dequantize, joc_clip_gain,
+-    parse_joc_payload, reconstruct_basis_qmf,
++    parse_joc_payload, reconstruction::reconstruct_rows,
+     reconstruction::{MATRIX_TIMESLOTS, MatrixTiming, interpolate_matrix_with_timing},
+ };
+ use num_complex::Complex64;
+@@ -189,6 +189,7 @@ pub struct JocDecoderState {
+     single_precision_matrix_timing: bool,
+     synthesis_states: Vec<ReferenceQmf64F64>,
+     quadrature_synthesis_states: Vec<ReferenceQmf64F64>,
++    skip_quadrature: bool,
+     analysis_states: Vec<ReferenceQmf64F64>,
+     flat7_reconstruction: Option<Flat7Reconstruction>,
+     reconstruction_tail_flushed: bool,
+@@ -226,6 +227,7 @@ impl JocDecoderState {
+     pub fn reset(&mut self) {
+         *self = Self {
+             single_precision_matrix_timing: self.single_precision_matrix_timing,
++            skip_quadrature: self.skip_quadrature,
+             ..Self::default()
+         };
+     }
+@@ -281,6 +283,11 @@ impl JocDecoderState {
+     /// Enables collection of one reconstruction-stage timing record per
+     /// successful decode. Disabled by default so ordinary decoding has no
+     /// profiling clock overhead.
++    /// Leaves the quadrature rows empty, for renderers that do not read them.
++    pub fn skip_quadrature(&mut self) {
++        self.skip_quadrature = true;
++    }
++
+     pub fn enable_reconstruction_timing(&mut self) {
+         self.reconstruction_timing_enabled = true;
+         self.last_reconstruction_timing = ReconstructionStageTiming::default();
+@@ -493,13 +500,14 @@ impl JocDecoderState {
+         self.record_timing(|timing| &mut timing.buffer_initialization, buffer_start);
+ 
+         let mut stages = Vec::with_capacity(frame.objects.len());
+-        let mut object_matrices = Vec::with_capacity(frame.objects.len());
++        // The matrices of objects that hold their previous one; the others are in `stages`.
++        let mut held_matrices = Vec::with_capacity(frame.objects.len());
+         for (object_index, object) in frame.objects.iter().enumerate() {
+             if !object.present {
+                 let interpolated = (0..timeslots)
+                     .map(|_| previous[object_index].clone())
+                     .collect::<Vec<_>>();
+-                object_matrices.push(transpose_interpolated(&interpolated, expected_channels));
++                held_matrices.push(Some(interpolated));
+                 stages.push(None);
+                 continue;
+             }
+@@ -593,17 +601,30 @@ impl JocDecoderState {
+             } = interpolation;
+             previous[object_index] = carry_forward_coefficients;
+             previous_matrix_available[object_index] = true;
+-            object_matrices.push(transpose_interpolated(&matrix, expected_channels));
++            held_matrices.push(None);
+             stages.push(Some(ReconstructionRowStages {
+                 quantized,
+                 dequantized,
+                 interpolated: matrix,
+             }));
+         }
++        let object_matrices = held_matrices
++            .iter()
++            .zip(&stages)
++            .map(|(held, stage): (&Option<Vec<_>>, &Option<ReconstructionRowStages>)| {
++                held.as_ref()
++                    .or(stage.as_ref().map(|stage| &stage.interpolated))
++                    .map_or(&[][..], Vec::as_slice)
++            })
++            .collect::<Vec<_>>();
+         let mut quadrature_states = Vec::new();
+         let (reconstruction_qmf, reconstruction_basis, synthesis_states, quadrature_basis) =
+             if let Some(flat7) = &mut flat7 {
+                 let start = self.timing_start();
++                let object_matrices = object_matrices
++                    .iter()
++                    .map(|matrix| transpose_interpolated(matrix, expected_channels))
++                    .collect::<Vec<_>>();
+                 let (qmf, basis) = flat7.reconstruct(
+                     inputs,
+                     &object_matrices,
+@@ -613,7 +634,7 @@ impl JocDecoderState {
+                 (qmf, basis, Vec::new(), ReconstructionBasis::default())
+             } else {
+                 let matrix_start = self.timing_start();
+-                let mut reconstruction_qmf = reconstruct_basis_qmf(inputs, &object_matrices)?;
++                let mut reconstruction_qmf = reconstruct_rows(inputs, &object_matrices)?;
+                 scale_reconstruction_qmf(
+                     &mut reconstruction_qmf,
+                     joc_clip_gain(frame.clip_gain_x_bits, frame.clip_gain_y_bits),
+@@ -641,7 +662,11 @@ impl JocDecoderState {
+                 }
+                 // Keep the experimental plane on the same continuous QMF clock
+                 // as the direct plane. Profile changes discard its filter history.
+-                let quadrature_rows = if frame.header.downmix_index == 3 {
++                let quadrature_rows = if frame.header.downmix_index == 3 && self.skip_quadrature {
++                    ReconstructionBasis {
++                        rows: vec![Vec::new(); reconstruction_qmf.len()],
++                    }
++                } else if frame.header.downmix_index == 3 {
+                     let buffer_start = self.timing_start();
+                     quadrature_states = if state_reset
+                         || self.quadrature_synthesis_states.len() != frame.objects.len()
+diff --git a/crates/openjoc-joc/src/reconstruction.rs b/crates/openjoc-joc/src/reconstruction.rs
+index 9057c8b..1db3b31 100644
+--- a/crates/openjoc-joc/src/reconstruction.rs
++++ b/crates/openjoc-joc/src/reconstruction.rs
+@@ -366,148 +366,128 @@ pub(crate) fn interpolate_matrix_with_timing(
+     }
+ 
+     let channels = previous.len();
++    let mut parameter_bands = [0; QMF_SUBBANDS];
++    for (subband, band) in parameter_bands.iter_mut().enumerate() {
++        *band = usize::from(qmf_subband_to_parameter_band(
++            band_count,
++            u8::try_from(subband).unwrap_or(u8::MAX),
++        )?);
++    }
++    let expand = |bands: &[f64]| -> [f64; QMF_SUBBANDS] {
++        std::array::from_fn(|subband| bands[parameter_bands[subband]])
++    };
++    let count = |value: usize| {
++        u32::try_from(value)
++            .map(f64::from)
++            .map_err(|_| ReconstructionError::InvalidTimeslotCount { count: timeslots })
++    };
++    let midpoint = timeslots / 2;
+     let mut matrix = vec![vec![[0.0; QMF_SUBBANDS]; channels]; timeslots];
+-    for channel in 0..channels {
+-        for subband in 0..QMF_SUBBANDS {
+-            let parameter_band = usize::from(qmf_subband_to_parameter_band(
+-                band_count,
+-                u8::try_from(subband).unwrap_or(u8::MAX),
+-            )?);
+-            for (timeslot, slot) in matrix.iter_mut().enumerate() {
+-                if let MatrixTiming::SinglePrecision { previous_available } = timing {
+-                    slot[channel][subband] = single_precision_coefficient(
+-                        timeslot,
+-                        previous_available.then_some(previous[channel][subband]),
+-                        points[0][channel][parameter_band],
+-                        points.get(1).map(|point| point[channel][parameter_band]),
+-                        slope,
+-                        offsets,
+-                    );
+-                    continue;
++    let mut carry_forward_coefficients = vec![[0.0; QMF_SUBBANDS]; channels];
++    for (channel, previous) in previous.iter().enumerate() {
++        let first = expand(&points[0][channel]);
++        let second = points.get(1).map(|point| expand(&point[channel]));
++        carry_forward_coefficients[channel] = second.unwrap_or(first);
++        for (timeslot, slot) in matrix.iter_mut().enumerate() {
++            let output = &mut slot[channel];
++            if let MatrixTiming::SinglePrecision { previous_available } = timing {
++                single_precision_slot(
++                    output,
++                    timeslot,
++                    previous_available.then_some(previous),
++                    &first,
++                    second.as_ref(),
++                    slope,
++                    offsets,
++                );
++                continue;
++            }
++            match (slope, &second) {
++                (Slope::Smooth, None) => {
++                    ramp(output, previous, &first, count(timeslot + 1)?, timeslot_denominator);
++                }
++                (Slope::Smooth, Some(_)) if timeslot < midpoint => {
++                    ramp(output, previous, &first, count(timeslot + 1)?, count(midpoint)?);
++                }
++                (Slope::Smooth, Some(second)) => {
++                    let position = count(timeslot - midpoint + 1)?;
++                    ramp(output, &first, second, position, count(timeslots - midpoint)?);
++                }
++                (Slope::Steep, second) => {
++                    let reached =
++                        |index: usize| timeslot >= usize::from(offsets[index].unwrap_or(u8::MAX));
++                    *output = match second {
++                        _ if !reached(0) => *previous,
++                        Some(second) if reached(1) => *second,
++                        _ => first,
++                    };
+                 }
+-                let timeslot_one =
+-                    f64::from(u32::try_from(timeslot + 1).map_err(|_| {
+-                        ReconstructionError::InvalidTimeslotCount { count: timeslots }
+-                    })?);
+-                slot[channel][subband] = match slope {
+-                    Slope::Smooth if points.len() == 1 => {
+-                        let delta = points[0][channel][parameter_band] - previous[channel][subband];
+-                        previous[channel][subband] + timeslot_one * delta / timeslot_denominator
+-                    }
+-                    Slope::Smooth => {
+-                        let midpoint = timeslots / 2;
+-                        if timeslot < midpoint {
+-                            let delta =
+-                                points[0][channel][parameter_band] - previous[channel][subband];
+-                            let midpoint_f64 =
+-                                f64::from(u32::try_from(midpoint).map_err(|_| {
+-                                    ReconstructionError::InvalidTimeslotCount { count: timeslots }
+-                                })?);
+-                            previous[channel][subband] + timeslot_one * delta / midpoint_f64
+-                        } else {
+-                            let delta = points[1][channel][parameter_band]
+-                                - points[0][channel][parameter_band];
+-                            let second_position = f64::from(
+-                                u32::try_from(timeslot - midpoint + 1).map_err(|_| {
+-                                    ReconstructionError::InvalidTimeslotCount { count: timeslots }
+-                                })?,
+-                            );
+-                            let second_length =
+-                                f64::from(u32::try_from(timeslots - midpoint).map_err(|_| {
+-                                    ReconstructionError::InvalidTimeslotCount { count: timeslots }
+-                                })?);
+-                            points[0][channel][parameter_band]
+-                                + second_position * delta / second_length
+-                        }
+-                    }
+-                    Slope::Steep if points.len() == 1 => {
+-                        if timeslot < usize::from(offsets[0].unwrap_or(u8::MAX)) {
+-                            previous[channel][subband]
+-                        } else {
+-                            points[0][channel][parameter_band]
+-                        }
+-                    }
+-                    Slope::Steep => {
+-                        if timeslot < usize::from(offsets[0].unwrap_or(u8::MAX)) {
+-                            previous[channel][subband]
+-                        } else if timeslot < usize::from(offsets[1].unwrap_or(u8::MAX)) {
+-                            points[0][channel][parameter_band]
+-                        } else {
+-                            points[1][channel][parameter_band]
+-                        }
+-                    }
+-                };
+             }
+         }
+     }
+-    let last = points
+-        .last()
+-        .ok_or(ReconstructionError::InvalidDataPointCount { count: 0 })?;
+-    let mut carry_forward_coefficients = vec![[0.0; QMF_SUBBANDS]; channels];
+-    for (channel_output, channel_last) in carry_forward_coefficients.iter_mut().zip(last) {
+-        for (subband, output) in channel_output.iter_mut().enumerate() {
+-            let parameter_band = usize::from(qmf_subband_to_parameter_band(
+-                band_count,
+-                u8::try_from(subband).unwrap_or(u8::MAX),
+-            )?);
+-            *output = channel_last[parameter_band];
+-        }
+-    }
+     Ok(InterpolatedMatrix {
+         matrix,
+         next_previous: carry_forward_coefficients,
+     })
+ }
+ 
+-fn single_precision_coefficient(
++/// `from + position * (to - from) / length`
++fn ramp(
++    output: &mut [f64; QMF_SUBBANDS],
++    from: &[f64; QMF_SUBBANDS],
++    to: &[f64; QMF_SUBBANDS],
++    position: f64,
++    length: f64,
++) {
++    for ((output, &from), &to) in output.iter_mut().zip(from).zip(to) {
++        *output = from + position * (to - from) / length;
++    }
++}
++
++fn single_precision_slot(
++    output: &mut [f64; QMF_SUBBANDS],
+     timeslot: usize,
+-    previous: Option<f64>,
+-    first: f64,
+-    second: Option<f64>,
++    previous: Option<&[f64; QMF_SUBBANDS]>,
++    first: &[f64; QMF_SUBBANDS],
++    second: Option<&[f64; QMF_SUBBANDS]>,
+     slope: Slope,
+     offsets: &[Option<u8>],
+-) -> f64 {
++) {
+     match slope {
+         Slope::Steep => {
+             // Parsed steep offsets are one-based.
+-            if timeslot + 1 < usize::from(offsets[0].unwrap_or(u8::MAX)) {
+-                previous.unwrap_or(first)
++            *output = if timeslot + 1 < usize::from(offsets[0].unwrap_or(u8::MAX)) {
++                *previous.unwrap_or(first)
+             } else if let Some(second) = second
+                 && timeslot + 1 >= usize::from(offsets[1].unwrap_or(u8::MAX))
+             {
+-                second
++                *second
+             } else {
+-                first
+-            }
++                *first
++            };
+         }
+         Slope::Smooth => {
+             let midpoint = MATRIX_TIMESLOTS / 2;
+-            if let Some(second) = second {
+-                match timeslot.cmp(&midpoint) {
+-                    Ordering::Less => previous.map_or(first, |previous| {
+-                        single_precision_blend(previous, first, timeslot + 1, midpoint)
+-                    }),
+-                    Ordering::Equal => first,
+-                    Ordering::Greater => {
+-                        single_precision_blend(first, second, timeslot - midpoint, midpoint)
+-                    }
++            let (from, to, position, span) = match (second, timeslot.cmp(&midpoint)) {
++                (None, _) => (previous, first, timeslot + 1, MATRIX_TIMESLOTS),
++                (Some(_), Ordering::Less) => (previous, first, timeslot + 1, midpoint),
++                (Some(_), Ordering::Equal) => (None, first, 0, midpoint),
++                (Some(second), Ordering::Greater) => {
++                    (Some(first), second, timeslot - midpoint, midpoint)
+                 }
+-            } else {
+-                previous.map_or(first, |previous| {
+-                    single_precision_blend(previous, first, timeslot + 1, MATRIX_TIMESLOTS)
+-                })
++            };
++            let Some(from) = from else {
++                *output = *to;
++                return;
++            };
++            let alpha = position as f32 * (1.0 / span as f32);
++            for ((output, &from), &to) in output.iter_mut().zip(from).zip(to) {
++                *output = f64::from(alpha * to as f32 + (1.0 - alpha) * from as f32);
+             }
+         }
+     }
+ }
+ 
+-fn single_precision_blend(previous: f64, current: f64, position: usize, span: usize) -> f64 {
+-    let alpha = position as f32 * (1.0 / span as f32);
+-    let previous = (1.0 - alpha) * previous as f32;
+-    let current = alpha * current as f32;
+-    f64::from(current + previous)
+-}
+-
+ /// Reconstructs basis-row QMF values by clause 6.6.6 complex matrix multiplication.
+ ///
+ /// Inputs use `[channel][timeslot][subband]`; matrices use
+@@ -539,9 +519,11 @@ pub fn reconstruct_basis_qmf(
+     for (object_index, object) in matrices.iter().enumerate() {
+         for (channel_index, channel_matrix) in object.iter().enumerate() {
+             for (timeslot, coefficients) in channel_matrix.iter().enumerate() {
+-                for (subband, coefficient) in coefficients.iter().copied().enumerate() {
+-                    outputs[object_index][timeslot][subband] +=
+-                        inputs[channel_index][timeslot][subband] * coefficient;
++                let output = &mut outputs[object_index][timeslot];
++                let input = &inputs[channel_index][timeslot];
++                for ((output, input), &coefficient) in output.iter_mut().zip(input).zip(coefficients)
++                {
++                    *output += input * coefficient;
+                 }
+             }
+         }
+@@ -549,6 +531,45 @@ pub fn reconstruct_basis_qmf(
+     Ok(outputs)
+ }
+ 
++/// [`reconstruct_basis_qmf`] for matrices in decoding order, `[row][timeslot][channel][subband]`.
++pub(crate) fn reconstruct_rows(
++    inputs: &[Vec<[Complex64; QMF_SUBBANDS]>],
++    matrices: &[&[Vec<[f64; QMF_SUBBANDS]>]],
++) -> Result<Vec<Vec<[Complex64; QMF_SUBBANDS]>>, ReconstructionError> {
++    let Some(first_input) = inputs.first() else {
++        return Err(ReconstructionError::InvalidChannelCount { count: 0 });
++    };
++    let timeslots = first_input.len();
++    if inputs.iter().any(|channel| channel.len() != timeslots)
++        || matrices.iter().any(|row| {
++            row.len() != timeslots || row.iter().any(|slot| slot.len() != inputs.len())
++        })
++    {
++        return Err(ReconstructionError::DimensionMismatch {
++            context: "object reconstruction",
++        });
++    }
++    Ok(matrices
++        .iter()
++        .map(|row| {
++            row.iter()
++                .enumerate()
++                .map(|(timeslot, slot)| {
++                    let mut output = [Complex64::ZERO; QMF_SUBBANDS];
++                    for (input, coefficients) in inputs.iter().zip(slot) {
++                        let input = &input[timeslot];
++                        for band in 0..QMF_SUBBANDS {
++                            output[band].re += input[band].re * coefficients[band];
++                            output[band].im += input[band].im * coefficients[band];
++                        }
++                    }
++                    output
++                })
++                .collect()
++        })
++        .collect())
++}
++
+ fn validate_symbols(symbols: &[u16], steps: u16) -> Result<(), ReconstructionError> {
+     for &value in symbols {
+         if value >= steps {
+diff --git a/crates/openjoc-qmf/src/fft.rs b/crates/openjoc-qmf/src/fft.rs
+new file mode 100644
+index 0000000..c6c4777
+--- /dev/null
++++ b/crates/openjoc-qmf/src/fft.rs
+@@ -0,0 +1,153 @@
++//! Unnormalized inverse complex FFT (positive exponent) for power-of-two sizes.
++
++use std::f64::consts::PI;
++
++/// Split-complex Stockham radix-4 (plus one radix-2) transform of `N` points.
++#[derive(Debug)]
++pub struct InverseFft<const N: usize> {
++    /// `e^(2 pi i p / n)` for its powers 1..=3, stage by stage.
++    twiddles: Vec<[[f64; 2]; 3]>,
++}
++
++impl<const N: usize> InverseFft<N> {
++    #[must_use]
++    pub fn new() -> Self {
++        assert!(N.is_power_of_two());
++        let mut twiddles = Vec::new();
++        let mut n = N;
++        while n >= 4 {
++            for p in 0..n / 4 {
++                twiddles.push(std::array::from_fn(|k| {
++                    let angle = 2.0 * PI * ((k + 1) * p) as f64 / n as f64;
++                    [angle.cos(), angle.sin()]
++                }));
++            }
++            n /= 4;
++        }
++        Self { twiddles }
++    }
++
++    pub fn process(&self, re: &mut [f64; N], im: &mut [f64; N]) {
++        let (mut re2, mut im2) = ([0.0; N], [0.0; N]);
++        let (mut n, mut s, mut offset, mut swapped) = (N, 1, 0, false);
++        while n > 1 {
++            let (xr, xi, yr, yi) = if swapped {
++                (&re2, &im2, &mut *re, &mut *im)
++            } else {
++                (&*re, &*im, &mut re2, &mut im2)
++            };
++            if n >= 4 {
++                let m = n / 4;
++                let twiddles = &self.twiddles[offset..offset + m];
++                if s == 1 && m % 2 == 0 {
++                    radix_four_first(xr, xi, yr, yi, m, twiddles);
++                } else {
++                    radix_four(xr, xi, yr, yi, m, s, twiddles);
++                }
++                offset += m;
++                n = m;
++                s *= 4;
++            } else {
++                let (ar, br) = xr.split_at(N / 2);
++                let (ai, bi) = xi.split_at(N / 2);
++                for q in 0..N / 2 {
++                    yr[q] = ar[q] + br[q];
++                    yi[q] = ai[q] + bi[q];
++                    yr[q + N / 2] = ar[q] - br[q];
++                    yi[q + N / 2] = ai[q] - bi[q];
++                }
++                n = 1;
++            }
++            swapped = !swapped;
++        }
++        if swapped {
++            *re = re2;
++            *im = im2;
++        }
++    }
++}
++
++impl<const N: usize> Default for InverseFft<N> {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++/// `radix_four` for `s == 1`, two butterflies at a time.
++fn radix_four_first(
++    xr: &[f64],
++    xi: &[f64],
++    yr: &mut [f64],
++    yi: &mut [f64],
++    m: usize,
++    twiddles: &[[[f64; 2]; 3]],
++) {
++    type Pair = [f64; 2];
++    let add = |a: Pair, b: Pair| [a[0] + b[0], a[1] + b[1]];
++    let sub = |a: Pair, b: Pair| [a[0] - b[0], a[1] - b[1]];
++    let mul = |a: Pair, b: Pair| [a[0] * b[0], a[1] * b[1]];
++    let (xr, xi) = (&xr[..4 * m], &xi[..4 * m]);
++    let outputs = yr[..4 * m].chunks_exact_mut(8).zip(yi[..4 * m].chunks_exact_mut(8));
++    for (pair, ((yr, yi), w)) in outputs.zip(twiddles.chunks_exact(2)).enumerate() {
++        let load = |x: &[f64], k: usize| [x[2 * pair + k * m], x[2 * pair + 1 + k * m]];
++        let (ar, br, cr, dr) = (load(xr, 0), load(xr, 1), load(xr, 2), load(xr, 3));
++        let (ai, bi, ci, di) = (load(xi, 0), load(xi, 1), load(xi, 2), load(xi, 3));
++        let (acr, aci, amr, ami) = (add(ar, cr), add(ai, ci), sub(ar, cr), sub(ai, ci));
++        let (bdr, bdi) = (add(br, dr), add(bi, di));
++        // i (b - d)
++        let (jr, ji) = (sub(di, bi), sub(br, dr));
++        let turn = |k: usize, r: Pair, i: Pair| {
++            let (wr, wi) = ([w[0][k][0], w[1][k][0]], [w[0][k][1], w[1][k][1]]);
++            (sub(mul(r, wr), mul(i, wi)), add(mul(r, wi), mul(i, wr)))
++        };
++        let (y0r, y0i) = (add(acr, bdr), add(aci, bdi));
++        let (y1r, y1i) = turn(0, add(amr, jr), add(ami, ji));
++        let (y2r, y2i) = turn(1, sub(acr, bdr), sub(aci, bdi));
++        let (y3r, y3i) = turn(2, sub(amr, jr), sub(ami, ji));
++        yr.copy_from_slice(&[y0r[0], y1r[0], y2r[0], y3r[0], y0r[1], y1r[1], y2r[1], y3r[1]]);
++        yi.copy_from_slice(&[y0i[0], y1i[0], y2i[0], y3i[0], y0i[1], y1i[1], y2i[1], y3i[1]]);
++    }
++}
++
++fn quarters(x: &[f64], m: usize, s: usize, p: usize) -> [&[f64]; 4] {
++    std::array::from_fn(|k| &x[s * (p + k * m)..][..s])
++}
++
++fn radix_four(
++    xr: &[f64],
++    xi: &[f64],
++    yr: &mut [f64],
++    yi: &mut [f64],
++    m: usize,
++    s: usize,
++    twiddles: &[[[f64; 2]; 3]],
++) {
++    for (p, &[w1, w2, w3]) in twiddles.iter().enumerate() {
++        let [ar, br, cr, dr] = quarters(xr, m, s, p);
++        let [ai, bi, ci, di] = quarters(xi, m, s, p);
++        let (y0r, rest) = yr[4 * s * p..][..4 * s].split_at_mut(s);
++        let (y1r, rest) = rest.split_at_mut(s);
++        let (y2r, y3r) = rest.split_at_mut(s);
++        let (y0i, rest) = yi[4 * s * p..][..4 * s].split_at_mut(s);
++        let (y1i, rest) = rest.split_at_mut(s);
++        let (y2i, y3i) = rest.split_at_mut(s);
++        for q in 0..s {
++            let (acr, aci) = (ar[q] + cr[q], ai[q] + ci[q]);
++            let (amr, ami) = (ar[q] - cr[q], ai[q] - ci[q]);
++            let (bdr, bdi) = (br[q] + dr[q], bi[q] + di[q]);
++            // i (b - d)
++            let (jr, ji) = (di[q] - bi[q], br[q] - dr[q]);
++            y0r[q] = acr + bdr;
++            y0i[q] = aci + bdi;
++            let (r, i) = (amr + jr, ami + ji);
++            y1r[q] = r * w1[0] - i * w1[1];
++            y1i[q] = r * w1[1] + i * w1[0];
++            let (r, i) = (acr - bdr, aci - bdi);
++            y2r[q] = r * w2[0] - i * w2[1];
++            y2i[q] = r * w2[1] + i * w2[0];
++            let (r, i) = (amr - jr, ami - ji);
++            y3r[q] = r * w3[0] - i * w3[1];
++            y3i[q] = r * w3[1] + i * w3[0];
++        }
++    }
++}
+diff --git a/crates/openjoc-qmf/src/lib.rs b/crates/openjoc-qmf/src/lib.rs
+index f20fc5b..d72da41 100644
+--- a/crates/openjoc-qmf/src/lib.rs
++++ b/crates/openjoc-qmf/src/lib.rs
+@@ -6,8 +6,11 @@ use num_complex::Complex64;
+ use std::f64::consts::PI;
+ use std::sync::OnceLock;
+ 
++mod fft;
+ mod radix_four;
+ 
++pub use fft::InverseFft;
++
+ pub use radix_four::SinglePrecisionQmf64;
+ 
+ /// Number of complex QMF subbands mandated by clause 7.4.
+@@ -17,9 +20,6 @@ pub const QMF_ROUNDTRIP_LATENCY_SAMPLES: usize = 577;
+ /// Length of the normative prototype and analysis state.
+ pub const QMF_LENGTH: usize = 640;
+ const SYNTHESIS_LENGTH: usize = 2 * QMF_LENGTH;
+-const ANALYSIS_TILE_WIDTH: usize = 8;
+-const SYNTHESIS_TILE_WIDTH: usize = 8;
+-const PHASE_TABLE_LENGTH: usize = QMF_BANDS * (2 * QMF_BANDS);
+ 
+ #[allow(dead_code)]
+ mod generated {
+@@ -38,77 +38,99 @@ fn prototype_f64() -> &'static [f64] {
+     })
+ }
+ 
+-fn analysis_phase(subband: usize, folded_index: usize) -> Complex64 {
+-    let angle = PI * (subband as f64 + 0.5) * (folded_index as f64 - 0.5) / QMF_BANDS as f64;
+-    Complex64::from_polar(1.0, angle)
++/// Twiddles of the 64-point FFT form of clause 7: the 64 odd frequencies
++/// `w_k = pi (2k + 1) / 128` of a 128-sample real block.
++struct Transform {
++    fft: InverseFft<QMF_BANDS>,
++    /// `e^(i pi m / 64)`
++    shift: [Complex64; QMF_BANDS],
++    /// `e^(i w_k)`
++    step: [Complex64; QMF_BANDS],
++    /// `e^(-i w_k / 2)`
++    analysis: [Complex64; QMF_BANDS],
++    /// `shift`, `step` and `e^(-i 127.5 w_k)` as separate real and imaginary rows
++    shift_split: [[f64; QMF_BANDS]; 2],
++    step_split: [[f64; QMF_BANDS]; 2],
++    synthesis_split: [[f64; QMF_BANDS]; 2],
+ }
+ 
+-fn analysis_phases() -> &'static [[Complex64; ANALYSIS_TILE_WIDTH]] {
+-    static PHASES: OnceLock<Box<[[Complex64; ANALYSIS_TILE_WIDTH]]>> = OnceLock::new();
+-    PHASES.get_or_init(|| {
+-        let mut phases =
+-            vec![[Complex64::ZERO; ANALYSIS_TILE_WIDTH]; PHASE_TABLE_LENGTH / ANALYSIS_TILE_WIDTH]
+-                .into_boxed_slice();
+-        for (tile_index, tile) in phases.chunks_exact_mut(2 * QMF_BANDS).enumerate() {
+-            for (folded_index, row) in tile.iter_mut().enumerate() {
+-                for (lane, phase) in row.iter_mut().enumerate() {
+-                    *phase = analysis_phase(tile_index * ANALYSIS_TILE_WIDTH + lane, folded_index);
+-                }
+-            }
++fn transform() -> &'static Transform {
++    static TRANSFORM: OnceLock<Transform> = OnceLock::new();
++    TRANSFORM.get_or_init(|| {
++        let phase = |scale: f64| {
++            std::array::from_fn(|k| {
++                Complex64::from_polar(1.0, PI * (2 * k + 1) as f64 / 128.0 * scale)
++            })
++        };
++        let split = |x: &[Complex64; QMF_BANDS]| [x.map(|v| v.re), x.map(|v| v.im)];
++        let shift = std::array::from_fn(|m| Complex64::from_polar(1.0, PI * m as f64 / 64.0));
++        let step = phase(1.0);
++        Transform {
++            fft: InverseFft::new(),
++            shift_split: split(&shift),
++            step_split: split(&step),
++            synthesis_split: split(&phase(-127.5)),
++            shift,
++            step,
++            analysis: phase(-0.5),
+         }
+-        phases
+     })
+ }
+ 
+-fn synthesis_phase(sample_index: usize, subband: usize) -> Complex64 {
+-    // Clause 7.3 centers the synthesis index at j - 128 + 1/2.
+-    let angle = PI / 256.0 * (2 * subband + 1) as f64 * (2.0 * sample_index as f64 - 255.0);
+-    Complex64::from_polar(1.0, angle)
+-}
+-
+-struct SynthesisPhaseTile {
+-    real: [f64; SYNTHESIS_TILE_WIDTH],
+-    imag: [f64; SYNTHESIS_TILE_WIDTH],
+-}
+-
+-fn synthesis_phases() -> &'static [SynthesisPhaseTile] {
+-    static PHASES: OnceLock<Vec<SynthesisPhaseTile>> = OnceLock::new();
+-    PHASES.get_or_init(|| {
+-        (0..PHASE_TABLE_LENGTH / SYNTHESIS_TILE_WIDTH)
+-            .map(|index| {
+-                let sample_start = index / QMF_BANDS * SYNTHESIS_TILE_WIDTH;
+-                let band = index % QMF_BANDS;
+-                let phases: [Complex64; SYNTHESIS_TILE_WIDTH] =
+-                    std::array::from_fn(|lane| synthesis_phase(sample_start + lane, band));
+-                SynthesisPhaseTile {
+-                    real: phases.map(|phase| phase.re),
+-                    imag: phases.map(|phase| phase.im),
+-                }
+-            })
+-            .collect()
++/// `sum over n of folded[n] e^(i w_k (n - 1/2))`
++fn analyze_subbands(folded: &[f64; 2 * QMF_BANDS]) -> [Complex64; QMF_BANDS] {
++    let t = transform();
++    let (mut re, mut im) = ([0.0; QMF_BANDS], [0.0; QMF_BANDS]);
++    for m in 0..QMF_BANDS {
++        let (even, odd, w) = (folded[2 * m], folded[2 * m + 1], t.shift[m]);
++        re[m] = even * w.re - odd * w.im;
++        im[m] = even * w.im + odd * w.re;
++    }
++    t.fft.process(&mut re, &mut im);
++    std::array::from_fn(|k| {
++        let mirror = QMF_BANDS - 1 - k;
++        let even = Complex64::new(re[k] + re[mirror], im[k] - im[mirror]);
++        let odd = Complex64::new(im[k] + im[mirror], re[mirror] - re[k]);
++        t.analysis[k] * (even + t.step[k] * odd) * 0.5
+     })
+ }
+ 
++/// `Re(sum over k of subbands[k] e^(i w_k (n - 127.5))) / 64`
+ fn synthesize_samples(subbands: &[Complex64; QMF_BANDS], output: &mut [f64]) {
+-    // With finite phases, an all-zero slot produces only +0 accumulators.
+-    // The caller still advances and folds the synthesis history.
+     if subbands.iter().all(|value| *value == Complex64::ZERO) {
+         output.fill(0.0);
+         return;
+     }
+-    // Adjacent lanes accumulate independent samples, allowing SIMD without
+-    // changing the subband addition order of any individual sample.
+-    for (samples, phases) in output
+-        .chunks_exact_mut(SYNTHESIS_TILE_WIDTH)
+-        .zip(synthesis_phases().chunks_exact(QMF_BANDS))
+-    {
+-        let mut sums = [0.0; SYNTHESIS_TILE_WIDTH];
+-        for (value, row) in subbands.iter().zip(phases) {
+-            for (lane, sample) in sums.iter_mut().enumerate() {
+-                *sample += (value.re * row.real[lane] - value.im * row.imag[lane]) / 64.0;
+-            }
+-        }
+-        samples.copy_from_slice(&sums);
++    let t = transform();
++    let w = &t.synthesis_split;
++    let (mut ar, mut ai) = ([0.0; QMF_BANDS], [0.0; QMF_BANDS]);
++    for k in 0..QMF_BANDS {
++        let value = subbands[k];
++        ar[k] = value.re * w[0][k] - value.im * w[1][k];
++        ai[k] = value.re * w[1][k] + value.im * w[0][k];
++    }
++    // The mirrored band, conjugated by the signs below
++    let (mut br, mut bi) = ([0.0; QMF_BANDS], [0.0; QMF_BANDS]);
++    for k in 0..QMF_BANDS {
++        br[k] = ar[QMF_BANDS - 1 - k];
++        bi[k] = ai[QMF_BANDS - 1 - k];
++    }
++    let (mut re, mut im) = ([0.0; QMF_BANDS], [0.0; QMF_BANDS]);
++    let w = &t.step_split;
++    for k in 0..QMF_BANDS {
++        let (dr, di) = (ar[k] - br[k], ai[k] + bi[k]);
++        re[k] = ar[k] + br[k] - (w[0][k] * di + w[1][k] * dr);
++        im[k] = ai[k] - bi[k] + (w[0][k] * dr - w[1][k] * di);
++    }
++    t.fft.process(&mut re, &mut im);
++    let w = &t.shift_split;
++    for m in 0..QMF_BANDS {
++        ar[m] = (re[m] * w[0][m] - im[m] * w[1][m]) * (1.0 / 128.0);
++        ai[m] = (re[m] * w[1][m] + im[m] * w[0][m]) * (1.0 / 128.0);
++    }
++    for (pair, (&even, &odd)) in output.chunks_exact_mut(2).zip(ar.iter().zip(&ai)) {
++        pair[0] = even;
++        pair[1] = odd;
+     }
+ }
+ 
+@@ -116,7 +138,9 @@ fn synthesize_samples(subbands: &[Complex64; QMF_BANDS], output: &mut [f64]) {
+ #[derive(Clone, Debug)]
+ pub struct ReferenceQmf64F64 {
+     analysis_state: [f64; QMF_LENGTH],
++    /// Ring of 128-sample blocks, newest at `synthesis_head`.
+     synthesis_state: [f64; SYNTHESIS_LENGTH],
++    synthesis_head: usize,
+ }
+ 
+ impl ReferenceQmf64F64 {
+@@ -126,6 +150,7 @@ impl ReferenceQmf64F64 {
+         Self {
+             analysis_state: [0.0; QMF_LENGTH],
+             synthesis_state: [0.0; SYNTHESIS_LENGTH],
++            synthesis_head: 0,
+         }
+     }
+ 
+@@ -158,45 +183,43 @@ impl ReferenceQmf64F64 {
+             }
+         }
+ 
+-        let mut subbands = [Complex64::ZERO; QMF_BANDS];
+         if folded.iter().all(|&sample| sample == 0.0) {
+-            return subbands;
+-        }
+-        for (outputs, tile) in subbands
+-            .chunks_exact_mut(ANALYSIS_TILE_WIDTH)
+-            .zip(analysis_phases().chunks_exact(folded.len()))
+-        {
+-            let mut sums = [Complex64::ZERO; ANALYSIS_TILE_WIDTH];
+-            for (sample, phases) in folded.iter().copied().zip(tile) {
+-                for (output, phase) in sums.iter_mut().zip(phases) {
+-                    *output += Complex64::new(sample * phase.re, sample * phase.im);
+-                }
+-            }
+-            outputs.copy_from_slice(&sums);
++            return [Complex64::ZERO; QMF_BANDS];
+         }
+-        subbands
++        analyze_subbands(&folded)
+     }
+ 
+     /// Applies clauses 7.3 pseudocode 13 through 17 to one complex timeslot.
+     #[must_use]
+     pub fn synthesize(&mut self, subbands: &[Complex64; QMF_BANDS]) -> [f64; QMF_BANDS] {
+-        self.synthesis_state
+-            .copy_within(0..SYNTHESIS_LENGTH - 2 * QMF_BANDS, 2 * QMF_BANDS);
+-
+-        synthesize_samples(subbands, &mut self.synthesis_state[..2 * QMF_BANDS]);
++        const FOLDS: usize = QMF_LENGTH / QMF_BANDS;
++        self.synthesis_head = (self.synthesis_head + FOLDS - 1) % FOLDS;
++        let newest = self.synthesis_head * 2 * QMF_BANDS;
++        synthesize_samples(
++            subbands,
++            &mut self.synthesis_state[newest..newest + 2 * QMF_BANDS],
++        );
+ 
+         let mut pcm = [0.0; QMF_BANDS];
+-        let prototype = prototype_f64();
+-        for (timeslot, output) in pcm.iter_mut().enumerate() {
+-            for fold in 0..QMF_LENGTH / QMF_BANDS {
+-                let window_index = fold * QMF_BANDS + timeslot;
+-                let synthesis_index = if fold % 2 == 0 {
+-                    2 * fold * QMF_BANDS + timeslot
+-                } else {
+-                    2 * (fold - 1) * QMF_BANDS + 3 * QMF_BANDS + timeslot
+-                };
+-                *output += self.synthesis_state[synthesis_index] * prototype[window_index];
++        let prototype: &[f64; QMF_LENGTH] = prototype_f64().try_into().expect("prototype length");
++        let folds: [(&[f64; QMF_BANDS], &[f64; QMF_BANDS]); FOLDS] = std::array::from_fn(|fold| {
++            let block = (self.synthesis_head + fold) % FOLDS;
++            let start = (2 * block + fold % 2) * QMF_BANDS;
++            (
++                self.synthesis_state[start..][..QMF_BANDS].try_into().expect("one block"),
++                prototype[fold * QMF_BANDS..][..QMF_BANDS].try_into().expect("one block"),
++            )
++        });
++        // Four outputs at a time stay in registers across the folds.
++        for (group, output) in pcm.chunks_exact_mut(4).enumerate() {
++            let mut sum = [0.0; 4];
++            for (state, window) in &folds {
++                let (state, window) = (&state[4 * group..][..4], &window[4 * group..][..4]);
++                for lane in 0..4 {
++                    sum[lane] += state[lane] * window[lane];
++                }
+             }
++            output.copy_from_slice(&sum);
+         }
+         pcm
+     }
+@@ -212,6 +235,17 @@ impl Default for ReferenceQmf64F64 {
+ mod tests {
+     use super::*;
+ 
++    fn analysis_phase(subband: usize, folded_index: usize) -> Complex64 {
++        let angle = PI * (subband as f64 + 0.5) * (folded_index as f64 - 0.5) / QMF_BANDS as f64;
++        Complex64::from_polar(1.0, angle)
++    }
++
++    fn synthesis_phase(sample_index: usize, subband: usize) -> Complex64 {
++        // Clause 7.3 centers the synthesis index at j - 128 + 1/2.
++        let angle = PI / 256.0 * (2 * subband + 1) as f64 * (2.0 * sample_index as f64 - 255.0);
++        Complex64::from_polar(1.0, angle)
++    }
++
+     const IMPULSE_POSITIONS: [usize; 5] = [0, 1, 31, 32, 63];
+ 
+     fn analyze_indexed_reference(
+@@ -267,14 +301,12 @@ mod tests {
+         let expected = analyze_indexed_reference(reference, pcm);
+         let actual = candidate.analyze(pcm);
+         for (subband, (actual, expected)) in actual.iter().zip(expected.iter()).enumerate() {
+-            assert_eq!(
+-                actual.re.to_bits(),
+-                expected.re.to_bits(),
++            assert!(
++                (actual.re - expected.re).abs() < 1e-11,
+                 "real component differs at block {block_index}, subband {subband}"
+             );
+-            assert_eq!(
+-                actual.im.to_bits(),
+-                expected.im.to_bits(),
++            assert!(
++                (actual.im - expected.im).abs() < 1e-11,
+                 "imaginary component differs at block {block_index}, subband {subband}"
+             );
+         }
+@@ -303,7 +335,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn tiled_synthesis_matches_original_sample_order_bits() {
++    fn fft_synthesis_matches_direct_equation() {
+         let mut output = [0.0; 2 * QMF_BANDS];
+         for block_index in 0..128 {
+             let real = deterministic_block(block_index);
+@@ -321,9 +353,8 @@ mod tests {
+                 for (band, value) in subbands.iter().enumerate() {
+                     expected += (value * synthesis_phase(sample_index, band)).re / 64.0;
+                 }
+-                assert_eq!(
+-                    actual.to_bits(),
+-                    expected.to_bits(),
++                assert!(
++                (actual - expected).abs() < 1e-11,
+                     "synthesis bits at block {block_index}, sample {sample_index}"
+                 );
+             }
+@@ -331,7 +362,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn tiled_analysis_matches_original_indexed_f64_bits() {
++    fn fft_analysis_matches_direct_equation() {
+         let mut candidate = ReferenceQmf64F64::new();
+         let mut reference = ReferenceQmf64F64::new();
+         let mut block_index = 0;
+diff --git a/crates/openjoc-render/src/final_linked_gain.rs b/crates/openjoc-render/src/final_linked_gain.rs
+index c3da216..2c40bbf 100644
+--- a/crates/openjoc-render/src/final_linked_gain.rs
++++ b/crates/openjoc-render/src/final_linked_gain.rs
+@@ -288,6 +288,11 @@ impl FinalLinkedGain {
+                     actual: channel.len(),
+                 });
+             }
++            // A sample beyond the f32 range is not finite there either.
++            let finite = |sample: &f64| (*sample as f32).abs() <= f32::MAX;
++            if channel.iter().fold(true, |all, sample| all & finite(sample)) {
++                continue;
++            }
+             for (sample_index, &sample) in channel.iter().enumerate() {
+                 if !sample.is_finite() || !(sample as f32).is_finite() {
+                     return Err(FinalLinkedGainError::NonFiniteSample {
+@@ -331,11 +336,20 @@ impl FinalLinkedGain {
+         let mut peak = 0.0_f32;
+         for (channel_index, active) in self.active_channels.iter().copied().enumerate() {
+             if active {
+-                for &sample in
+-                    &channels[channel_index][block_start..block_start + self.block_length]
+-                {
+-                    peak = peak.max(sample as f32).max(-(sample as f32));
++                // Every sample is finite here, so plain comparisons do.
++                let block = &channels[channel_index][block_start..block_start + self.block_length];
++                let larger = |a: f32, b: f32| if a > b { a } else { b };
++                let mut lanes = [0.0_f32; 4];
++                let mut chunks = block.chunks_exact(4);
++                for chunk in &mut chunks {
++                    for lane in 0..4 {
++                        lanes[lane] = larger((chunk[lane] as f32).abs(), lanes[lane]);
++                    }
+                 }
++                for &sample in chunks.remainder() {
++                    lanes[0] = larger((sample as f32).abs(), lanes[0]);
++                }
++                peak = lanes.into_iter().fold(peak, larger);
+             }
+         }
+ 
+@@ -345,8 +359,15 @@ impl FinalLinkedGain {
+                 continue;
+             }
+             {
+-                let previous_history = &self.previous_audio_history[channel_index];
+-                let history = &mut self.audio_history[channel_index];
++                let length = self.block_length;
++                let previous_history = &self.previous_audio_history[channel_index][..length];
++                let history = &mut self.audio_history[channel_index][..length];
++                let rising = &self.window[..length];
++                let mut falling = [0.0_f32; MAX_WINDOW_SAMPLES];
++                for (value, &window) in falling.iter_mut().zip(rising.iter().rev()) {
++                    *value = window;
++                }
++                let falling = &falling[..length];
+                 // Capture the current block before writing the delayed output;
+                 // the previous-history plane supplies Xhist for this write.
+                 for (sample_index, source) in channels[channel_index]
+@@ -363,14 +384,14 @@ impl FinalLinkedGain {
+                 {
+                     let old_term = f32_mul(
+                         f32_mul(
+-                            self.window[self.block_length - 1 - sample_index],
++                            falling[sample_index],
+                             previous_history[sample_index],
+                         ),
+                         old_norm,
+                     );
+                     let new_term = f32_mul(
+                         f32_mul(previous_history[sample_index], new_norm),
+-                        self.window[sample_index],
++                        rising[sample_index],
+                     );
+                     *destination = f64::from(f32_mul(f32_add(old_term, new_term), 256.0));
+                 }
+@@ -463,22 +484,22 @@ fn generate_window(block_length: usize) -> [f32; MAX_WINDOW_SAMPLES] {
+     window
+ }
+ 
+-#[inline(never)]
++#[inline(always)]
+ fn f32_add(left: f32, right: f32) -> f32 {
+     left + right
+ }
+ 
+-#[inline(never)]
++#[inline(always)]
+ fn f32_sub(left: f32, right: f32) -> f32 {
+     left - right
+ }
+ 
+-#[inline(never)]
++#[inline(always)]
+ fn f32_mul(left: f32, right: f32) -> f32 {
+     left * right
+ }
+ 
+-#[inline(never)]
++#[inline(always)]
+ fn f64_to_f32(value: f64) -> f32 {
+     value as f32
+ }
+diff --git a/crates/openjoc-scene/src/joc_spatial_bridge.rs b/crates/openjoc-scene/src/joc_spatial_bridge.rs
+index fca5e0c..e0127ab 100644
+--- a/crates/openjoc-scene/src/joc_spatial_bridge.rs
++++ b/crates/openjoc-scene/src/joc_spatial_bridge.rs
+@@ -2640,6 +2640,28 @@ impl GainScheduler {
+         value
+     }
+ 
++    /// Adds `gain * input` to `output` for one block.
++    fn accumulate(&mut self, input: &[f64], output: &mut [f64]) {
++        let mut done = 0;
++        while done < input.len() {
++            let (input, output) = (&input[done..], &mut output[done..]);
++            if self.remaining_quanta == 0 {
++                self.current = self.target;
++                if self.target != 0.0 {
++                    for (output, &input) in output.iter_mut().zip(input) {
++                        *output += self.target * input;
++                    }
++                }
++                return;
++            }
++            let run = (Q32 - self.phase).min(input.len());
++            for (output, &input) in output.iter_mut().zip(input).take(run) {
++                *output += self.next_sample() * input;
++            }
++            done += run;
++        }
++    }
++
+     /// Emits a block without allocating or resetting scheduler phase.
+     pub fn process(&mut self, output: &mut [f64]) {
+         for sample in output {
+@@ -2864,19 +2886,23 @@ impl JocSpatialBridge {
+             || self.schedulers.len() != active_count * layout.active_channel_count();
+         let reset_routes =
+             route_shape_changed || matches!(result.transition, SpatialBindingTransition::Init);
+-        let mut next_schedulers = if reset_routes {
++        let refresh_targets = reset_routes || result.event;
++        let mut next_schedulers = if !refresh_targets {
++            Vec::new()
++        } else if reset_routes {
+             (0..active_count * layout.active_channel_count())
+                 .map(|_| GainScheduler::new())
+                 .collect::<Vec<_>>()
+         } else {
+             self.schedulers.clone()
+         };
+-        let mut next_targets = if reset_routes {
++        let mut next_targets = if !refresh_targets {
++            Vec::new()
++        } else if reset_routes {
+             vec![vec![0.0; layout.active_channel_count()]; active_count]
+         } else {
+             self.targets.clone()
+         };
+-        let refresh_targets = reset_routes || result.event;
+         if refresh_targets {
+             for (index, target) in next_targets.iter_mut().enumerate() {
+                 let record = &snapshot.records[index];
+@@ -2922,26 +2948,20 @@ impl JocSpatialBridge {
+         for output in &mut *outputs {
+             output.fill(0.0);
+         }
+-        for sample in 0..block_length {
+-            for (coordinate, input_plane) in coordinates.iter().take(active_count).enumerate() {
+-                let input = input_plane[sample];
+-                for (channel, output) in outputs
+-                    .iter_mut()
+-                    .take(layout.active_channel_count())
+-                    .enumerate()
+-                {
+-                    let scheduler =
+-                        &mut self.schedulers[coordinate * layout.active_channel_count() + channel];
+-                    let gain = scheduler.next_sample();
+-                    if gain != 0.0 {
+-                        let value = output[sample] + gain * input;
+-                        output[sample] = value;
+-                        if !value.is_finite() {
+-                            output.fill(0.0);
+-                            return Err(SpatialBridgeError::NonFiniteOutput { channel, sample });
+-                        }
+-                    }
+-                }
++        let channel_count = layout.active_channel_count();
++        for (input, schedulers) in coordinates
++            .iter()
++            .take(active_count)
++            .zip(self.schedulers.chunks_exact_mut(channel_count.max(1)))
++        {
++            for (scheduler, output) in schedulers.iter_mut().zip(outputs.iter_mut()) {
++                scheduler.accumulate(&input[..block_length], &mut output[..block_length]);
++            }
++        }
++        for (channel, output) in outputs.iter_mut().take(channel_count).enumerate() {
++            if let Some(sample) = output.iter().position(|value| !value.is_finite()) {
++                output.fill(0.0);
++                return Err(SpatialBridgeError::NonFiniteOutput { channel, sample });
+             }
+         }
+         Ok(())
+diff --git a/crates/openjoc-scene/src/payload_decoder.rs b/crates/openjoc-scene/src/payload_decoder.rs
+index c7b62fb..a630101 100644
+--- a/crates/openjoc-scene/src/payload_decoder.rs
++++ b/crates/openjoc-scene/src/payload_decoder.rs
+@@ -310,6 +310,11 @@ impl PayloadDecoder {
+ 
+     /// Enables opt-in JOC reconstruction stage timing for performance reports.
+     /// The normal decode path leaves this disabled.
++    /// See [`JocDecoderState::skip_quadrature`].
++    pub fn skip_quadrature(&mut self) {
++        self.joc.skip_quadrature();
++    }
++
+     pub fn enable_reconstruction_timing(&mut self) {
+         self.reconstruction_timing_enabled = true;
+         self.joc.enable_reconstruction_timing();
+diff --git a/crates/openjoc-wasm/src/ffi.rs b/crates/openjoc-wasm/src/ffi.rs
+index 9161f10..025c596 100644
+--- a/crates/openjoc-wasm/src/ffi.rs
++++ b/crates/openjoc-wasm/src/ffi.rs
+@@ -7,10 +7,11 @@
+ 
+ use super::{Decoder, DecoderError, DecoderStatus, WasmRenderer, performance::PerformanceSummary};
+ use openjoc_api::BuiltinHrtf;
+-use openjoc_api::DialnormMode;
++use openjoc_api::{DialnormMode, DrcPolicy, OamdDecoderConfig, ValidationProfile};
+ use std::{
+     alloc::{Layout, alloc, dealloc},
+     cell::RefCell,
++    num::NonZeroU8,
+     panic::{AssertUnwindSafe, catch_unwind},
+     slice,
+ };
+@@ -236,6 +237,51 @@ pub extern "C" fn openjoc_wasm_decoder_create_with_speaker_layout(
+     store_decoder(Decoder::new_with_speaker_layout(dialnorm, layout))
+ }
+ 
++/// Creates a discrete speaker decoder with explicit policies: DRC off, line,
++/// RF or custom (0..=3), validation auto, ETSI or vendor (0..=2), and the OAMD
++/// trim configuration count (0 for the normative one).
++#[unsafe(no_mangle)]
++pub extern "C" fn openjoc_wasm_decoder_create_with_speaker_config(
++    dialnorm_mode: u32,
++    layout_code: u32,
++    drc_code: u32,
++    drc_boost: u32,
++    drc_cut: u32,
++    validation_code: u32,
++    oamd_trim: u32,
++) -> u32 {
++    let dialnorm = match dialnorm_mode {
++        0 => DialnormMode::Default,
++        1 => DialnormMode::Analog,
++        _ => return 0,
++    };
++    let Some(layout) = super::speaker_layout_for_code(layout_code) else {
++        return 0;
++    };
++    let percent = |value: u32| u8::try_from(value.min(100)).unwrap_or(100);
++    let drc = match drc_code {
++        0 => DrcPolicy::Disabled,
++        1 => DrcPolicy::Line,
++        2 => DrcPolicy::Rf,
++        3 => DrcPolicy::Custom {
++            boost_percent: percent(drc_boost),
++            cut_percent: percent(drc_cut),
++        },
++        _ => return 0,
++    };
++    let validation = match validation_code {
++        0 => ValidationProfile::Auto,
++        1 => ValidationProfile::EtsiStrict,
++        2 => ValidationProfile::ObservedVendorCompat,
++        _ => return 0,
++    };
++    let trim = u8::try_from(oamd_trim).ok().and_then(NonZeroU8::new);
++    let oamd = OamdDecoderConfig::with_trim_configuration_count(trim);
++    store_decoder(Decoder::new_with_speaker_config(
++        dialnorm, layout, drc, validation, oamd,
++    ))
++}
++
+ #[unsafe(no_mangle)]
+ pub extern "C" fn openjoc_wasm_decoder_destroy(handle: u32) {
+     let index = usize::try_from(handle)
+@@ -474,7 +520,7 @@ pub extern "C" fn openjoc_wasm_decoder_sample_rate(handle: u32) -> u32 {
+ #[unsafe(no_mangle)]
+ pub extern "C" fn openjoc_wasm_decoder_channel_count(handle: u32) -> u32 {
+     with_decoder(handle, |decoder| {
+-        u32::try_from(decoder.status().output_channels).unwrap_or(0)
++        u32::try_from(decoder.output_channels()).unwrap_or(0)
+     })
+     .unwrap_or(0)
+ }
+diff --git a/crates/openjoc-wasm/src/lib.rs b/crates/openjoc-wasm/src/lib.rs
+index bbd717e..4b6324e 100644
+--- a/crates/openjoc-wasm/src/lib.rs
++++ b/crates/openjoc-wasm/src/lib.rs
+@@ -8,7 +8,7 @@ mod stream;
+ 
+ use openjoc_api::{
+     BinauralConfig, BinauralLfePolicy, BuiltinHrtf, DialnormMode, DownmixPolicy, DrcPolicy,
+-    OpenJocConfig, OpenJocError, OpenJocPcmFrame, OpenJocSession, OpenJocStatus, RenderMode,
++    OamdDecoderConfig, OpenJocConfig, OpenJocError, OpenJocPcmFrame, OpenJocSession, OpenJocStatus, RenderMode,
+     SofaLoadLimits, ValidationProfile,
+ };
+ use performance::{TimingSample, summarize};
+@@ -19,7 +19,7 @@ const MAX_QUEUED_PCM_FRAMES: usize = 8;
+ const MAX_TIMING_SAMPLES: usize = 4096;
+ /// f64 values per exported object-position record:
+ /// `[object_index, start_sample, ramp_samples, x, y, z, active]`.
+-pub const OBJECT_POSITION_STRIDE: usize = 7;
++pub const OBJECT_POSITION_STRIDE: usize = 8;
+ /// Bound on buffered object-position values between two caller clears
+ /// (records × stride); records beyond it are dropped, never the audio.
+ const MAX_BUFFERED_OBJECT_POSITION_VALUES: usize = 262_144 * OBJECT_POSITION_STRIDE;
+@@ -227,6 +227,28 @@ impl Decoder {
+         )
+     }
+ 
++    /// Creates a discrete-speaker session with explicit decoder policies.
++    pub fn new_with_speaker_config(
++        dialnorm: DialnormMode,
++        layout: &'static str,
++        drc: DrcPolicy,
++        validation_profile: ValidationProfile,
++        oamd: OamdDecoderConfig,
++    ) -> Result<Self, DecoderError> {
++        let config = OpenJocConfig {
++            render_mode: RenderMode::Speaker,
++            speaker_layout: layout.to_owned(),
++            downmix: DownmixPolicy::Auto,
++            drc,
++            dialnorm,
++            validation_profile,
++            oamd,
++            ..OpenJocConfig::default()
++        };
++        let session = OpenJocSession::new(config).map_err(|error| map_openjoc_error(&error))?;
++        Ok(Self::from_session(session, Some(layout), None, false))
++    }
++
+     /// Creates a binaural session from caller-owned SOFA bytes.
+     pub fn new_with_dialnorm_renderer_and_custom_sofa(
+         dialnorm: DialnormMode,
+@@ -444,6 +466,10 @@ impl Decoder {
+         self.object_positions.clear();
+     }
+ 
++    pub(crate) fn output_channels(&self) -> usize {
++        self.session.output_info().channel_count
++    }
++
+     /// Returns a bounded status snapshot for UI and machine QA.
+     #[must_use]
+     pub fn status(&self) -> DecoderStatusSnapshot {
+@@ -623,6 +649,9 @@ impl Decoder {
+                 position.y,
+                 position.z,
+                 if position.active { 1.0 } else { 0.0 },
++                position
++                    .gain_db
++                    .map_or(0.0, |gain| 10_f64.powf(gain / 20.0)),
+             ]);
+         }
+         while let Some(frame) = self.session.receive_frame() {

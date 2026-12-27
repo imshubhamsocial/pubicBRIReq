@@ -11,7 +11,7 @@ and Phase 5 (Leptos) before those phases start.
 |-------|-----|---------------|---------|-------|
 | briq | 1 | vendor/briq/briq-simd.wasm (717 KB) | 22 | AudioWorklet (playback), main-thread compiler instance |
 | ash-core | 2 | vendor/ash-core/ash-core-simd.wasm (1.79 MB incl. hdf5-pure) | 100 | ASH workers, main thread |
-| upmix71-core | (own) | vendor/upmix71/*.wasm (2 variants) | 25 | worklet + synth |
+| briq-surround | (own) | vendor/briq-surround/*.wasm (2 variants) | 25 | worklet + synth |
 | app-core | (own) | vendor/app-core/app-core.wasm (23 KB) | 10 | main thread |
 | ui-core | — | vendor/ui-core/ (empty src/, stub) | 0 | — |
 
@@ -44,7 +44,7 @@ except explicitly-gated float reassociation (≤ −80 dB briq goldens,
   if an export disappears or changes signature.
 - Gates: tests/briq.mjs, tests/briq-compiler.mjs, tests/ash-core.mjs,
   tests/ash-wasm.py, tests/equivalence.py, tests/live-regression.py,
-  tests/upmix71-*.mjs — all green before Phase 1 starts.
+  tests/briq-surround-*.mjs — all green before Phase 1 starts.
 
 ### Phase 1 — cargo workspace, zero code motion
 - `native/Cargo.toml` workspace; member crates keep their own lib.rs and
@@ -57,7 +57,7 @@ except explicitly-gated float reassociation (≤ −80 dB briq goldens,
 
 ### Phase 2 — umbrella crate, feature-gated roles (the real merge)
 - `native/mybrir` with modules briq/ash/upmix/app behind features
-  `role-playback` (briq + upmix71 worklet surface), `role-worker`
+  `role-playback` (briq + briq-surround worklet surface), `role-worker`
   (ash synthesis surface), `role-main` (compiler + analyzer + sofa/npy).
 - Preserve every export name + ABI version per role binary; JS hosts keep
   loading by path, only the binary contents change. Namespace collisions

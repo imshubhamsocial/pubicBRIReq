@@ -1,0 +1,26 @@
+[package]
+name = "briq-surround"
+version = "2.0.0"
+edition = "2021"
+description = "Virtual-7.1 upmix + binaural fold core (rustfft, AudioWorklet WASM)"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm_simd = ["rustfft/wasm_simd", "realfft/wasm_simd"]
+
+[dependencies]
+rustfft.workspace = true
+realfft.workspace = true
+serde_json.workspace = true
+
+# WASM-only: talc dynamic allocator replaces dlmalloc in the shipped build.
+[target.'cfg(target_family = "wasm")'.dependencies]
+talc.workspace = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(upmix512)'] }
+
+# Release profile lives in the workspace root (native/Cargo.toml).

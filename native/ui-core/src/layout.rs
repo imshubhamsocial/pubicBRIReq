@@ -24,19 +24,20 @@ const POPOVERS: [(&str, &str); 3] = [
 const HOVER_OPEN_MS: i32 = 120;
 const HOVER_CLOSE_MS: i32 = 300;
 
-const TABS: [&str; 3] = ["analyze", "live", "mushra"];
+const TABS: [&str; 4] = ["analyze", "live", "mushra", "spatial"];
 const DOCKS: [&str; 2] = ["side", "bottom"];
 
 /// Open drawer id per `[tab][dock]`.
-type Drawers = [[Option<String>; 2]; 3];
+type Drawers = [[Option<String>; 2]; 4];
 
 /// Saved drawers per tab, `None` for tabs never saved.
-type Saved = [Option<[Option<String>; 2]>; 3];
+type Saved = [Option<[Option<String>; 2]>; 4];
 
 /// Tab for a saved name, including names from earlier layouts.
 pub fn tab_id(saved: &str) -> &'static str {
     match saved {
         "live" => "live",
+        "spatial" => "spatial",
         "mushra" | "binaural" => "mushra",
         _ => "analyze",
     }
@@ -53,7 +54,7 @@ fn restore_drawers(saved: Saved, narrow: bool) -> Drawers {
         return Drawers::default();
     }
     let id = |s: &str| Some(s.to_string());
-    let mut drawers: Drawers = [[id("files"), None], [None, None], [id("setup"), None]];
+    let mut drawers: Drawers = [[id("files"), None], [None, None], [id("setup"), None], [id("playlist"), None]];
     for (tab, saved) in drawers.iter_mut().zip(saved) {
         if let Some(saved) = saved {
             *tab = saved;
@@ -225,6 +226,7 @@ fn activate_tab(layout: &Shared, saved: &str, focus_button: bool) {
     // The meter loop may be asleep, so it cannot be relied on to notice the switch.
     call_global(&window, "syncMeterTap");
     call_global(&window, "syncFftTap");
+    crate::spatial::tab_changed();
     sync_drawers(layout);
     storage_set(&window, TAB_KEY, id);
     if id == "analyze" {
@@ -551,6 +553,7 @@ mod tests {
         for (saved, tab) in [
             ("analyze", "analyze"),
             ("live", "live"),
+            ("spatial", "spatial"),
             ("mushra", "mushra"),
             ("binaural", "mushra"),
             ("synthesize", "analyze"),
@@ -570,11 +573,11 @@ mod tests {
         assert_eq!(open_id(&fresh, "live", "side"), None);
         assert_eq!(
             to_json(&fresh),
-            r#"{"analyze":{"side":"files","bottom":null},"live":{"side":null,"bottom":null},"mushra":{"side":"setup","bottom":null}}"#
+            r#"{"analyze":{"side":"files","bottom":null},"live":{"side":null,"bottom":null},"mushra":{"side":"setup","bottom":null},"spatial":{"side":"playlist","bottom":null}}"#
         );
 
         // A saved tab replaces its defaults; Results is not restored.
-        let saved = [Some([None, id("peq")]), None, Some([None, id("results")])];
+        let saved = [Some([None, id("peq")]), None, Some([None, id("results")]), None];
         let restored = restore_drawers(saved.clone(), false);
         assert_eq!(open_id(&restored, "analyze", "side"), None);
         assert_eq!(open_id(&restored, "analyze", "bottom"), id("peq"));

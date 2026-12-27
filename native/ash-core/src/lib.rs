@@ -1374,7 +1374,7 @@ pub extern "C" fn eval_first_order_db(b0: f64, b1: f64, a1: f64, f: f64, fs: f64
     analyzer::eval_first_order_db(b0, b1, a1, f, fs)
 }
 
-/// Complex biquad response on a grid (js/upmix71.js LFE complex loop):
+/// Complex biquad response on a grid (js/briq-surround.js LFE complex loop):
 /// out_re/out_im/out_mag_sq f64[n], coeffs f64[5].
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]

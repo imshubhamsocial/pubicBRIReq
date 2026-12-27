@@ -89,7 +89,7 @@ Much of the synthesis speed comes from contributions by **tempora** (the 1.0.0 o
 - **Idle memory**: one-shot parsers and generation data are released instead of held — h5wasm is torn down after each SOFA parse (~30 MiB in heap snapshots), listener/room IRs are dropped to descriptors after synthesis and startup auto-load (reloaded from the parsed cache on demand), surround grid/BRIR-set data builds only on intent and drops on disable, the main-thread ash-core initializes lazily, the CTF reference matrix is unpinned once staged into workers, undo history keeps only the newest channel sets resident (older ones reload from their IDB blobs), and room sector data reloads on demand. Progress/meter DOM writes are throttled to ~10 fps so the main thread stays calm during generation and routing; the playback spectrum and the meters share one display rate (5–60 fps, 10 by default), and the spectrum draws only while audio plays on the graph, with 3 to 24 bands per octave.
 - **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the full analyzer chain (including octave smoothing) runs in a main-thread ash-core instance.
 
-The upmix71 virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test and the original JS path retained as fallback.
+The briq-surround virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test and the original JS path retained as fallback.
 
 ## Quick start
 
@@ -148,6 +148,16 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 - Hidden reference + ITU anchor in every deck; stimuli are shuffled, loudness-matched, rating-only (0–100)
 - **Reveal & Analyze** ranks your scores, sanity-checks anchor/reference, and applies the winner to the analyzer in one click; export results as JSON
 
+## Spatial player
+
+Plays E-AC-3 JOC object audio (`.ec3`, `.m4a`, `.mp4`) over up to 7.1.4 virtual speakers around you, on the **Spatial** tab.
+
+- **Speaker space:** drag to turn a room with a measurement head, the twelve speakers and the moving audio objects; solo, mute and level for every speaker.
+- **Your room:** *Renderer → Generate* builds the twelve speakers from any room and listener of the Room drawer. Without one, the listener's plain HRIRs are used.
+- **Your EQ and effects** apply after it, while live routing keeps its own BRIR.
+- **Playlists** with cover art stay in the browser; nothing is uploaded.
+- The decoder and renderer are Rust/WASM SIMD in a worker that exists only while a track is loaded.
+
 ## Live audio routing
 
 **Route any app's audio through the full DSP chain in real time** and monitor the processed result on your DAC or headphones. macOS example: point the source app at **BlackHole 2ch**, pick it as input here, choose your DAC as output.
@@ -163,7 +173,10 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 
 ### Recording
 
-Press **Record** on the Live tab to capture the selected input. The recording is the raw signal, before gain and effects, and works with or without live input running.
+Press **Record** on the Live tab and pick what to capture:
+
+- **Live input:** the raw signal of the selected input, before gain, BRIR and EQ, with or without live input running.
+- **Spatial player:** its binaural sound, before volume, EQ and effects. Start it before or during playback; pauses are left out, and one file can span several tracks.
 
 | Format | Options |
 |---|---|
@@ -217,8 +230,10 @@ native/             Rust workspace (cargo + trunk; built binaries land in vendor
   app-core/                   Analyzer adjuncts: parsers, exporters, undo/live/graph decisions, rexie IDB, rkyv catalog/targets
   ash-host/                   Generation orchestration, worker pool, shared memory, WebGPU (wasm-bindgen)
   ui-core/                    Layout (tabs, drawers, popovers, room picker), Leptos panels (PEQ/APO, preset library, live), theme, graph renderer, playback spectrum + meters
-  upmix71/                    7.1 upmix DSP + config params
-  recorder/                   Live input recorder: streaming FLAC/WAV/MP3/Opus/Vorbis encoders, runs in a worker
+  briq-surround/              7.1 upmix DSP + config params, 12-speaker fold
+  spatial/                    Spatial player worker (media reader, playback)
+  openjoc/                    patch and build of the E-AC-3 JOC decoder
+  recorder/                   Recorder: streaming FLAC/WAV/MP3/Opus/Vorbis encoders, runs in a worker
   sw-core/                    Service worker (generates sw.js)
   mybrir/                     Umbrella build (all roles -> vendor/)
 vendor/             Shipped WASM cores (SIMD128) + version stamps
@@ -249,7 +264,8 @@ ASH-Toolset synthesis follows upstream by Shanon Pearce; SOFA/HRTF data via
 [sofacoustics.org](https://sofacoustics.org) and the ASH catalog labs; DSP
 semantics from EffeTune; speaker targets after Olive, Toole/Floyd and Harman.
 Performance optimization contributions by **tempora**.
-upmix71 peak-estimator WASM port by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)).
+Object-audio decoding by [OpenJOC](https://github.com/chyinan/OpenJOC) (Apache-2.0), with changes in `native/openjoc/openjoc.patch`.
+briq-surround peak-estimator WASM port by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)).
 UI/theming adapted from [palipeli/pubicStaticBlog](https://github.com/palipeli/pubicStaticBlog).
 Link-preview image: `media/social-card.png`.
 

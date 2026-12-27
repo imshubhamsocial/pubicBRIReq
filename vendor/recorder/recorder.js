@@ -129,7 +129,7 @@ let recorder = (function(exports) {
                         const a = state0.a;
                         state0.a = 0;
                         try {
-                            return __wasm_bindgen_func_elem_1074(a, state0.b, arg0, arg1);
+                            return __wasm_bindgen_func_elem_1075(a, state0.b, arg0, arg1);
                         } finally {
                             state0.a = a;
                         }
@@ -223,7 +223,7 @@ let recorder = (function(exports) {
             }, arguments); },
             __wbindgen_generic_0000000000000001: function(arg0, arg1) {
                 // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 272, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_1058);
+                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_1059);
                 return ret;
             },
             __wbindgen_generic_0000000000000002: function(arg0, arg1) {
@@ -260,14 +260,14 @@ let recorder = (function(exports) {
         wasm.__wasm_bindgen_func_elem_157(arg0, arg1, arg2);
     }
 
-    function __wasm_bindgen_func_elem_1074(arg0, arg1, arg2, arg3) {
-        wasm.__wasm_bindgen_func_elem_1074(arg0, arg1, arg2, arg3);
+    function __wasm_bindgen_func_elem_1075(arg0, arg1, arg2, arg3) {
+        wasm.__wasm_bindgen_func_elem_1075(arg0, arg1, arg2, arg3);
     }
 
-    function __wasm_bindgen_func_elem_1058(arg0, arg1, arg2) {
+    function __wasm_bindgen_func_elem_1059(arg0, arg1, arg2) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            wasm.__wasm_bindgen_func_elem_1058(retptr, arg0, arg1, arg2);
+            wasm.__wasm_bindgen_func_elem_1059(retptr, arg0, arg1, arg2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             if (r1) {

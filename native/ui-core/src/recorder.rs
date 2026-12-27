@@ -2,7 +2,9 @@
 //! (native/recorder), created when it starts and terminated when the file is
 //! complete; between recordings only the button's listeners exist. It reads
 //! its own copy of the input track, so it gets the samples before gain and
-//! DSP, and restarts of the live chain do not interrupt it.
+//! DSP, and restarts of the live chain do not interrupt it. Of the Spatial
+//! player it gets the blocks its worker rendered, before volume, EQ and
+//! effects; the page and the audio thread do not touch them.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -13,7 +15,9 @@ use wasm_bindgen_futures::{spawn_local, JsFuture};
 use web_sys::{Document, Element, Window};
 
 use crate::dom::{self, call_method, reflect_get, reflect_set};
+use crate::spatial;
 
+const SOURCE_KEY: &str = "mybrirRecordSource";
 const FORMAT_KEY: &str = "mybrirRecordFormat";
 /// Download name of the recording on disk; also there after a crash.
 const NAME_KEY: &str = "mybrirRecording";
@@ -21,10 +25,15 @@ const NAME_KEY: &str = "mybrirRecording";
 const FILE: &str = "recording";
 /// Captured blocks (10 ms each) the browser may hold while the worker is busy.
 const QUEUE_BLOCKS: f64 = 1000.0;
+/// The Spatial player must have ended its recording by then.
+const END_MS: i32 = 5000;
 
 struct Session {
     worker: JsValue,
+    /// Null for the Spatial player.
     track: JsValue,
+    /// The last report.
+    last: JsValue,
     /// Capture context and node, without `MediaStreamTrackProcessor` only.
     capture: Option<(JsValue, JsValue)>,
     name: String,
@@ -35,6 +44,7 @@ struct Recorder {
     window: Window,
     doc: Document,
     button: Element,
+    source: Element,
     format: Element,
     save: Element,
     status: Element,
@@ -136,7 +146,9 @@ impl Recorder {
         self.button.set_text_content(Some(if on { "Stop recording" } else { "Record" }));
         let _ = self.button.set_attribute("aria-pressed", if on { "true" } else { "false" });
         reflect_set(&self.button.clone().into(), "disabled", &self.busy.get().into());
-        reflect_set(&self.format.clone().into(), "disabled", &(on || self.busy.get()).into());
+        for select in [&self.format, &self.source] {
+            reflect_set(select, "disabled", &(on || self.busy.get()).into());
+        }
         let _ = self
             .save
             .class_list()
@@ -177,6 +189,17 @@ impl Recorder {
     /// Hand the track to the worker: as captured where the browser allows it,
     /// else through a worklet in an audio context of its own.
     async fn connect(&self, worker: &JsValue, track: &JsValue, format: &str, version: &str) -> Result<Option<(JsValue, JsValue)>, JsValue> {
+        if track.is_null() {
+            let (port, rate) = spatial::start_tape()?;
+            let job = object(&[("format", format.into()), ("file", FILE.into()), ("port", port.clone()), ("rate", rate.into())]);
+            return match call_method(worker, "postMessage", &[job, Array::of1(&port).into()]) {
+                Some(_) => Ok(None),
+                None => {
+                    spatial::end_tape();
+                    Err("the recorder did not start".into())
+                }
+            };
+        }
         let mut job = vec![("format", format.into()), ("file", FILE.into())];
         let post = |job: &[(&str, JsValue)], transfer: JsValue| {
             call_method(worker, "postMessage", &[object(job), Array::of1(&transfer).into()])
@@ -225,7 +248,8 @@ impl Recorder {
     async fn start(self: &Rc<Self>) -> Result<(), JsValue> {
         let format = dom::str_prop(&self.format.clone().into(), "value");
         let version = self.bridge("getAssetVersion").as_string().unwrap_or_default();
-        let track = self.open_track().await?;
+        let spatial = self.from_spatial();
+        let track = if spatial { JsValue::NULL } else { self.open_track().await? };
         let stop_track = || {
             let _ = call_method(&track, "stop", &[]);
         };
@@ -251,6 +275,7 @@ impl Recorder {
         self.session.replace(Some(Session {
             worker: worker.clone(),
             track: track.clone(),
+            last: JsValue::NULL,
             capture: None,
             name: file_name(&format),
             _on_message: on_message,
@@ -275,6 +300,7 @@ impl Recorder {
         match self.session.borrow_mut().as_mut() {
             Some(session) => session.capture = capture,
             // Failed meanwhile; `finished` has reported it.
+            None if spatial => spatial::end_tape(),
             None => {
                 if let Some((ctx, _)) = capture {
                     let _ = call_method(&ctx, "close", &[]);
@@ -285,8 +311,13 @@ impl Recorder {
     }
 
     /// End the input; the worker then completes the file and reports `done`.
-    fn stop(&self) {
+    fn stop(self: &Rc<Self>) {
         if let Some(session) = self.session.borrow().as_ref() {
+            if session.track.is_null() {
+                spatial::end_tape();
+                let (r, worker) = (self.clone(), session.worker.clone());
+                dom::set_timeout(&self.window, END_MS, move || r.give_up(&worker));
+            }
             if let Some((_, node)) = &session.capture {
                 let _ = call_method(&reflect_get(node, "port"), "postMessage", &[JsValue::NULL]);
             }
@@ -297,9 +328,26 @@ impl Recorder {
         self.sync();
     }
 
+    /// The player's worker died and never ended the recording: keep what is on
+    /// disk.
+    fn give_up(self: &Rc<Self>, worker: &JsValue) {
+        let last = match self.session.borrow().as_ref() {
+            Some(session) if session.worker == *worker => session.last.clone(),
+            _ => return,
+        };
+        let data = if last.is_object() { last } else { object(&[]) };
+        reflect_set(&data, "error", &"the Spatial player did not finish it; the end may be missing".into());
+        self.finished(data);
+    }
+
+    fn from_spatial(&self) -> bool {
+        dom::str_prop(&self.source, "value") == "spatial"
+    }
+
     fn progress(&self, data: &JsValue) {
-        if let Some(session) = self.session.borrow().as_ref() {
+        if let Some(session) = self.session.borrow_mut().as_mut() {
             self.store(NAME_KEY, &session.name);
+            session.last = data.clone();
         }
         if !self.busy.get() {
             self.status.set_text_content(Some(&self.line(data)));
@@ -319,6 +367,9 @@ impl Recorder {
             let Some(session) = r.session.take() else { return };
             let _ = call_method(&session.track, "stop", &[]);
             let _ = call_method(&session.worker, "terminate", &[]);
+            if session.track.is_null() {
+                spatial::end_tape();
+            }
             if let Some((ctx, _)) = &session.capture {
                 let _ = call_method(ctx, "close", &[]);
             }
@@ -384,6 +435,8 @@ impl Recorder {
             if let Err(e) = r.start().await {
                 r.status.set_text_content(Some("Not recording"));
                 r.toast(&format!("Recording failed: {}", error_text(&e)), "error");
+            } else if r.from_spatial() && r.session.borrow().is_some() {
+                r.status.set_text_content(Some("Ready: records while the Spatial player plays"));
             }
             r.busy.set(false);
             r.sync();
@@ -394,8 +447,8 @@ impl Recorder {
 pub fn init(window: &Window) {
     let Some(doc) = window.document() else { return };
     let id = |i: &str| dom::by_id(&doc, i);
-    let (Some(button), Some(format), Some(save), Some(status)) =
-        (id("recToggleBtn"), id("recFormatSelect"), id("recSaveBtn"), id("recStatus"))
+    let (Some(button), Some(source), Some(format), Some(save), Some(status)) =
+        (id("recToggleBtn"), id("recSourceSelect"), id("recFormatSelect"), id("recSaveBtn"), id("recStatus"))
     else {
         return;
     };
@@ -403,21 +456,22 @@ pub fn init(window: &Window) {
         window: window.clone(),
         doc: doc.clone(),
         button,
+        source,
         format,
         save,
         status,
         session: RefCell::new(None),
         busy: Cell::new(false),
     });
-    if let Some(saved) = recorder.stored(FORMAT_KEY) {
-        if let Ok(Some(_)) = recorder.format.query_selector(&format!("option[value=\"{saved}\"]")) {
-            reflect_set(&recorder.format.clone().into(), "value", &saved.into());
+    for (select, key) in [(&recorder.format, FORMAT_KEY), (&recorder.source, SOURCE_KEY)] {
+        if let Some(saved) = recorder.stored(key) {
+            if let Ok(Some(_)) = select.query_selector(&format!("option[value=\"{saved}\"]")) {
+                reflect_set(select, "value", &saved.into());
+            }
         }
+        let (r, s) = (recorder.clone(), select.clone());
+        dom::on_simple(select, "change", move || r.store(key, &dom::str_prop(&s, "value")));
     }
-    let r = recorder.clone();
-    dom::on_simple(&recorder.format.clone().into(), "change", move || {
-        r.store(FORMAT_KEY, &dom::str_prop(&r.format.clone().into(), "value"));
-    });
     let r = recorder.clone();
     dom::on_simple(&recorder.button.clone().into(), "click", move || r.toggle());
     let r = recorder.clone();

@@ -1,7 +1,7 @@
 //! ui-core binary (Leptos CSR, built by trunk to `vendor/ui-core/`). In the
 //! served app it wires islands over index.html's markup: layout (tabs,
 //! drawers, popovers), room drawer, theme, PEQ workbench, preset
-//! library, track list, live panel, recorder and graph renderer. Opened standalone it shows a PEQ
+//! library, track list, spatial player, live panel, recorder and graph renderer. Opened standalone it shows a PEQ
 //! panel demo.
 
 mod dom;
@@ -16,6 +16,7 @@ mod preset_library;
 mod recorder;
 mod room_drawer;
 mod room_preview;
+mod spatial;
 mod spectrum;
 mod theme;
 mod track_list;
@@ -58,6 +59,7 @@ fn main() {
         room_drawer::init(&window);
         room_preview::init(&window);
         track_list::init(&window);
+        spatial::init(&window);
         recorder::init(&window);
     } else {
         leptos::mount::mount_to_body(|| view! { <App /> });

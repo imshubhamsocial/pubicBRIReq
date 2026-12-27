@@ -28,6 +28,8 @@
 
 mod cascade;
 mod compiler;
+#[macro_use]
+mod multiply;
 mod convolver;
 
 // talc dynamic WASM allocator (replaces dlmalloc in the shipped build;

@@ -7,6 +7,7 @@
       if (key !== "REF" && mushraState.auditionKey === key) {
         key = "REF";
       }
+      window.stopSpatial?.();
       mushraState.auditionKey = key;
       const lufsSuffix = mushraState.lufsMatched && isFinite(mushraState.refLufs)
         ? ` · ITU-R BS.1770 (${mushraState.refLufs.toFixed(1)} LUFS)`

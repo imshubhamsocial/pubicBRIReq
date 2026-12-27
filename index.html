@@ -21,7 +21,7 @@
   <meta name="twitter:image:alt" content="MyBRIR logo and name above the left and right speaker responses drawn over their target. High-performance Rust DSP engine." />
   <link rel="icon" type="image/png" sizes="512x512" href="media/favicon.png" />
   <link rel="apple-touch-icon" href="media/favicon.png" />
-  <link rel="stylesheet" href="css/tailwind.css?v=20261226-31" />
+  <link rel="stylesheet" href="css/tailwind.css?v=20261227-6" />
   
   
   <style>
@@ -694,6 +694,7 @@
     [data-theme="light"] .text-amber-100 { color: #92400e; }
     [data-theme="light"] .text-amber-200 { color: #b45309; }
     [data-theme="light"] .text-amber-300 { color: #b45309; }
+    [data-theme="light"] .text-amber-300\/80 { color: #b45309; }
     [data-theme="light"] .text-rose-100 { color: #9f1239; }
     [data-theme="light"] .text-rose-200 { color: #be123c; }
     [data-theme="light"] .lg-canvas-frame { background: #f8fafc; }
@@ -835,6 +836,10 @@
     #rail nav button[hidden] { display: none; }
     .rail-icon { width: 22px; height: 22px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
     #rail button:not([data-drawer="surround"]) > .rail-icon { width: 20px; height: 20px; stroke-width: 2.2; }
+    /* The ring turns while Spatial plays (ui-core meters.rs); on its own layer, so a step repaints nothing */
+    .spatial-icon { display: grid; }
+    .spatial-icon > svg { grid-area: 1 / 1; width: 100%; height: 100%; overflow: visible; }
+    #spatialRing { will-change: transform; }
     /* Visually hidden; still the button's name and the drawer title */
     .rail-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .rail-group { display: flex; flex-direction: column; flex-shrink: 0; gap: 5px; padding: 5px; background: var(--trough-bg); border: 1px solid var(--line); border-radius: 12px; }
@@ -860,6 +865,7 @@
     @starting-style { .rail-group:has(> :is([aria-expanded="true"], [aria-selected="true"]))::before { opacity: 0; } }
     .rail-group:has(> button:nth-child(2):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateY(37px); }
     .rail-group:has(> button:nth-child(3):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateY(74px); }
+    .rail-group:has(> button:nth-child(4):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateY(111px); }
     #rail .rail-group button:is([aria-expanded="true"], [aria-selected="true"]) { color: var(--text-primary); background: transparent; border-color: transparent; }
     @media (prefers-reduced-motion: reduce) { .rail-group::before { transition-duration: 0.01ms !important; transition-delay: 0s !important; } }
     .live-dot { position: absolute; top: 50%; left: 50%; width: 6px; height: 6px; margin: -3px 0 0 -3px; border-radius: 50%; background: currentColor; will-change: opacity; }
@@ -1111,12 +1117,63 @@
     #liveWorkspacePanel { padding: 2px 20px 16px; }
     #liveRoutingPanel > .lg-panel { padding-top: 14px; padding-bottom: 14px; }
 
+    /* Spatial player: the speaker space takes what the rows around it leave */
+    #spatialSection { display: flex; flex-direction: column; }
+    .spatial-now { display: flex; align-items: center; gap: 14px; margin-bottom: 14px; }
+    .spatial-art { position: relative; width: 50%; aspect-ratio: 1; flex-shrink: 0; display: grid; place-items: center; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; font-size: 2.6rem; color: var(--text-secondary); }
+    /* Beside the cover long names wrap, to three lines at most */
+    #spatialNowTitle, #spatialNowArtist, #spatialNowAlbum { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; }
+    #spatialNowTitle { line-height: 1.2; margin-bottom: 3px; }
+    .spatial-art img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    #spatialSpeakerStage { position: relative; flex: 1 1 0; min-height: 180px; margin: 0 12px; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; cursor: grab; touch-action: none; user-select: none; }
+    #spatialSpeakerStage:active { cursor: grabbing; }
+    #spatialSpeakerStage:focus-visible { outline: 2px solid rgba(125, 211, 252, 0.9); outline-offset: 2px; }
+    #spatialSpeakerStage canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    /* Above the labels: object dots are never hidden by a button */
+    #spatialChannelRows { position: absolute; inset: 0; isolation: isolate; }
+    .spatial-spk { position: absolute; left: 0; top: 0; }
+    #spatialChannelRows button { padding: 2px 5px; font: 9px/1.1 var(--font-blog); background: color-mix(in srgb, var(--bg-dark) 82%, transparent); color: var(--text-primary); }
+    .selected > .lg-pill { border-color: var(--accent-pink) !important; color: var(--accent-pink) !important; }
+    #spatialPlaylistTracks { margin-top: 10px; border-top: 1px solid var(--line); }
+    .spatial-track { display: flex; align-items: center; border-bottom: 1px solid var(--line); }
+    .spatial-track-play { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; padding: 7px 4px; text-align: left; }
+    .spatial-track:hover { background: rgba(127, 127, 127, 0.1); }
+    .spatial-track[aria-current] .spatial-names span:first-child { color: var(--accent-pink); }
+    .spatial-track.playing .spatial-length::before { content: "▶ "; color: var(--accent-pink); }
+    .spatial-cover { width: 34px; height: 34px; flex-shrink: 0; display: grid; place-items: center; object-fit: cover; border: 1px solid var(--line); border-radius: 6px; font-size: 11px; color: var(--text-secondary); }
+    .spatial-names { flex: 1; min-width: 0; font-size: 12px; color: var(--text-primary); }
+    .spatial-names span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .spatial-names span + span, .spatial-length { font-size: 11px; color: var(--text-secondary); }
+    .spatial-track-remove { padding: 7px 8px; color: var(--text-secondary); }
+    .spatial-track-remove:hover { color: var(--text-primary); }
+    #app[data-tab="spatial"] #bottomDrawer { height: 33.3vh; height: 33.3dvh; align-self: end; border-top: 1px solid var(--line); }
+    [data-drawer-panel="spatial-details"]:not([hidden]) { height: 100%; }
+    .spatial-details { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) minmax(0, 3fr); gap: 12px; height: 100%; }
+    .spatial-details > .lg-subcard { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow-y: auto; }
+    .spatial-levels { flex: 1; display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px; min-height: 156px; }
+    #spatialLevelRows { display: grid; grid-template-rows: repeat(12, minmax(0, 1fr)); }
+    #spatialLevelRows > div { display: grid; grid-template-columns: 34px 20px 20px; gap: 3px; align-items: center; min-height: 0; }
+    #spatialLevelRows > .selected { background: linear-gradient(90deg, color-mix(in srgb, var(--accent-pink) 28%, transparent), transparent); border-radius: 5px; }
+    #spatialLevelRows button { height: min(100% - 1px, 20px); padding: 0; font: 9px/1 var(--font-blog); border-radius: 5px; }
+    .spatial-bars { position: relative; }
+    .spatial-bars canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    @container (max-width: 700px) {
+      .spatial-details { grid-template-columns: minmax(0, 1fr); height: auto; }
+      .spatial-levels { flex: none; height: 230px; }
+    }
+    .spatial-rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(135px, 1fr)); gap: 6px 14px; font-size: 11px; color: var(--text-secondary); }
+    #spatialTrackDetails { grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); }
+    .spatial-rows dd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-blog); color: var(--text-primary); }
+
     /* Player bar */
     .strip {
       grid-area: 3 / 1 / 4 / -1;
       display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px;
       padding: 8px 14px; border-top: 1px solid var(--line); font-size: 12px;
     }
+    /* The Spatial tab has its own transport and volume in the same bar */
+    .for-tracks, .for-spatial { display: contents; }
+    #app[data-tab="spatial"] .for-tracks, #app:not([data-tab="spatial"]) .for-spatial { display: none; }
     /* The title is the track menu: its select lies invisibly on top */
     .strip-track { position: relative; width: 190px; padding: 5px 24px 5px 6px; border-radius: 8px; }
     .strip-track::after { content: ""; position: absolute; top: 50%; right: 9px; width: 6px; height: 6px; border: solid var(--text-secondary); border-width: 0 1.5px 1.5px 0; transform: translateY(-75%) rotate(45deg); }
@@ -1139,12 +1196,13 @@
       .rail-group::before { right: auto; width: 32px; }
       .rail-group:has(> button:nth-child(2):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateX(37px); }
       .rail-group:has(> button:nth-child(3):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateX(74px); }
+      .rail-group:has(> button:nth-child(4):is([aria-expanded="true"], [aria-selected="true"]))::before { transform: translateX(111px); }
       #uiTabBar { margin: 0 0 0 auto; }
       .workspace { grid-area: 2 / 1; }
       .strip { grid-area: 3 / 1; }
       #sideDrawer, #bottomDrawer { grid-area: 2 / 1; z-index: 30; width: auto; height: auto; border: 0; }
       .drawer { background: var(--bg-dark); }
-      .strip > div:has(#audioMuteBtn), .strip > div:has(#playerMeters) { display: none; }
+      .strip div:has(> #audioMuteBtn), .strip > div:has(#playerMeters), .strip .spatial-volume { display: none; }
       /* Until ui-core applies the saved state, no drawer covers the stage */
       #app:not([data-ready]) .drawer { display: none; }
 
@@ -1255,6 +1313,7 @@
       <nav id="uiTabBar" class="rail-group" role="tablist" aria-label="Workspace" aria-orientation="vertical">
         <button type="button" role="tab" id="uiTabBtn-analyze" data-ui-tab-btn="analyze" aria-selected="true" aria-controls="analyzeGrid" data-name="Graph" data-desc="Frequency response; draw and edit EQ" aria-description="Frequency response; draw and edit EQ"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h16M7 15l4-5 3 3 5-6"/></svg><span class="rail-label">Graph</span></button>
         <button type="button" role="tab" id="uiTabBtn-live" data-ui-tab-btn="live" aria-selected="false" tabindex="-1" aria-controls="liveWorkspacePanel" data-name="Live" data-desc="Run system audio through the chain in real time" aria-description="Run system audio through the chain in real time"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 5a9.9 9.9 0 000 14M17.4 5a9.9 9.9 0 010 14"/></svg><span class="live-dot" aria-hidden="true"></span><span class="rail-label">Live</span></button>
+        <button type="button" role="tab" id="uiTabBtn-spatial" data-ui-tab-btn="spatial" aria-selected="false" tabindex="-1" aria-controls="spatialSection" data-name="Spatial" data-desc="Play object audio on virtual speakers around you" aria-description="Play object audio on virtual speakers around you"><span class="rail-icon spatial-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><g fill="currentColor" stroke="none"><circle cx="12" cy="10" r="2.1"/><path d="M7.9 16.6c0-2.6 1.8-3.7 4.1-3.7s4.1 1.1 4.1 3.7z"/></g></svg><svg id="spatialRing" viewBox="0 0 24 24"><path d="M20.7 9.7A9 9 0 1 1 14.3 3.3"/><circle cx="18.4" cy="5.6" r="2.3" fill="currentColor" stroke="none"/></svg></span><span class="rail-label">Spatial</span></button>
         <button type="button" role="tab" id="uiTabBtn-mushra" data-ui-tab-btn="mushra" aria-selected="false" tabindex="-1" aria-controls="mushraStudioSection" data-name="MUSHRA" data-desc="Blind listening test of EQ and room variations" aria-description="Blind listening test of EQ and room variations"><svg class="rail-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 15v-3a8 8 0 0116 0v3M4 15h3v5H5a1 1 0 01-1-1zM20 15h-3v5h2a1 1 0 001-1z"/></svg><span class="rail-label">MUSHRA</span></button>
       </nav>
     </header>
@@ -1262,6 +1321,77 @@
     <aside id="sideDrawer" class="drawer" data-dock="side">
       <div class="drawer-head"><h2>Files</h2><button type="button" class="lg-btn px-2.5 py-1 text-[11px] font-semibold" data-drawer-close>Close</button></div>
       <div class="drawer-body">
+
+        <div id="spatialDrop" data-drawer-panel="playlist" hidden>
+          <div class="spatial-now">
+            <div id="spatialAlbumArtWrap" class="spatial-art">
+              <span id="spatialAlbumArtFallback">♪</span>
+              <img id="spatialAlbumArt" alt="" class="hidden" />
+            </div>
+            <div class="min-w-0">
+              <div id="spatialNowTitle" class="text-lg font-semibold text-white">No track</div>
+              <div id="spatialNowArtist" class="text-xs text-slate-300"></div>
+              <div id="spatialNowAlbum" class="text-[11px] text-slate-400"></div>
+              <div id="spatialNowChips" class="flex flex-wrap gap-1.5 mt-1.5"></div>
+            </div>
+          </div>
+          <div class="flex items-center gap-2">
+            <select id="spatialPlaylistSelect" aria-label="Playlist" class="lg-input flex-1 min-w-0 px-2 py-1.5 text-xs"></select>
+            <label class="lg-btn lg-btn-sky px-3 py-1.5 text-xs font-semibold cursor-pointer shrink-0" title="E-AC-3 JOC files: .ec3, .m4a or .mp4">
+              <input id="spatialFileInput" type="file" accept=".ec3,.eac3,.ac3,.m4a,.mp4,.mov,audio/*,video/mp4" multiple class="hidden" />Import</label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2 mt-2">
+            <button id="spatialPlaylistNewBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">New</button>
+            <button id="spatialPlaylistRenameBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">Rename</button>
+            <button id="spatialPlaylistClearBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">Clear</button>
+            <button id="spatialPlaylistDeleteBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">Delete</button>
+            <span id="spatialPlaylistMeta" class="ml-auto text-[11px] font-mono text-slate-400"></span>
+          </div>
+          <ol id="spatialPlaylistTracks"></ol>
+          <p id="spatialStorageLine" class="text-[11px] text-slate-400 mt-2">Tracks stay in this browser after a reload.</p>
+        </div>
+
+        <div data-drawer-panel="renderer" hidden>
+          <details class="fold" open>
+            <summary><span class="fold-dot bg-violet-400"></span>Room</summary>
+            <div class="fold-body space-y-2.5">
+              <label class="block text-[11px] text-slate-300">Same as in the Room drawer
+                <select id="spatialRoomSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs"></select></label>
+              <div id="spatialRoomInfo" class="text-[11px] font-mono text-slate-400"></div>
+              <button id="spatialGenerateBtn" type="button" class="lg-btn lg-btn-sky w-full px-3 py-2 text-xs font-semibold" title="Synthesize the 12 speakers in this room for your listener">Generate</button>
+              <div id="spatialGenProgressWrap" class="hidden space-y-1.5">
+                <div class="flex items-center justify-between gap-2 text-[11px] font-mono text-slate-300">
+                  <span id="spatialGenProgressLabel" class="truncate"></span><span id="spatialGenProgressPct" class="tabular-nums shrink-0"></span>
+                </div>
+                <div class="h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden"><div id="spatialGenProgressBar" class="h-full rounded-full bg-gradient-to-r from-purple-400 via-sky-400 to-emerald-400" style="width:0%"></div></div>
+              </div>
+              <p id="spatialBrirMeta" class="text-[11px] text-slate-400"></p>
+            </div>
+          </details>
+          <details class="fold" open>
+            <summary><span class="fold-dot bg-sky-400"></span>Decoder</summary>
+            <div class="fold-body"><div class="grid gap-2.5">
+            <label class="text-[11px] text-slate-300">Layout
+              <select id="spatialLayoutSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs"><option value="7.1.4">7.1.4</option><option value="5.1.4">5.1.4</option><option value="7.1">7.1</option><option value="5.1">5.1</option><option value="2.0">2.0</option></select></label>
+            <label class="text-[11px] text-slate-300">Preamp dB
+              <input id="spatialPreampInput" type="number" value="0" min="-60" max="20" step="0.5" class="lg-input w-full mt-1 px-2 py-1.5 text-xs font-mono" /></label>
+            <label class="text-[11px] text-slate-300">Dialogue level
+              <select id="spatialDialnormSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs" title="Calibrated is quieter, as on a receiver"><option value="1">Unity</option><option value="0">Calibrated</option></select></label>
+            <label class="text-[11px] text-slate-300">Dynamic range
+              <select id="spatialDrcSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs"><option value="line">Line</option><option value="off">Off</option><option value="rf">RF</option><option value="custom">Custom</option></select></label>
+            <label class="text-[11px] text-slate-300">Stream check
+              <select id="spatialValidationSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs"><option value="auto">Auto</option><option value="etsi">ETSI</option><option value="vendor">Vendor</option></select></label>
+            <label class="text-[11px] text-slate-300">Speaker trim
+              <select id="spatialOamdTrimSelect" class="lg-input w-full mt-1 px-2 py-1.5 text-xs" title="Number of trim configurations to assume; Auto follows the stream"><option value="0">Auto</option><option value="1">1</option><option value="2">2</option><option value="3">3</option><option value="4">4</option><option value="5">5</option><option value="6">6</option><option value="7">7</option><option value="8">8</option></select></label>
+            </div>
+            <div id="spatialDrcCustomRow" class="hidden grid gap-2.5 mt-2.5">
+            <label class="text-[11px] text-slate-300">Boost %
+              <input id="spatialDrcBoostInput" type="number" value="100" min="0" max="100" step="5" class="lg-input w-full mt-1 px-2 py-1.5 text-xs font-mono" /></label>
+            <label class="text-[11px] text-slate-300">Cut %
+              <input id="spatialDrcCutInput" type="number" value="100" min="0" max="100" step="5" class="lg-input w-full mt-1 px-2 py-1.5 text-xs font-mono" /></label>
+            </div></div>
+          </details>
+        </div>
 
         <div data-drawer-panel="files">
           <details class="fold" open>
@@ -2188,7 +2318,7 @@
                   <span id="brirAutoMapHint" class="text-[10px] font-mono text-sky-300"></span>
                 </div>
               
-                <!-- Virtual Surround info (updated by js/upmix71.js) -->
+                <!-- Virtual Surround info (updated by js/briq-surround.js) -->
                 <div id="sumSurroundInfo" class="lg-subcard p-3 space-y-1.5 text-[11px] font-mono tabular-nums">
                   <div class="flex items-center justify-between border-b border-white/10 pb-1.5">
                     <span class="font-semibold text-amber-200">Virtual Surround</span>
@@ -2419,7 +2549,7 @@
             </select>
             <button id="liveInputRefreshBtn" type="button" class="lg-btn px-2.5 py-1.5 text-xs" title="Re-enumerate audio devices">Refresh devices</button>
             <button id="liveInputToggleBtn" type="button" class="lg-btn lg-btn-rose px-3.5 py-1.5 text-xs font-semibold" title="Start/stop realtime input through the DSP chain">Start live input</button>
-            <button id="upmix71LiveToggleBtn" type="button" class="lg-btn px-2.5 py-1.5 text-xs font-semibold text-slate-300" title="Experimental: virtual surround speakers folded binaurally (full config in the Virtual Surround card)">Virtual Surround: OFF</button>
+            <button id="upmix71LiveToggleBtn" type="button" class="lg-btn px-2.5 py-1.5 text-xs font-semibold text-slate-300" title="Send the live input through Virtual Surround instead of your BRIR (settings in the Surround panel)">Virtual Surround: OFF</button>
                   <button id="liveResetAudioBtn" type="button" class="lg-btn px-3.5 py-1.5 text-xs font-semibold" title="Force audio-output recovery (rebind + resume, verified). Use when meters move but there is no sound after unplug/replug.">Reset audio output</button>
             <input id="liveInputGainSlider" type="range" min="-24" max="24" step="0.5" value="0" class="lg-range w-28" title="Live input gain" />
             <span id="liveInputGainLabel" class="text-[11px] font-mono tabular-nums text-slate-200 w-12">+0.0 dB</span>
@@ -2460,6 +2590,10 @@
             <span id="recStatus" class="text-[11px] font-mono tabular-nums text-slate-300/80" role="status">Not recording</span>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            <select id="recSourceSelect" class="lg-input px-2.5 py-1.5 text-xs font-mono" aria-label="What to record">
+              <option value="live" selected>Live input</option>
+              <option value="spatial">Spatial player (binaural, no EQ)</option>
+            </select>
             <select id="recFormatSelect" class="lg-input px-2.5 py-1.5 text-xs font-mono" aria-label="Recording format">
               <optgroup label="Lossless">
                 <option value="flac:24" selected>FLAC 24-bit</option>
@@ -2485,7 +2619,7 @@
             <button id="recToggleBtn" type="button" class="lg-btn lg-btn-rose px-3.5 py-1.5 text-xs font-semibold" aria-pressed="false">Record</button>
             <button id="recSaveBtn" type="button" class="hidden lg-btn px-3.5 py-1.5 text-xs font-semibold" title="Download the last recording again">Save last recording</button>
           </div>
-          <p class="text-[11px] text-slate-400 leading-relaxed">Records the selected input before gain and effects, with or without live input running.</p>
+          <p class="text-[11px] text-slate-400 leading-relaxed">Live input: the selected input before gain and effects, with or without live input running. Spatial player: its binaural sound before volume, EQ and effects; pauses are left out.</p>
         </div>
         <div class="lg-panel p-4 sm:p-5 space-y-3">
           <div class="flex flex-wrap items-center gap-2.5">
@@ -2535,6 +2669,40 @@
               <input id="liveSuspendIdleCheck" type="checkbox" class="w-3.5 h-3.5 rounded accent-sky-400 cursor-pointer" /> Suspend context when idle/hidden
             </label>
           </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Spatial player: E-AC-3 JOC decoded to speakers, folded to two ears (ui-core spatial/) -->
+    <section id="spatialSection" data-ui-tab-panel="spatial" class="workspace" hidden>
+      <div class="bar">
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h2 class="ws-title">Spatial</h2>
+          <span id="spatialStatusLine" class="text-[11px] font-mono text-slate-400" aria-live="polite"></span>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold" data-drawer="playlist" data-dock-target="side" data-tabs="spatial" aria-expanded="false" aria-controls="sideDrawer">Player</button>
+          <button type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold" data-drawer="renderer" data-dock-target="side" data-tabs="spatial" aria-expanded="false" aria-controls="sideDrawer">Renderer</button>
+          <button type="button" class="lg-btn px-3 py-1.5 text-xs font-semibold" data-drawer="spatial-details" data-dock-target="bottom" data-tabs="spatial" aria-expanded="false" aria-controls="bottomDrawer">Details</button>
+        </div>
+      </div>
+      <div id="spatialSpeakerStage" tabindex="0" role="group" aria-label="Speaker space; arrow keys turn it" title="Drag to turn, click a speaker for its level">
+        <canvas id="spatialRoomCanvas"></canvas>
+        <canvas id="spatialSoundCanvas"></canvas>
+        <div id="spatialChannelRows"></div>
+      </div>
+      <div class="bar">
+        <div class="flex flex-wrap items-center gap-2">
+          <span id="spatialSelSpk" class="lg-pill px-2 py-1 text-[11px] font-mono text-slate-200">FL</span>
+          <label class="flex items-center gap-1.5 text-[11px] text-slate-300">Gain
+            <input id="spatialSelGain" type="number" step="0.5" min="-40" max="20" value="0" class="lg-input w-20 px-1.5 py-1 font-mono text-[11px]" />dB</label>
+          <button id="spatialMuteAllBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">Mute all</button>
+          <button id="spatialUnmuteAllBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">Unmute all</button>
+          <button id="spatialClearSoloBtn" type="button" class="lg-btn lg-btn-rose hidden px-2.5 py-1 text-[11px]">Clear solo</button>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="spatialObjectsBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]" aria-pressed="true" title="Show the decoded sound objects">Objects</button>
+          <button id="spatialResetViewBtn" type="button" class="lg-btn px-2.5 py-1 text-[11px]">Reset view</button>
         </div>
       </div>
     </section>
@@ -2601,8 +2769,8 @@
                     </div>
                     <p class="text-[11px] text-slate-300/85 leading-snug">
                       Post-DSP stage following upstream ASH + EQ-APO routing (preamp → upmix/routing →
-                      per-speaker gain/delay → BRIR convolution → sum → correction). While on, the loaded
-                      BRIR wet path is bypassed. Needs a loaded ASH listener. WASM worklet core, WebAudio fallback.
+                      per-speaker gain/delay → BRIR convolution → sum), then your EQ and effects. Files and
+                      tracks go through it; live input keeps your BRIR unless you switch it on in Live routing. Needs a loaded ASH listener. WASM worklet core, WebAudio fallback.
                     </p>
                     <button id="upmix71EnableBtn" type="button" class="lg-btn w-full px-3 py-2 text-xs font-semibold text-slate-200" title="Enable/disable the virtual surround post-stage">Virtual Surround: OFF</button>
                     <div id="upmix71StatusLine" class="text-[10px] font-mono text-slate-300/80 leading-snug">HRTF: no listener loaded — pick one in the ASH studio.</div>
@@ -2842,6 +3010,35 @@
             <div id="apoWorkbenchContainer" class="hidden space-y-3"></div>
           </div>
         </div>
+        <div data-drawer-panel="spatial-details" hidden>
+          <div class="spatial-details">
+            <div class="lg-subcard p-3.5">
+              <div class="flex items-center gap-2 pb-2 border-b border-white/10">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0"></span>
+                <h3 class="font-mono text-[10px] uppercase tracking-wider text-emerald-300/80">Levels</h3>
+              </div>
+              <div class="spatial-levels" role="group" aria-label="Speaker levels">
+                <div id="spatialLevelRows"></div>
+                <div class="spatial-bars"><canvas id="spatialLevelCanvas"></canvas></div>
+              </div>
+            </div>
+            <div class="lg-subcard p-3.5">
+              <div class="flex items-center gap-2 pb-2 border-b border-white/10">
+                <span class="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0"></span>
+                <h3 class="font-mono text-[10px] uppercase tracking-wider text-sky-300/80">Track</h3>
+              </div>
+              <dl id="spatialTrackDetails" class="spatial-rows"></dl>
+            </div>
+            <div class="lg-subcard p-3.5">
+              <div class="flex items-center gap-2 pb-2 border-b border-white/10">
+                <span class="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"></span>
+                <h3 class="font-mono text-[10px] uppercase tracking-wider text-amber-300/80">Decoder</h3>
+              </div>
+              <dl id="spatialDecoderStats" class="spatial-rows">Shown while a track plays.</dl>
+            </div>
+          </div>
+        </div>
+
         <div data-drawer-panel="results" hidden>
           <div id="mushraResultsPanel" class="hidden space-y-4"></div>
         </div>
@@ -2852,6 +3049,7 @@
     <section id="audioPlayerSection" class="strip">
       <!-- Hidden native audio element wired to Web Audio MediaElementAudioSourceNode -->
       <audio id="dspAudioElement" preload="metadata" class="hidden"></audio>
+      <div class="for-tracks">
       <div class="flex items-center gap-1.5">
         <button id="audioPlayPauseBtn" class="lg-btn lg-btn-sky w-10 h-10 flex items-center justify-center shrink-0" title="Play / Pause (Spacebar)">
           <svg id="iconPlay" class="w-5 h-5" fill="currentColor" viewBox="0 0 24 24">
@@ -2914,6 +3112,31 @@
         </button>
         <input id="audioOutputVolSlider" type="range" min="-36" max="12" step="0.5" value="0" class="lg-range w-24" title="Player Output Gain (-36 dB to +12 dB)" />
         <span id="audioOutputVolLabel" class="text-[11px] font-mono tabular-nums text-slate-200 w-14 text-right">0.0 dB</span>
+      </div>
+      </div>
+      <div class="for-spatial">
+        <div class="flex items-center gap-1.5">
+        <button id="spatialPrevBtn" type="button" class="lg-btn p-2 text-slate-200 shrink-0" title="Previous track" aria-label="Previous track"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h2v14H6zM20 5v14l-11-7z"/></svg></button>
+        <button id="spatialPlayPauseBtn" type="button" class="lg-btn lg-btn-sky w-10 h-10 flex items-center justify-center shrink-0" title="Play" aria-label="Play"><svg id="spatialPlayIcon" class="w-5 h-5" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg><svg id="spatialPauseIcon" class="hidden w-5 h-5" viewBox="0 0 24 24" fill="currentColor"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg></button>
+        <button id="spatialNextBtn" type="button" class="lg-btn p-2 text-slate-200 shrink-0" title="Next track" aria-label="Next track"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M16 5h2v14h-2zM4 5v14l11-7z"/></svg></button>
+        <button id="spatialStopBtn" type="button" class="lg-btn p-2 text-slate-200 shrink-0" title="Stop" aria-label="Stop"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="currentColor"><path d="M7 6h10a1 1 0 011 1v10a1 1 0 01-1 1H7a1 1 0 01-1-1V7a1 1 0 011-1z"/></svg></button>
+        <button id="spatialRepeatBtn" type="button" class="lg-btn relative p-2 text-slate-300 shrink-0" title="Repeat" aria-label="Repeat"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4M3 11V9a4 4 0 014-4h14M7 22l-4-4 4-4M21 13v2a4 4 0 01-4 4H3"/></svg><span id="spatialRepeatBadge" class="hidden absolute top-0.5 right-1 text-[9px] font-bold leading-none">1</span></button>
+        <button id="spatialShuffleBtn" type="button" class="lg-btn p-2 text-slate-300 shrink-0" title="Shuffle" aria-label="Shuffle"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5M4 20L21 3M21 16v5h-5M15 15l6 6M4 4l5 5"/></svg></button>
+        </div>
+        <div class="flex-1 flex items-center gap-2.5 min-w-[220px]">
+          <span id="spatialTimeLabel" class="text-xs font-mono tabular-nums text-sky-200 w-11 text-right shrink-0">0:00</span>
+          <div class="relative flex-1 h-5 flex items-center">
+            <div class="w-full h-2 rounded-full bg-white/10 border border-white/10 overflow-hidden pointer-events-none shadow-inner">
+              <div id="spatialSeekFill" class="h-full bg-gradient-to-r from-cyan-300 via-sky-400 to-indigo-400 rounded-full" style="width: 0%;"></div>
+            </div>
+            <input id="spatialSeekRange" type="range" min="0" max="0" step="1" value="0" disabled aria-label="Seek" class="lg-range scrub absolute inset-0 w-full" />
+          </div>
+          <span id="spatialDurationLabel" class="text-xs font-mono tabular-nums text-slate-400 w-11 shrink-0">--:--</span>
+        </div>
+        <div class="spatial-volume flex items-center gap-2 shrink-0">
+          <input id="spatialVolumeRange" type="range" min="-60" max="6" step="0.5" value="0" aria-label="Volume" class="lg-range w-24" />
+          <span id="spatialVolumeVal" class="text-[11px] font-mono tabular-nums text-slate-200 w-14 text-right">0.0 dB</span>
+        </div>
       </div>
       <div class="not-blind flex items-center gap-2 shrink-0">
         <div class="relative w-36 space-y-1.5">
@@ -3066,35 +3289,35 @@
       pipeline-rendering, ui-wiring,
       main-corrections, graph-interaction, export-handlers, audio engine/controls,
       live-routing, briq, MUSHRA studio, ASH toolset/synthesis/worker-pool,
-      theme, layout, undo-redo, preset-library, upmix71
+      theme, layout, undo-redo, preset-library, briq-surround
   -->
-  <script src="js/targets-and-state.js?v=20261226-31"></script>
-  <script src="js/brir-fft-and-parsers.js?v=20261226-31"></script>
-  <script src="js/calculation-engine.js?v=20261226-31"></script>
-  <script src="js/pipeline-rendering.js?v=20261226-31"></script>
-  <script src="js/ui-wiring.js?v=20261226-31"></script>
-  <script src="js/main-corrections.js?v=20261226-31"></script>
-  <script src="js/graph-interaction.js?v=20261226-31"></script>
-  <script src="js/export-handlers.js?v=20261226-31"></script>
-  <script src="js/audio-engine.js?v=20261226-31"></script>
-  <script src="js/audio-controls.js?v=20261226-31"></script>
-  <script src="js/live-routing.js?v=20261226-31"></script>
-  <script src="js/briq-worklet.js?v=20261226-31"></script>
-  <script src="js/mushra-loudness-and-generation.js?v=20261226-31"></script>
-  <script src="js/mushra-audition.js?v=20261226-31"></script>
-  <script src="js/ash-toolset.js?v=20261226-31"></script>
-  <script src="js/ash-synthesis.js?v=20261226-31"></script>
-  <script src="vendor/ash-host/ash_host.js?v=20261226-31"></script>
-  <script src="js/ash-worker-pool.js?v=20261226-31"></script>
-  <script src="js/undo-redo.js?v=20261226-31"></script>
-  <script src="js/upmix71.js?v=20261226-31"></script>
-  <script src="js/upmix71-synth.js?v=20261226-31"></script>
+  <script src="js/targets-and-state.js?v=20261227-6"></script>
+  <script src="js/brir-fft-and-parsers.js?v=20261227-6"></script>
+  <script src="js/calculation-engine.js?v=20261227-6"></script>
+  <script src="js/pipeline-rendering.js?v=20261227-6"></script>
+  <script src="js/ui-wiring.js?v=20261227-6"></script>
+  <script src="js/main-corrections.js?v=20261227-6"></script>
+  <script src="js/graph-interaction.js?v=20261227-6"></script>
+  <script src="js/export-handlers.js?v=20261227-6"></script>
+  <script src="js/audio-engine.js?v=20261227-6"></script>
+  <script src="js/audio-controls.js?v=20261227-6"></script>
+  <script src="js/live-routing.js?v=20261227-6"></script>
+  <script src="js/briq-worklet.js?v=20261227-6"></script>
+  <script src="js/mushra-loudness-and-generation.js?v=20261227-6"></script>
+  <script src="js/mushra-audition.js?v=20261227-6"></script>
+  <script src="js/ash-toolset.js?v=20261227-6"></script>
+  <script src="js/ash-synthesis.js?v=20261227-6"></script>
+  <script src="vendor/ash-host/ash_host.js?v=20261227-6"></script>
+  <script src="js/ash-worker-pool.js?v=20261227-6"></script>
+  <script src="js/undo-redo.js?v=20261227-6"></script>
+  <script src="js/briq-surround.js?v=20261227-6"></script>
+  <script src="js/briq-surround-synth.js?v=20261227-6"></script>
   <script type="module">
     // Boot shim (ui-core: layout, islands, graph). The trunk glue only
     // exports init; served pages must call it. The WASM URL is versioned
     // too, so the service worker never pairs new glue with old WASM.
-    import init from "./vendor/ui-core/ui-core.js?v=20261226-31";
-    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261226-31" });
+    import init from "./vendor/ui-core/ui-core.js?v=20261227-6";
+    init({ module_or_path: "vendor/ui-core/ui-core_bg.wasm?v=20261227-6" });
   </script>
   <script>
     // Disk app-shell cache (sw.js): repeat loads serve versioned scripts /

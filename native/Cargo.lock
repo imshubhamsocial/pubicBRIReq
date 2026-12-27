@@ -205,6 +205,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "briq-surround"
+version = "2.0.0"
+dependencies = [
+ "realfft",
+ "rustfft",
+ "serde_json",
+ "talc",
+]
+
+[[package]]
 name = "built"
 version = "0.7.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1146,7 +1156,7 @@ dependencies = [
  "app-core",
  "ash-core",
  "briq",
- "upmix71-core",
+ "briq-surround",
 ]
 
 [[package]]
@@ -1811,6 +1821,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
+name = "spatial"
+version = "1.0.0"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2086,16 +2106,6 @@ name = "unicode-xid"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
-
-[[package]]
-name = "upmix71-core"
-version = "2.0.0"
-dependencies = [
- "realfft",
- "rustfft",
- "serde_json",
- "talc",
-]
 
 [[package]]
 name = "url"

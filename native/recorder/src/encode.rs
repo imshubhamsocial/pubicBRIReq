@@ -160,6 +160,15 @@ impl Encoder for Wav {
 
 const FLAC_BLOCK: usize = 4096;
 
+/// WebAssembly has no fused multiply-add, and the exact emulation took 77% of
+/// flacenc's time. It only serves to find the predictor there (no other encoder
+/// here uses it); FLAC stores what the predictor misses, so files stay lossless.
+#[cfg(target_arch = "wasm32")]
+#[no_mangle]
+extern "C" fn fma(x: f64, y: f64, z: f64) -> f64 {
+    x * y + z
+}
+
 struct Flac {
     config: Verified<flacenc::config::Encoder>,
     info: StreamInfo,
@@ -175,6 +184,8 @@ impl Flac {
     fn new(rate: u32, channels: usize, bits: usize) -> Result<Self> {
         let mut config = flacenc::config::Encoder::default();
         config.block_size = FLAC_BLOCK;
+        // flacenc 0.5.1 misjudges its size at 24 bits: files grew by 13%.
+        config.subframe_coding.use_fixed = false;
         Ok(Self {
             config: config.into_verified().map_err(|(_, e)| text(e))?,
             info: StreamInfo::new(rate as usize, channels, bits).map_err(text)?,
