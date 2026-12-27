@@ -1,7 +1,8 @@
 .DS_Store
-native/briq-surround/target/
+native/upmix71/target/
 native/ash-core/target/
 native/briq/target/
 native/app-core/target/
 native/target/
 tests/__pycache__/
+native/briq-surround/target/
