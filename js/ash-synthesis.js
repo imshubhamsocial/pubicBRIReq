@@ -1,12 +1,12 @@
     let ashGenerating = 0; // syntheses in progress
 
     // Drop the reuse caches and dataset IRs after two minutes without a
-    // generation.
+    // generation. Speaker sets are not edited afterwards: seconds do for them.
     let ashReuseTimer = null;
-    function scheduleAshReuseRelease() {
+    function scheduleAshReuseRelease(delay = 120000) {
       clearTimeout(ashReuseTimer);
       ashReuseTimer = setTimeout(() => {
-        if (ashGenerating) { scheduleAshReuseRelease(); return; }
+        if (ashGenerating) { scheduleAshReuseRelease(delay); return; }
         try { ashHost.releaseCaches(); } catch (_) {}
         releaseAshDatasetCaches();
         // Reloaded from the parsed IDB cache (or the persisted user blob).
@@ -14,7 +14,10 @@
         releaseSofaIr(ashState.loadedRoomIr?.sofa);
         releaseRoomSectors(ashState.loadedRoomIr);
         renewAshMainCore();
-      }, 120000);
+        // What was let go, up to 200 MB of WASM memories, does not make Chrome
+        // collect it. A large buffer does; its pages are never touched.
+        setTimeout(() => { try { new ArrayBuffer(96 * 1024 * 1024); } catch (_) {} }, 200);
+      }, delay);
     }
 
     // Generate as soon as a setting changes, without publishing: Generate then
@@ -313,7 +316,7 @@
       } finally {
         clearTimeout(busyTimer);
         if (!--ashGenerating && synBtn?.disabled) synBtn.disabled = false;
-        scheduleAshReuseRelease();
+        scheduleAshReuseRelease(captureDirs ? 5000 : 120000);
       }
     }
 
@@ -362,7 +365,7 @@
           document.getElementById("ashListenerTypeSelect").value === "user_sofa"
             ? loadPersistedUserSofa()
             : fetchAshCatalog(false).then(() => fetchSelectedListenerSofa())
-        ]).then(scheduleAshReuseRelease).catch((err) => {
+        ]).then(() => scheduleAshReuseRelease()).catch((err) => {
           console.warn("ASH dataset load failed:", err);
           ashDatasetsWanted = null;
         });

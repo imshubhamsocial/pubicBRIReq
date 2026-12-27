@@ -108,10 +108,12 @@ pub fn drop_edits() {
     state::with(|h| h.drop_edits());
 }
 
-/// Free what is only kept to make the next generation fast, WebGPU included.
+/// Free what is only kept to make the next generation fast, WebGPU and idle
+/// workers included.
 #[wasm_bindgen(js_name = releaseCaches)]
 pub fn release_caches() {
     gpu::stop();
+    pool::terminate_idle();
     state::with(|h| h.release());
 }
 

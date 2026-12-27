@@ -152,16 +152,16 @@ function initAshMainCore() {
         host.setCore(ex, mod);
         ashMainCoreState.mod = mod;
         ashMainCoreState.ex = ex;
-        return ex;
       } catch (err) {
         ashMainCoreState.failed = true;
         try { console.warn("ash-core main-thread unavailable:", err); } catch (_) {}
         try { if (typeof showToast === "function") showToast(`Audio engine core unavailable: ${err?.message || err}`, "error"); } catch (_) {}
-        return null;
       }
     })();
   }
-  return ashMainCoreState.ready;
+  // The kept promise must not resolve to the instance: it would hold the first
+  // one, up to 70 MB, after renewAshMainCore has replaced it.
+  return ashMainCoreState.ready.then(() => ashMainCoreState.ex);
 }
 // The main-thread Instance is RETAINED for the page lifetime once created:
 // the synchronous analyzer/IR-prep paths (recalculateAll, prepareBrirEffeTune,
@@ -178,8 +178,10 @@ function renewAshMainCore() {
   ashMainCoreState.ex = null;
   initAshMainCore();
   if (!ashMainCoreState.ex) ashMainCoreState.ex = ex;
+  else ashMainCoreState.analyzerScratch = null; // of the old instance
 }
-const ASH_CORE_KEEP_BYTES = 48 * 1024 * 1024;
+// A new instance has 4 MB, and the analyzer needs a few more.
+const ASH_CORE_KEEP_BYTES = 12 * 1024 * 1024;
 // Large files are decoded in an instance of their own, dropped afterwards, for
 // the same reason.
 async function ashDecodeCore(byteLength) {

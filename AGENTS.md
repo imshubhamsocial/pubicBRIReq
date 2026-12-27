@@ -362,3 +362,21 @@ room are loaded (`scheduleAshEarly`); Generate then only scales the result (2 ms
 on the GPU (`js/ash-webgpu-ahead.js`), because its buffers take hundreds of MB.
 Do not port it unless asked. **Not ported yet:** the calibration filter design
 on the GPU.
+
+### Memory after a generation (2026-12-27)
+
+A generation takes the tab from about 150 to 450-480 MB: the main engine grows
+to 70 MB and up to seven workers have engines of their own. Everything is given
+back by `scheduleAshReuseRelease` two minutes after the last one, or 5 s after a
+speaker set. Three rules, each once a leak of 40 to 190 MB:
+
+- Nothing may keep an ash-core instance but `ashMainCoreState.ex`: a promise that
+  resolved to it held the first engine for ever.
+- `releaseCaches` also ends idle workers, and `renewAshMainCore` replaces every
+  engine above 12 MB.
+- Chrome does not hurry to collect dropped WASM memories, so the release
+  allocates an untouched buffer, which makes it.
+
+Gate: `tests/tab-memory.py --generate --no-gc --track TRACK` (also `--url` for the
+deployed build): 278 MB before and 190 MB after the fix once idle, 339 and 270 MB
+while Spatial plays.

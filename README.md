@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.3.1-blue.svg" alt="Version 2.3.1">
+  <img src="https://img.shields.io/badge/version-2.3.2-blue.svg" alt="Version 2.3.2">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -38,7 +38,11 @@ A single browser page with no runtime dependencies that calibrates your headphon
 
 Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
 
-## What's new in 2.3.1
+## What's new in 2.3.2
+
+- **Memory comes back after generating BRIRs:** the first generation engine was kept until the page was reloaded. After three BRIRs and a Spatial speaker set, the idle tab now holds 175–190 MB instead of 278 MB, and 270 MB instead of 339 MB while the Spatial player runs (Apple M1, headless Chromium).
+
+From 2.3.1:
 
 - **Spatial player and renderer** for object audio, shown above. Compared with its first development build it needs about half the CPU (30% → 17% of one core, Apple M1, headless Chromium).
 - **Record the Spatial player:** the recorder on the Live tab can also capture its binaural sound.

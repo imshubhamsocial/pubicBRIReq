@@ -188,6 +188,13 @@ pub fn terminate_all() {
     }
 }
 
+/// End the workers now unless a session uses them.
+pub fn terminate_idle() {
+    if pool(|p| p.sessions) == 0 {
+        terminate_all();
+    }
+}
+
 fn schedule_teardown() {
     cancel_teardown();
     pool(|p| {

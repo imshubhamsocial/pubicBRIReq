@@ -89,7 +89,8 @@ let ashHost = (function(exports) {
     exports.prewarm = prewarm;
 
     /**
-     * Free what is only kept to make the next generation fast, WebGPU included.
+     * Free what is only kept to make the next generation fast, WebGPU and idle
+     * workers included.
      */
     function releaseCaches() {
         wasm.releaseCaches();
