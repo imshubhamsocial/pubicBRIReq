@@ -14,8 +14,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BG = "#0b1220"
 TEXT = "#e2e8f0"
 MUTED = "#cbd5e1"
-SLATE = "#64748b"
-CYAN = "#22d3ee"
+# MyBRIR and what it is compared with; told apart with colour blindness too.
+TEAL = "#12a594"
+ORANGE = "#e8630a"
 
 plt.rcParams.update({
     "font.family": "DejaVu Sans",
@@ -32,34 +33,33 @@ plt.rcParams.update({
 
 def grouped_chart(labels, a_vals, b_vals, a_label, b_label, title, subtitle,
                   out_path, fmt, ratio_fn, footnote):
-    """Horizontal pairs: the reference above, MyBRIR below, the ratio at the right."""
+    """Vertical pairs: MyBRIR in teal, the reference in orange, the ratio below."""
     n = len(labels)
-    fig, ax = plt.subplots(figsize=(10, 1.55 + 0.82 * n), dpi=170)
-    h = 0.34
-    xmax = max(max(a_vals), max(b_vals))
-    for y, (a, b) in enumerate(zip(a_vals, b_vals)):
-        for v, off, color in ((a, -h / 2 - 0.02, SLATE), (b, h / 2 + 0.02, CYAN)):
-            ax.barh(y + off, v, height=h, color=color, zorder=3)
-            ax.text(v + xmax * 0.012, y + off, fmt(v), va="center", fontsize=10,
-                    color=TEXT if color == CYAN else MUTED)
-        ax.text(xmax * 1.45, y, ratio_fn(a, b), ha="right", va="center", color=CYAN,
-                fontsize=17, fontweight="bold")
-    ax.set_yticks(range(n), labels, fontsize=11, color=TEXT)
-    ax.set_ylim(n - 0.45, -0.55)
-    ax.set_xlim(0, xmax * 1.45)
-    ax.set_xticks([])
-    ax.tick_params(length=0)
-    for side in ("top", "right", "bottom"):
+    fig, ax = plt.subplots(figsize=(10, 6.2), dpi=170)
+    w = 0.30
+    top = max(max(a_vals), max(b_vals))
+    for x, (a, b) in enumerate(zip(a_vals, b_vals)):
+        for v, off, color in ((b, -w / 2 - 0.01, TEAL), (a, w / 2 + 0.01, ORANGE)):
+            ax.bar(x + off, v, width=w, color=color, zorder=3)
+            ax.text(x + off, v + top * 0.015, fmt(v), ha="center", va="bottom", fontsize=10.5, color=TEXT)
+        ax.text(x, -0.185, ratio_fn(a, b), ha="center", va="top", color=TEXT, fontsize=14.5,
+                fontweight="bold", transform=ax.get_xaxis_transform())
+    ax.set_xticks(range(n), labels, fontsize=11, color=MUTED)
+    ax.set_xlim(-0.5, n - 0.5)
+    ax.set_ylim(0, top * 1.07)
+    ax.set_yticks([])
+    ax.tick_params(length=0, pad=7)
+    for side in ("top", "right", "left"):
         ax.spines[side].set_visible(False)
     height = fig.get_figheight()
     at = lambda inches: 1 - inches / height
-    fig.text(0.03, at(0.36), title, color=TEXT, fontsize=16, fontweight="bold")
-    fig.text(0.03, at(0.63), subtitle, color=MUTED, fontsize=10.5)
-    for x, color, label in ((0.03, SLATE, a_label), (0.36, CYAN, b_label)):
-        fig.text(x, at(0.94), "\u25a0", color=color, fontsize=13)
-        fig.text(x + 0.02, at(0.93), label, color=TEXT, fontsize=10.5)
-    fig.text(0.03, 0.12 / height, footnote, color="#94a3b8", fontsize=8.8)
-    fig.subplots_adjust(left=0.17, right=0.975, top=at(1.08), bottom=0.4 / height)
+    fig.text(0.03, at(0.38), title, color=TEXT, fontsize=16, fontweight="bold")
+    fig.text(0.03, at(0.66), subtitle, color=MUTED, fontsize=10.5)
+    for x, color, label in ((0.03, TEAL, b_label), (0.44, ORANGE, a_label)):
+        fig.text(x, at(0.98), "\u25a0", color=color, fontsize=13)
+        fig.text(x + 0.02, at(0.97), label, color=TEXT, fontsize=10.5)
+    fig.text(0.03, 0.14 / height, footnote, color="#94a3b8", fontsize=8.8)
+    fig.subplots_adjust(left=0.03, right=0.97, top=at(1.2), bottom=1.32 / height)
     fig.savefig(out_path)
     plt.close(fig)
 
