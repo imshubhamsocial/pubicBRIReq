@@ -11,7 +11,7 @@ mkdir -p "$OUT"
 cargo build --release --target wasm32-unknown-unknown
 cp ../target/wasm32-unknown-unknown/release/sofa.wasm "$OUT/sofa.wasm"
 if command -v wasm-opt >/dev/null 2>&1; then
-  wasm-opt -Oz --converge --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext \
+  wasm-opt -O3 --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext \
     -o "$OUT/sofa.wasm.tmp" "$OUT/sofa.wasm" && mv "$OUT/sofa.wasm.tmp" "$OUT/sofa.wasm"
 fi
 

@@ -54,23 +54,10 @@ strip = true
 [profile.release.package.ash-host]
 opt-level = "s"
 
-# Cold/UI/codec crates: optimize for binary size (hot DSP crates briq,
-# ash-core, briq-surround AND latency-sensitive app-core stay at opt-level = 3).
+# Cold/UI crates: optimize for binary size (hot DSP crates briq, ash-core,
+# briq-surround, spatial, recorder, sofa/hdf5-pure AND app-core stay at opt-level = 3).
 [profile.release.package.ui-core]
 opt-level = "z"
 
 [profile.release.package.sw-core]
-opt-level = "z"
-
-[profile.release.package.spatial]
-opt-level = "s"
-
-[profile.release.package.recorder]
-opt-level = "s"
-
-# Cold HDF5/SOFA parser (lazy module): shrink size cleanly.
-[profile.release.package.sofa]
-opt-level = "z"
-
-[profile.release.package.hdf5-pure]
 opt-level = "z"

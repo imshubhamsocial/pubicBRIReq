@@ -178,7 +178,10 @@ function renewAshMainCore() {
   ashMainCoreState.ex = null;
   initAshMainCore();
   if (!ashMainCoreState.ex) ashMainCoreState.ex = ex;
-  else ashMainCoreState.analyzerScratch = null; // of the old instance
+  else {
+    ashMainCoreState.analyzerScratch = null; // of the old instance
+    _ashArena = { ex: null, ptr: 0, cap: 0, pos: 0, packed: null, packedN: 0, iemLf: null, iemLd: null, iemRf: null, iemRd: null, tf: null, td: null, sp: null };
+  }
 }
 // A new instance has 4 MB, and the analyzer needs a few more.
 const ASH_CORE_KEEP_BYTES = 12 * 1024 * 1024;
@@ -1939,6 +1942,30 @@ try {
     synBtnPre.addEventListener("pointerdown", () => prewarmAshWorkers(), { passive: true });
     synBtnPre.addEventListener("focus", () => prewarmAshWorkers(), { passive: true });
   }
+} catch (_) {}
+function warmSofaWasm() {
+  try { loadSofaWasmModule().catch(() => {}); } catch (_) {}
+}
+try {
+  const sofaTargets = [
+    document.getElementById("ashUserSofaInput")?.closest("label"),
+    document.getElementById("ashCustomRoomInput")?.closest("label"),
+    document.getElementById("mushraFixedSofaWrap"),
+  ];
+  for (const el of sofaTargets) {
+    if (!el) continue;
+    el.addEventListener("pointerenter", warmSofaWasm, { once: true, passive: true });
+    el.addEventListener("focusin", warmSofaWasm, { once: true, passive: true });
+  }
+  const scheduleSofaWarm = () => {
+    if (typeof requestIdleCallback === "function") {
+      requestIdleCallback(warmSofaWasm, { timeout: 500 });
+    } else {
+      setTimeout(warmSofaWasm, 150);
+    }
+  };
+  if (document.readyState === "complete") scheduleSofaWarm();
+  else window.addEventListener("load", scheduleSofaWarm, { once: true, passive: true });
 } catch (_) {}
 // The main-thread Instance is retained once created (boot gate at load):
 // synchronous recalculateAll/IR-prep/spectra paths are mandatory-WASM with
