@@ -17,6 +17,31 @@
       }, 120000);
     }
 
+    // Generate as soon as a setting changes, without publishing: Generate then
+    // finds the outputs in the host and only scales them. Only with the listener
+    // and room loaded; their change handlers do that.
+    let ashEarly = null, ashEarlyTimer = null;
+    function scheduleAshEarly(tries = 80) {
+      clearTimeout(ashEarlyTimer);
+      ashEarlyTimer = setTimeout(() => {
+        if (undoSuppressPoll || !ashDatasetsWanted) return;
+        if (ashGenerating || !ashDatasetsLoaded()) {
+          if (tries > 0) scheduleAshEarly(tries - 1);
+          return;
+        }
+        ashEarly = synthesizeAsh4chBrir({ early: true }).catch(() => {}).then(() => { ashEarly = null; });
+      }, 150);
+    }
+    function ashDatasetsLoaded() {
+      const value = (id) => document.getElementById(id).value, type = value("ashListenerTypeSelect");
+      const sofa = ashState.loadedListenerSofa;
+      if (!sofa || ashState.loadedRoomIr?.id !== value("ashSpaceSelect")) return false;
+      if (type === "user_sofa") return true;
+      const list = type === "human" ? ashState.datasets.human : ashState.datasets.dummy;
+      const listener = (list.find((d) => d.id === value("ashDatasetSelect")) || list[0])?.listeners?.[parseInt(value("ashListenerSelect"), 10)];
+      return Boolean(listener) && String(sofa.loadedListenerKey || "").startsWith(listener.id + "|");
+    }
+
     /**
      * ASH-Toolset binaural BRIR synthesis — 1:1 port of upstream
      * brir_generation.generate_integrated_brir (spatial_res Low/Medium/High)
@@ -31,6 +56,13 @@
      * for anechoic spaces (upstream GUI rebuilds those from SOFA).
      */
     async function synthesizeAsh4chBrir(opts = null) {
+      // `early`: stop before publishing, and leave the page's texts alone.
+      const early = Boolean(opts?.early), notify = (...args) => { if (!early) showToast(...args); };
+      if (!early) {
+        clearTimeout(ashEarlyTimer);
+        // One already running is most likely this one.
+        if (ashEarly) await ashEarly;
+      }
       const captureDirs = Array.isArray(opts?.captureDirs) && opts.captureDirs.length ? opts.captureDirs : null;
       let captureResult = null;
       const tStart = performance.now();
@@ -61,7 +93,7 @@
       let lastProgDomAt = tStart;
       let pendingProg = null;
       const flushProgDom = () => {
-        if (!pendingProg) return;
+        if (!pendingProg || early) return;
         const { pct, label } = pendingProg;
         pendingProg = null;
         lastProgDomAt = performance.now();
@@ -81,7 +113,7 @@
       const fs = 44100; // CN.FS — upstream synthesis rate, always
 
       ashGenerating++;
-      const busyTimer = setTimeout(() => { if (synBtn) synBtn.disabled = true; }, 100);
+      const busyTimer = setTimeout(() => { if (synBtn && !early) synBtn.disabled = true; }, 100);
       try {
         const exportFs = parseInt(document.getElementById("ashSampleRateSelect").value, 10) || 44100;
         // Parameter domains mirror the upstream GUI widgets (clamps in __main__.py).
@@ -152,7 +184,7 @@
         }
         const sofa = ashState.loadedListenerSofa;
         if (!sofa) {
-          showToast("No listener HRTF loaded — select a listener (or upload a .sofa) and generate again.", "error");
+          notify("No listener HRTF loaded — select a listener (or upload a .sofa) and generate again.", "error");
           return;
         }
         const selectedSpaceId = document.getElementById("ashSpaceSelect").value;
@@ -163,7 +195,7 @@
         const spaceRec = ashState.spaces.find((s) => s.id === selectedSpaceId) || null;
         const measRt60Ms = Math.round((room.rt60 || 0) * 1000);
         if (measRt60Ms > 0 && !room.channels && !room.sectors && !room.sofa) {
-          showToast(`Room data for ${room.name} is unavailable (fetch failed?) — generation aborted.`, "error");
+          notify(`Room data for ${room.name} is unavailable (fetch failed?) — generation aborted.`, "error");
           return;
         }
         // Upstream: short mode if space in AC_SPACE_LIST_LOWRT60 else long mode
@@ -219,10 +251,11 @@
           },
           dfMode: hrtfDfCalMode, calibMethod, calibLowHz, calibHighHz, calibSmoothN, calibFactor, firLen,
           legacy: Float64Array.from(legacyEqBiquads.flatMap((q) => [q.b0, q.b1, q.b2, q.a1, q.a2])),
-          exportFs,
+          exportFs, early,
           captureDirs,
           capturePairGainsDb: Array.isArray(opts?.capturePairGainsDb) ? opts.capturePairGainsDb : null
         });
+        if (early) return;
         const { channels: finalChs, exportScale, peakGlobal, avgMagB, cropSamples } = result;
         captureResult = result.capture || null;
 
@@ -276,7 +309,7 @@
         return captureResult;
       } catch (err) {
         console.error("ASH synthesis failed:", err);
-        showToast(`ASH synthesis failed: ${err.message || err}`, "error");
+        notify(`ASH synthesis failed: ${err.message || err}`, "error");
       } finally {
         clearTimeout(busyTimer);
         if (!--ashGenerating && synBtn?.disabled) synBtn.disabled = false;
@@ -524,7 +557,17 @@
       e.target.value = "";
     });
 
-    document.getElementById("ashSynthesizeBtn").addEventListener("click", () => { if (!ashGenerating) synthesizeAsh4chBrir(); });
+    let ashAsked = false; // Generate pressed and not finished
+    document.getElementById("ashSynthesizeBtn").addEventListener("click", async () => {
+      if (ashAsked || (ashGenerating && !ashEarly)) return;
+      ashAsked = true;
+      try { await synthesizeAsh4chBrir(); } finally { ashAsked = false; }
+    });
+    for (const type of ["input", "change"]) {
+      document.addEventListener(type, ({ target }) => {
+        if (/^(ash|adv)/.test(target.id || "") && target.type !== "file" && target.id !== "advCorsProxy") scheduleAshEarly();
+      });
+    }
 
     document.getElementById("ashExport4chBtn").addEventListener("click", async () => {
       if (!state.brirLoaded || !state.brirRawChannels) {

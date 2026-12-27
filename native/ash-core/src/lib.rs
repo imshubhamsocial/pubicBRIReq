@@ -20,6 +20,7 @@ mod dsp;
 static TALC: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
 mod fft;
 mod grid;
+mod minphase;
 mod parametric;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod room;
@@ -137,6 +138,23 @@ pub extern "C" fn free_bytes(ptr: usize, n: i32) {
 
 // ---------------- main-thread chain (chain.rs) ----------------
 
+unsafe fn eq_params(ptr: usize) -> chain::EqParams {
+    let v = sl_f64_c(ptr, 7);
+    chain::EqParams {
+        low_hz: v[0],
+        high_hz: v[1],
+        fs: v[2],
+        smooth_n: v[3],
+        factor: v[4],
+        fir_len: v[5] as usize,
+        simple: v[6] == 1.0,
+    }
+}
+
+unsafe fn half_or_empty<'a>(ptr: usize) -> &'a [f64] {
+    if ptr == 0 { &[] } else { sl_f64_c(ptr, DF_HALF) }
+}
+
 /// EQ FIR from the DF average (dB). `params`: low Hz, high Hz, fs, smoothing
 /// N, factor, FIR length, mode (0 enhanced, 1 simple, 2 = only write the
 /// inverse magnitude to `inv_ptr` for the parametric fit). Returns the length
@@ -153,20 +171,10 @@ pub extern "C" fn eq_design(
     inv_ptr: usize,
 ) -> i32 {
     unsafe {
-        let v = sl_f64_c(params_ptr, 7);
-        let p = chain::EqParams {
-            low_hz: v[0],
-            high_hz: v[1],
-            fs: v[2],
-            smooth_n: v[3],
-            factor: v[4],
-            fir_len: v[5] as usize,
-            simple: v[6] == 1.0,
-        };
-        let opt = |ptr: usize| if ptr == 0 { &[][..] } else { sl_f64_c(ptr, DF_HALF) };
+        let p = eq_params(params_ptr);
         let s = sess();
-        let curve = s.eq_curve(sl_f64_c(avg_ptr, DF_HALF), &p, opt(adj_ptr), opt(ctf_ptr));
-        if v[6] == 2.0 {
+        let curve = s.eq_curve(sl_f64_c(avg_ptr, DF_HALF), &p, half_or_empty(adj_ptr), half_or_empty(ctf_ptr));
+        if *(params_ptr as *const f64).add(6) == 2.0 {
             for (o, &db) in sl_f64(inv_ptr, DF_HALF).iter_mut().zip(&curve) {
                 *o = 10f64.powf(db as f64 / 20.0);
             }
@@ -177,11 +185,41 @@ pub extern "C" fn eq_design(
     }
 }
 
-/// `eq = base * target`; returns its length.
+/// Prepare `eq_factor`: same inputs as `eq_design`, whose factor is ignored.
 #[no_mangle]
-pub extern "C" fn eq_finish(base_ptr: usize, base_len: i32, fir_ptr: usize, fir_len: i32) -> i32 {
+pub extern "C" fn eq_basis(avg_ptr: usize, params_ptr: usize, adj_ptr: usize, ctf_ptr: usize) {
+    unsafe {
+        let p = eq_params(params_ptr);
+        sess().eq_basis(sl_f64_c(avg_ptr, DF_HALF), &p, half_or_empty(adj_ptr), half_or_empty(ctf_ptr));
+    }
+}
+
+/// A basis designed on the GPU (js/ash-webgpu.js), `[remainder][partial length]`
+/// complex, `len` floats.
+#[no_mangle]
+pub extern "C" fn eq_basis_load(ptr: usize, len: i32, fir_len: i32, simple: i32) {
+    let a = unsafe { std::slice::from_raw_parts(ptr as *const Complex<f32>, n32(len) / 2) };
+    sess().chain.basis = Some(minphase::FactorBasis::from_split(a, n32(fir_len), simple != 0));
+}
+
+/// Calibration FIR for a factor, as part 0 of the EQ.
+#[no_mangle]
+pub extern "C" fn eq_factor(factor: f64) {
+    sess().eq_factor(factor);
+}
+
+/// Set one of the FIRs the EQ is the product of (0 = calibration); length 0 = none.
+#[no_mangle]
+pub extern "C" fn eq_part(part: i32, ptr: usize, len: i32) {
+    let fir = if len > 0 { unsafe { sl_f32_c(ptr, n32(len)) } } else { &[] };
+    sess().chain.set_part(n32(part), fir.to_vec());
+}
+
+/// Convolve the parts into the EQ at `eq_ptr()`; returns its length.
+#[no_mangle]
+pub extern "C" fn eq_combine() -> i32 {
     let s = sess();
-    unsafe { s.eq_finish(sl_f32_c(base_ptr, n32(base_len)), sl_f32_c(fir_ptr, n32(fir_len))) };
+    s.eq_combine();
     s.chain.eq.len() as i32
 }
 
@@ -496,17 +534,128 @@ pub extern "C" fn engine_render_input(elev: i32, az: i32, ear: i32, crop: i32) -
     s.chain.eq.len() as i32
 }
 
-/// Render directions to `engine_out_ptr()`, `[dir][ear][crop]`; returns the peak.
+/// Render directions to `out_ptr` (0 = `engine_out_ptr()`), `[dir][ear][crop]`; returns the peak.
 #[no_mangle]
-pub extern "C" fn engine_render(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_ptr: usize, legacy_elems: i32) -> f32 {
+pub extern "C" fn engine_render(dirs_ptr: usize, n_dirs: i32, crop: i32, legacy_ptr: usize, legacy_elems: i32, out_ptr: usize) -> f32 {
     let dirs = unsafe { sl_i32_c(dirs_ptr, n32(n_dirs) * 2) };
     let legacy = unsafe { sl_f64_c(legacy_ptr, n32(legacy_elems)) };
-    sess().engine_render(dirs, n32(crop), legacy)
+    let out = (out_ptr != 0).then(|| unsafe { sl_f32(out_ptr, dirs.len() * n32(crop)) });
+    sess().engine_render(dirs, n32(crop), legacy, out)
+}
+
+/// One output channel of `engine_render` from an `engine_render_input`;
+/// returns its peak.
+#[no_mangle]
+pub extern "C" fn render_channel(input_ptr: usize, len: i32, eq_ptr: usize, eq_len: i32, out_ptr: usize) -> f32 {
+    let n = n32(len);
+    unsafe { sess().render_channel(sl_f32_c(input_ptr, n), sl_f32_c(eq_ptr, n32(eq_len)), sl_f32(out_ptr, n)) }
+}
+
+/// See `Engine::parts` for two directions: `[cell, room, sub at each of `places`][dir][ear][crop]`.
+#[no_mangle]
+pub extern "C" fn engine_parts(dirs_ptr: usize, crop: i32, places: i32, out_ptr: usize) {
+    let crop = n32(crop);
+    unsafe { sess().engine.parts(sl_i32_c(dirs_ptr, 4), crop, sl_f32(out_ptr, 4 * (2 + n32(places)) * crop)) }
+}
+
+/// See `Engine::early_parts`: `[n + 72 + places][2][512]` samples and
+/// `[..][2][4]` bounds.
+#[no_mangle]
+pub extern "C" fn engine_early_parts(dirs_ptr: usize, n: i32, crop: i32, taps: i32, places: i32, out_ptr: usize, bounds_ptr: usize) {
+    let (n, all) = (n32(n), n32(n) + AZIMS + n32(places));
+    unsafe { sess().engine.early_parts(sl_i32_c(dirs_ptr, 2 * n), n32(crop), n32(taps), sl_f32(out_ptr, all * 1024), sl_f32(bounds_ptr, all * 8)) }
+}
+
+/// See `Session::engine_gains`, `[n][4]`.
+#[no_mangle]
+pub extern "C" fn engine_gains(gains_ptr: usize, n: i32, crop_db: f64, out_ptr: usize) {
+    unsafe { sess().engine_gains(sl_f64_c(gains_ptr, n32(n)), crop_db, sl_f64(out_ptr, 4 * n32(n))) }
+}
+
+/// See `Session::sub_places`.
+#[no_mangle]
+pub extern "C" fn engine_sub_places(ptr: usize, n: i32) {
+    sess().sub_places(unsafe { sl_f64_c(ptr, 2 * n32(n)) });
+}
+
+#[no_mangle]
+pub extern "C" fn engine_place_ptr(p: i32) -> usize {
+    sess().engine.place_ptr(n32(p))
+}
+
+/// Stage the inputs of two directions for an EQ of `taps`, to be transformed by
+/// `transform_block`. Writes `[transform length, samples per block, blocks per
+/// channel, samples per channel, input address, spectrum address]`.
+#[no_mangle]
+pub extern "C" fn engine_inputs_begin(dirs_ptr: usize, crop: i32, taps: i32, out_ptr: usize) {
+    let v = sess().engine.inputs_begin(unsafe { sl_i32_c(dirs_ptr, 4) }, n32(crop), n32(taps));
+    unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut i32, 6) }.copy_from_slice(&v.map(|v| v as i32));
+}
+
+/// Every staged block has been transformed (`ok` 0: drop them).
+#[no_mangle]
+pub extern "C" fn engine_inputs_end(ok: i32) {
+    sess().engine.inputs_end(ok != 0);
+}
+
+/// Half spectrum of `len` samples, zero-padded to `n`.
+#[no_mangle]
+pub extern "C" fn transform_block(ptr: usize, len: i32, n: i32, out_ptr: usize) {
+    let n = n32(n);
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut Complex<f32>, n / 2 + 1) };
+    sess().fft_cache.rfft_c(unsafe { sl_f32_c(ptr, n32(len)) }, n, out);
+}
+
+/// Prepare rendering two directions with the current EQ through
+/// `convolve_spectra`. Writes `[transform length, first output sample, samples
+/// per block, blocks per channel]`.
+#[no_mangle]
+pub extern "C" fn engine_render_begin(dirs_ptr: usize, crop: i32, out_ptr: usize) {
+    let b = sess().engine_render_begin(unsafe { sl_i32_c(dirs_ptr, 4) }, n32(crop));
+    let out = unsafe { std::slice::from_raw_parts_mut(out_ptr as *mut i32, 4) };
+    out.copy_from_slice(&[b.n, b.lead, b.hop, b.count].map(|v| v as i32));
+}
+
+/// Spectra of the inputs, `[channel][block]`.
+#[no_mangle]
+pub extern "C" fn engine_inputs_ptr() -> usize {
+    sess().engine.spectra().0
+}
+
+#[no_mangle]
+pub extern "C" fn engine_eq_spectrum_ptr() -> usize {
+    sess().engine.spectra().1
+}
+
+/// Samples `from..from + len` of the inverse of two half spectra; returns their peak.
+#[no_mangle]
+pub extern "C" fn convolve_spectra(input_ptr: usize, eq_ptr: usize, n: i32, from: i32, out_ptr: usize, len: i32) -> f32 {
+    let (s, n) = (sess(), n32(n));
+    let half = |ptr: usize| unsafe { std::slice::from_raw_parts(ptr as *const Complex<f32>, n / 2 + 1) };
+    let mut full = std::mem::take(&mut s.full_scratch);
+    full.resize(n, 0.0);
+    s.fft_cache.convolve_spectra(half(input_ptr), half(eq_ptr), n, &mut full);
+    let out = unsafe { sl_f32(out_ptr, n32(len)) };
+    out.copy_from_slice(&full[n32(from)..][..out.len()]);
+    s.full_scratch = full;
+    max_abs_f32(out)
 }
 
 #[no_mangle]
 pub extern "C" fn engine_out_ptr() -> usize {
     sess().chain.out.as_ptr() as usize
+}
+
+#[no_mangle]
+pub extern "C" fn engine_release_inputs() {
+    let s = sess();
+    s.engine.release_inputs();
+    s.chain.release_curve();
+}
+
+#[no_mangle]
+pub extern "C" fn engine_replay_floor() -> f64 {
+    sess().engine.replay_floor
 }
 
 /// One room pair `[2][nfft]`, zero from `len` on, in place (see room.rs).
@@ -676,7 +825,7 @@ pub extern "C" fn convolve_f32(
     let b = unsafe { sl_f32_c(b_ptr, bl) };
     let out = unsafe { sl_f32(out_ptr, ol) };
     let full_len = al + bl - 1;
-    let n = next_pow2(full_len.max(2));
+    let n = conv_len(full_len);
     let mut cache = std::mem::take(&mut sess().fft_cache);
     let plan = ConvPlan::build(&mut cache, b, n);
     let mut full = vec![0f32; n];
@@ -751,6 +900,20 @@ pub extern "C" fn resample_poly(
     let taps = unsafe { sl_f32_c(taps_ptr, n32(taps_len)) };
     let out = unsafe { sl_f32(out_ptr, n32(out_cap)) };
     dsp_resample_poly(x, taps, up as i64, down as i64, half_len as i64, out) as i32
+}
+
+/// Scale and optionally resample both ears, with planar output.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[no_mangle]
+pub extern "C" fn engine_export_pair(
+    l: usize, r: usize, len: i32, gain: f64, taps: usize, up: i32, down: i32, out: usize, frames: i32,
+) {
+    let (up, down) = (n32(up), n32(down));
+    unsafe {
+        let coeff = if up == down { &[][..] } else { sl_f32_c(taps, 20 * up + 1) };
+        export_pair(sl_f32_c(l, n32(len)), sl_f32_c(r, n32(len)), gain,
+            coeff, up, down, sl_f32(out, 2 * n32(frames)), &mut sess().phases);
+    }
 }
 
 /// 4-channel windowed spectra mapped to the log frequency grid (reuses session FFT cache).

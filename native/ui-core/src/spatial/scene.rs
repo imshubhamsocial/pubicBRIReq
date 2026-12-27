@@ -1,7 +1,7 @@
 //! The speaker space: a room seen from behind the listener, with the twelve
 //! speakers, and the decoded objects over it. The room is drawn when the view
-//! or the settings change; levels and objects, on a canvas of their own, once
-//! per block of sound.
+//! or the settings change; levels and objects, on a canvas of their own, at the
+//! rate of the meters.
 
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
@@ -459,6 +459,15 @@ impl Scene {
         self.bars.fit(self.bars_size, ratio);
     }
 
+    /// Give the pictures' memory back, up to 15 MB each on a dense screen;
+    /// `resize` and `draw` bring them back.
+    pub fn release(&mut self) {
+        for layer in [&self.room, &self.sound, &self.bars] {
+            layer.fit((0.0, 0.0), 1.0);
+        }
+        (self.view.width, self.view.height) = (0.0, 0.0);
+    }
+
     pub fn shown(&self) -> bool {
         self.view.width >= 40.0 && self.view.height >= 40.0
     }
@@ -517,7 +526,8 @@ impl Scene {
         self.draw_sound();
     }
 
-    /// A new block of sound: its speaker peaks and objects at `seconds`.
+    /// The next moment: its speaker peaks and objects at `seconds`; `draw_sound`
+    /// shows it.
     pub fn sound(&mut self, seconds: f64, levels: &[f32], dots: Vec<Dot>) {
         for (shown, level) in self.levels.iter_mut().zip(levels) {
             *shown = f64::from(*level).max(*shown * 0.75);
@@ -544,7 +554,6 @@ impl Scene {
         }
         self.trails.retain(|t| dots.iter().any(|d| d.object == t.object));
         self.dots = dots;
-        self.draw_sound();
     }
 
     /// Silence: after a seek or a stop.
@@ -555,7 +564,7 @@ impl Scene {
         self.draw_sound();
     }
 
-    fn draw_sound(&self) {
+    pub fn draw_sound(&self) {
         self.draw_bars();
         if !self.shown() {
             return;

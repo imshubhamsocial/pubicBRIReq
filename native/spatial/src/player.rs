@@ -1,14 +1,24 @@
 //! One playing track: access units in, stereo blocks at the output rate out.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use crate::fold::{Fold, SPEAKERS};
 use crate::media::UNIT;
 use crate::objects::{Dot, Objects};
 use crate::resample::Resampler;
 
-/// Samples per ear of an output block, and of a fold block.
-pub const BLOCK: usize = 2048;
+/// Samples per ear of an output block, and of a fold block: 171 ms at 48 kHz.
+/// Gains and speaker sets apply from the next one on.
+pub const BLOCK: usize = 8192;
+/// Moments per block that the visualiser gets.
+pub const FRAMES: usize = 4;
+const STEP: usize = BLOCK / FRAMES;
+/// Blocks decoded at once, 1.4 s. Decoding is most of the work, and in few long
+/// bursts it takes half the CPU time: the core clocks up and its caches are warm.
+const AHEAD: usize = 8;
+/// Room for them, a rest of less than a block and the last unit.
+const STOCK: usize = (AHEAD + 2) * BLOCK;
 /// Units decoded before a seek target, for the decoder's overlap and filters.
 const PREROLL: u64 = 2;
 
@@ -27,7 +37,7 @@ pub trait Decoder {
     fn slots(&self) -> &[usize];
 }
 
-/// What a block shows while it is heard.
+/// What the player shows at one moment.
 #[derive(Clone, Debug, Default)]
 pub struct Frame {
     pub seconds: f64,
@@ -51,16 +61,25 @@ pub struct Player<D> {
     skip: u64,
     /// Blocks of reverberation left after the last input.
     tail: usize,
-    /// Stream sample at the start of the fold's input queue.
+    /// Stream sample at the start of `ready`.
     at: u64,
-    queue: [VecDeque<f32>; SPEAKERS],
+    /// Decoded sound per speaker, `STOCK` samples each, and the part of them
+    /// that is not folded yet.
+    stock: Vec<f32>,
+    ready: Range<usize>,
+    /// The block being folded, planar.
+    input: Vec<f32>,
     out: [Vec<f32>; 2],
+    output_rate: u32,
+    /// Stream time of the last start, and samples per ear given out since.
+    start: f64,
+    given: u64,
+    /// Moments of the stream not given out yet, and the one before them.
+    moments: VecDeque<Frame>,
     /// Reused buffers.
     pcm: Vec<f32>,
     records: Vec<f64>,
-    input: Vec<f32>,
     folded: [Vec<f32>; 4],
-    frame: Frame,
 }
 
 fn peak(samples: &[f32]) -> f32 {
@@ -83,13 +102,17 @@ impl<D: Decoder> Player<D> {
             skip: 0,
             tail: 0,
             at: 0,
-            queue: Default::default(),
+            stock: vec![0.0; SPEAKERS * STOCK],
+            ready: 0..0,
+            input: vec![0.0; SPEAKERS * BLOCK],
             out: Default::default(),
+            output_rate,
+            start: 0.0,
+            given: 0,
+            moments: VecDeque::new(),
             pcm: Vec::new(),
             records: Vec::new(),
-            input: vec![0.0; SPEAKERS * BLOCK],
             folded: std::array::from_fn(|_| vec![0.0; BLOCK]),
-            frame: Frame::default(),
         }
     }
 
@@ -123,45 +146,84 @@ impl<D: Decoder> Player<D> {
         self.skip = target - unit * UNIT + self.decoder.latency();
         self.tail = self.fold.partitions();
         self.at = target;
-        self.queue.iter_mut().for_each(VecDeque::clear);
+        self.ready = 0..0;
         self.out.iter_mut().for_each(Vec::clear);
+        (self.start, self.given) = (target as f64 / f64::from(self.rate), 0);
+        self.moments.clear();
         Ok(())
     }
 
-    /// Decode until the fold has a block of input. False once nothing is left.
-    fn fill(&mut self) -> Result<bool, String> {
-        while self.queue[0].len() < BLOCK && !self.flushed {
-            self.pcm.clear();
-            if self.unit < self.units {
-                self.decoder.unit(self.unit, &mut self.pcm)?;
-                self.unit += 1;
-            } else {
-                self.decoder.flush(&mut self.pcm)?;
-                self.flushed = true;
-            }
-            self.records.clear();
-            self.decoder.positions(&mut self.records);
-            self.objects.push(&self.records);
-            let slots = self.decoder.slots();
-            let frames = self.pcm.len() / slots.len().max(1);
-            let skip = self.skip.min(frames as u64) as usize;
-            self.skip -= skip as u64;
-            for (slot, queue) in self.queue.iter_mut().enumerate() {
-                match slots.iter().position(|&s| s == slot) {
-                    Some(channel) => queue.extend(self.pcm[skip * slots.len()..].iter().skip(channel).step_by(slots.len())),
-                    None => queue.extend(std::iter::repeat_n(0.0, frames - skip)),
-                }
-            }
+    /// Decode the next unit into the stock.
+    fn decode(&mut self) -> Result<(), String> {
+        self.pcm.clear();
+        if self.unit < self.units {
+            self.decoder.unit(self.unit, &mut self.pcm)?;
+            self.unit += 1;
+        } else {
+            self.decoder.flush(&mut self.pcm)?;
+            self.flushed = true;
         }
-        if self.queue[0].is_empty() {
+        self.records.clear();
+        self.decoder.positions(&mut self.records);
+        self.objects.push(&self.records);
+        let slots = self.decoder.slots();
+        let frames = self.pcm.len() / slots.len().max(1);
+        let skip = self.skip.min(frames as u64) as usize;
+        self.skip -= skip as u64;
+        let n = frames - skip;
+        if self.ready.end + n > STOCK {
+            return Err("The decoder returned more sound than expected.".into());
+        }
+        // Speakers without a channel stay silent.
+        for (channel, &slot) in slots.iter().enumerate() {
+            let stock = &mut self.stock[slot * STOCK + self.ready.end..][..n];
+            let pcm = self.pcm[skip * slots.len()..].chunks_exact(slots.len());
+            stock.iter_mut().zip(pcm).for_each(|(s, frame)| *s = frame[channel]);
+        }
+        self.ready.end += n;
+        Ok(())
+    }
+
+    /// Have at least `samples` in stock, as far as the track goes.
+    fn stock_up(&mut self, samples: usize) -> Result<(), String> {
+        if self.ready.len() >= samples || self.flushed {
+            return Ok(());
+        }
+        for stock in self.stock.chunks_exact_mut(STOCK) {
+            stock.copy_within(self.ready.clone(), 0);
+        }
+        self.ready = 0..self.ready.len();
+        while self.ready.len() < samples && !self.flushed {
+            self.decode()?;
+        }
+        Ok(())
+    }
+
+    /// Decode the next blocks if the next one is not there yet. Called when
+    /// nothing waits for sound, since it takes a while.
+    pub fn prepare(&mut self) -> Result<(), String> {
+        if self.ready.len() < BLOCK { self.stock_up(AHEAD * BLOCK) } else { Ok(()) }
+    }
+
+    /// Take a block out of the stock. False once nothing is left.
+    fn fill(&mut self) -> Result<bool, String> {
+        self.stock_up(BLOCK)?;
+        let n = self.ready.len().min(BLOCK);
+        for (input, stock) in self.input.chunks_exact_mut(BLOCK).zip(self.stock.chunks_exact(STOCK)) {
+            input[..n].copy_from_slice(&stock[self.ready.start..][..n]);
+            input[n..].fill(0.0);
+        }
+        self.ready.start += n;
+        if n == 0 {
             self.tail = self.tail.saturating_sub(1);
             return Ok(self.tail > 0);
         }
         Ok(true)
     }
 
-    /// The next block, or `None` after the end of the track.
-    pub fn render(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<Option<Frame>, String> {
+    /// The next block and what to show at its quarters, or `None` after the end
+    /// of the track.
+    pub fn render(&mut self, left: &mut [f32], right: &mut [f32]) -> Result<Option<[Frame; FRAMES]>, String> {
         while self.out[0].len() < BLOCK {
             if !self.fill()? {
                 if self.out[0].is_empty() {
@@ -169,14 +231,6 @@ impl<D: Decoder> Player<D> {
                 }
                 self.out.iter_mut().for_each(|o| o.resize(BLOCK, 0.0));
                 break;
-            }
-            for (queue, input) in self.queue.iter_mut().zip(self.input.chunks_exact_mut(BLOCK)) {
-                let n = queue.len().min(BLOCK);
-                input[..n].iter_mut().zip(queue.drain(..n)).for_each(|(i, q)| *i = q);
-                input[n..].fill(0.0);
-            }
-            for (level, input) in self.frame.speakers.iter_mut().zip(self.input.chunks_exact(BLOCK)) {
-                *level = peak(input);
             }
             let [l, r, l2, r2] = &mut self.folded;
             self.fold.process(&self.input, l, r);
@@ -198,16 +252,30 @@ impl<D: Decoder> Player<D> {
                     self.out[1].extend_from_slice(r);
                 }
             }
-            self.frame.seconds = self.at as f64 / f64::from(self.rate);
-            let middle = self.at as f64 + (BLOCK / 2) as f64;
-            self.objects.at(middle, &self.frame.speakers, &mut self.frame.dots);
+            for step in 0..FRAMES {
+                let at = self.at + (step * STEP) as u64;
+                let speakers = std::array::from_fn(|s| peak(&self.input[s * BLOCK + step * STEP..][..STEP]));
+                let mut frame = Frame { seconds: at as f64 / f64::from(self.rate), speakers, dots: Vec::new() };
+                self.objects.at(at as f64 + (STEP / 2) as f64, &speakers, &mut frame.dots);
+                self.moments.push_back(frame);
+            }
             self.at += BLOCK as u64;
         }
         for (out, block) in self.out.iter_mut().zip([&mut *left, &mut *right]) {
             block.copy_from_slice(&out[..BLOCK]);
             out.drain(..BLOCK);
         }
-        Ok(Some(self.frame.clone()))
+        let shown = std::array::from_fn(|step| {
+            let heard = self.given + (step * STEP) as u64;
+            // Half a sample of tolerance for the division.
+            let now = self.start + (heard as f64 + 0.5) / f64::from(self.output_rate);
+            while self.moments.get(1).is_some_and(|m| m.seconds <= now) {
+                self.moments.pop_front();
+            }
+            self.moments.front().cloned().unwrap_or_default()
+        });
+        self.given += BLOCK as u64;
+        Ok(Some(shown))
     }
 }
 
@@ -272,10 +340,13 @@ mod tests {
     fn play(p: &mut Player<Ramp>) -> (Vec<f32>, Vec<Frame>) {
         let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
         let (mut out, mut frames) = (Vec::new(), Vec::new());
-        while let Some(frame) = p.render(&mut l, &mut r).unwrap() {
+        while let Some(shown) = p.render(&mut l, &mut r).unwrap() {
             out.extend_from_slice(&l);
-            frames.push(frame);
+            frames.extend(shown);
             assert!(r.iter().all(|v| v.abs() < 1e-6));
+            if frames.len() % 3 != 0 {
+                p.prepare().unwrap();
+            }
         }
         (out, frames)
     }
@@ -289,7 +360,9 @@ mod tests {
             let (out, frames) = play(&mut p);
             let left = 40 * UNIT as usize - first;
             assert!(out.len() >= left && out.len() < left + 2 * BLOCK);
-            assert_eq!(frames[0].seconds, first as f64 / 48000.0);
+            for (i, frame) in frames.iter().enumerate().take(left / STEP) {
+                assert!((frame.seconds - (first + i * STEP) as f64 / 48000.0).abs() < 1e-9);
+            }
             for (i, v) in out.iter().enumerate() {
                 let want = if i < left { (first + i) as f32 * SCALE } else { 0.0 };
                 assert!((v - want).abs() < 1e-5, "from {seconds}: sample {i} is {v}, not {want}");
@@ -301,11 +374,15 @@ mod tests {
 
     #[test]
     fn other_output_rate_and_speaker_set() {
-        let mut p = player(60, 44100, 4);
+        let mut p = player(90, 44100, 4);
         p.seek(0.2).unwrap();
         let (mut l, mut r) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
         for block in 0..12 {
-            p.render(&mut l, &mut r).unwrap().unwrap();
+            let shown = p.render(&mut l, &mut r).unwrap().unwrap();
+            for (step, frame) in shown.iter().enumerate() {
+                let late = 0.2 + (block * BLOCK + step * STEP) as f64 / 44100.0 - frame.seconds;
+                assert!((-1e-4..STEP as f64 / 48000.0).contains(&late), "block {block}: {late}");
+            }
             if block == 5 {
                 let mut irs = vec![0.0; SPEAKERS * 2 * 5000];
                 (0..SPEAKERS).for_each(|s| irs[s * 2 * 5000] = 1.0);

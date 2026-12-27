@@ -1,13 +1,13 @@
 //! The worker. The page sends commands (`{cmd, …}`), the audio worklet hands
 //! back finished blocks over a port of its own; every returned block is refilled
 //! and sent again, so rendering runs exactly as fast as playback and stops with
-//! it. The page hears `{frame}` while playing (only what is needed when the
-//! player is not on screen), and `{opened}`, `{probe}`, `{stats}`, `{ended}`
-//! and `{error}`. While the player is recorded, the blocks that were heard also
+//! it. The page hears `{frames}`, the moments of the block that starts, while
+//! playing (only the position when the player is not on screen), and `{opened}`,
+//! `{probe}`, `{stats}`, `{ended}` and `{error}`. While the player is recorded, the blocks that were heard also
 //! go to the recorder's worker, then null, and the page hears `{taped}`.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 
 use js_sys::{Array, BigInt, Float32Array, Float64Array, Function, Object, Reflect, Uint8Array, WebAssembly};
@@ -17,15 +17,15 @@ use web_sys::{DedicatedWorkerGlobalScope, File, FileReaderSync, MessageEvent, Me
 
 use crate::fold::{Fold, SPEAKERS};
 use crate::media::{self, Media, Source};
-use crate::player::{Decoder, Frame, Player, BLOCK};
+use crate::player::{Decoder, Frame, Player, BLOCK, FRAMES};
 use crate::tape::Tape;
 
-/// Blocks in circulation: about 210 ms of sound ahead of the listener.
-const BLOCKS: usize = 5;
+/// Blocks in circulation: one is heard, and the other is ready 171 ms ahead.
+const BLOCKS: usize = 2;
 /// Bytes read at once while playing.
 const READ: u64 = 256 * 1024;
 /// Without the player on screen, only every so many blocks report a position.
-const HIDDEN_FRAMES: u32 = 12;
+const HIDDEN_BLOCKS: u32 = 3;
 const NONE: u32 = u32::MAX;
 
 fn get(object: &JsValue, key: &str) -> JsValue {
@@ -96,6 +96,7 @@ impl Source for Disk {
 /// OpenJOC, a WASM instance of its own with a plain C interface.
 struct OpenJoc {
     exports: JsValue,
+    functions: RefCell<HashMap<&'static str, Function>>,
     disk: Disk,
     units: Vec<(u64, u32)>,
     handle: JsValue,
@@ -135,6 +136,7 @@ impl OpenJoc {
             consume: function("openjoc_wasm_decoder_consume_pcm")?,
             memory: get(&exports, "memory").unchecked_into(),
             exports,
+            functions: RefCell::default(),
             disk,
             units,
             handle,
@@ -142,30 +144,39 @@ impl OpenJoc {
         })
     }
 
-    /// Call `openjoc_wasm_decoder_<name>(handle)`.
-    fn call(&self, name: &str) -> JsValue {
-        let function = get(&self.exports, &format!("openjoc_wasm_decoder_{name}"));
-        function.dyn_into::<Function>().and_then(|f| f.call1(&JsValue::NULL, &self.handle)).unwrap_or(JsValue::UNDEFINED)
+    fn function(&self, name: &'static str, prefix: &str) -> Option<Function> {
+        if let Some(known) = self.functions.borrow().get(name) {
+            return Some(known.clone());
+        }
+        let function: Function = get(&self.exports, &format!("{prefix}{name}")).dyn_into().ok()?;
+        self.functions.borrow_mut().insert(name, function.clone());
+        Some(function)
     }
 
-    fn value(&self, name: &str) -> f64 {
+    /// Call `openjoc_wasm_decoder_<name>(handle)`.
+    fn call(&self, name: &'static str) -> JsValue {
+        let function = self.function(name, "openjoc_wasm_decoder_");
+        function.and_then(|f| f.call1(&JsValue::NULL, &self.handle).ok()).unwrap_or(JsValue::UNDEFINED)
+    }
+
+    fn value(&self, name: &'static str) -> f64 {
         self.call(name).as_f64().unwrap_or(0.0)
     }
 
-    fn string(&self, name: &str) -> String {
-        let bytes = self.view(&format!("{name}_ptr"), &format!("{name}_len"), |b, p, n| {
+    fn string(&self, pointer: &'static str, length: &'static str) -> String {
+        let bytes = self.view(pointer, length, |b, p, n| {
             Uint8Array::new_with_byte_offset_and_length(b, p, n).to_vec()
         });
         String::from_utf8_lossy(&bytes.unwrap_or_default()).into_owned()
     }
 
-    fn view<T>(&self, pointer: &str, length: &str, read: impl Fn(&JsValue, u32, u32) -> T) -> Option<T> {
+    fn view<T>(&self, pointer: &'static str, length: &'static str, read: impl Fn(&JsValue, u32, u32) -> T) -> Option<T> {
         let (pointer, length) = (self.value(pointer) as u32, self.value(length) as u32);
         (pointer > 0 && length > 0).then(|| read(&self.memory.buffer(), pointer, length))
     }
 
     fn error(&self) -> String {
-        let detail = self.string("error");
+        let detail = self.string("error_ptr", "error_len");
         if detail.is_empty() { "The decoder stopped.".into() } else { detail }
     }
 
@@ -198,7 +209,7 @@ impl OpenJoc {
         ] {
             let _ = Reflect::set(&stats, &name.into(), &self.value(name).into());
         }
-        let _ = Reflect::set(&stats, &"profile".into(), &self.string("profile").into());
+        let _ = Reflect::set(&stats, &"profile".into(), &self.string("profile_ptr", "profile_len").into());
         stats
     }
 }
@@ -219,10 +230,10 @@ impl Decoder for OpenJoc {
     }
 
     fn unit(&mut self, index: usize, pcm: &mut Vec<f32>) -> Result<(), String> {
+        let alloc = self.function("alloc", "openjoc_wasm_");
         let bytes = self.disk.unit(self.units[index])?;
         let size: JsValue = (bytes.len() as u32).into();
-        let alloc: Function = get(&self.exports, "openjoc_wasm_alloc").unchecked_into();
-        let pointer = alloc.call1(&JsValue::NULL, &size).unwrap_or(JsValue::NULL);
+        let pointer = alloc.and_then(|f| f.call1(&JsValue::NULL, &size).ok()).unwrap_or(JsValue::NULL);
         let Some(at) = pointer.as_f64().filter(|&p| p > 0.0) else { return Err("The decoder is out of memory.".into()) };
         Uint8Array::new_with_byte_offset_and_length(&self.memory.buffer(), at as u32, bytes.len() as u32).copy_from(bytes);
         // No timestamp; a discontinuity with preroll at the start.
@@ -231,8 +242,9 @@ impl Decoder for OpenJoc {
         );
         self.first = false;
         let status = self.push.apply(&JsValue::NULL, &arguments).map_err(|e| text(&e))?;
-        let dealloc: Function = get(&self.exports, "openjoc_wasm_dealloc").unchecked_into();
-        let _ = dealloc.call2(&JsValue::NULL, &pointer, &size);
+        if let Some(dealloc) = self.function("dealloc", "openjoc_wasm_") {
+            let _ = dealloc.call2(&JsValue::NULL, &pointer, &size);
+        }
         if status.as_f64() == Some(-1.0) {
             return Err(self.error());
         }
@@ -286,13 +298,13 @@ struct Worker {
     rate: u32,
     free: Vec<Float32Array>,
     /// What each block with the audio thread shows, by seek.
-    sent: VecDeque<(u32, Frame)>,
+    sent: VecDeque<(u32, [Frame; FRAMES])>,
     epoch: u32,
     /// Counts `open` commands: a slow start must not replace a later one.
     opens: u32,
     ended: bool,
     visible: bool,
-    since_frame: u32,
+    unshown: u32,
     scratch: [Vec<f32>; 2],
     /// A recording: its port, its sample rate and what is yet to be sent.
     tape: Option<(MessagePort, u32, Tape)>,
@@ -313,12 +325,14 @@ fn gains(message: &JsValue) -> [f32; SPEAKERS] {
 }
 
 fn fold(message: &JsValue, rate: u32) -> Result<Fold, JsValue> {
-    let irs = Float32Array::from(get(message, "irs")).to_vec();
+    let irs = Float32Array::from(get(message, "irs"));
     if number(message, "irRate") as u32 != rate {
         return Err("The speaker set has another sample rate than the track.".into());
     }
-    let taps = irs.len() / (2 * SPEAKERS);
-    Ok(Fold::new(BLOCK, f64::from(rate), &irs, taps)?)
+    let samples = irs.length() as usize;
+    Ok(Fold::read(BLOCK, f64::from(rate), samples, samples / (2 * SPEAKERS), |at, pair| {
+        irs.subarray(at as u32, (at + pair.len()) as u32).copy_to(pair);
+    })?)
 }
 
 impl Worker {
@@ -340,13 +354,19 @@ impl Worker {
     fn pump(&mut self) {
         let (Some(player), Some(port)) = (&mut self.player, &self.port) else { return };
         while !self.ended {
-            let Some(block) = self.free.pop() else { return };
+            let Some(block) = self.free.pop() else {
+                // Every block is on its way: time for the long part.
+                if let Err(e) = player.prepare() {
+                    self.fail(&e);
+                }
+                return;
+            };
             let [left, right] = &mut self.scratch;
             match player.render(left, right) {
-                Ok(Some(frame)) => {
+                Ok(Some(frames)) => {
                     block.subarray(0, BLOCK as u32).copy_from(left);
                     block.subarray(BLOCK as u32, 2 * BLOCK as u32).copy_from(right);
-                    self.sent.push_back((self.epoch, frame));
+                    self.sent.push_back((self.epoch, frames));
                     let _ = port.post_message_with_transferable(&block, &Array::of1(&block.buffer()));
                 }
                 Ok(None) => {
@@ -387,20 +407,26 @@ impl Worker {
     }
 
     fn show(&mut self) {
-        let Some((epoch, frame)) = self.sent.front() else { return };
-        self.since_frame += 1;
-        if *epoch != self.epoch || (!self.visible && self.since_frame < HIDDEN_FRAMES) {
+        let Some((epoch, frames)) = self.sent.front() else { return };
+        self.unshown += 1;
+        if *epoch != self.epoch || (!self.visible && self.unshown < HIDDEN_BLOCKS) {
             return;
         }
-        self.since_frame = 0;
-        // Position, speakers, then object, right, front, up, size.
-        let mut values = vec![frame.seconds as f32];
-        if self.visible {
-            values.extend(frame.speakers);
-            values.extend(frame.dots.iter().flat_map(|d| [d.object as f32, d.at[0], d.at[1], d.at[2], d.size]));
+        self.unshown = 0;
+        // Per moment how many values follow: position, speakers, then object,
+        // right, front, up, size.
+        let mut values = Vec::new();
+        for frame in frames.iter().take(if self.visible { FRAMES } else { 1 }) {
+            let start = values.len();
+            values.extend([0.0, frame.seconds as f32]);
+            if self.visible {
+                values.extend(frame.speakers);
+                values.extend(frame.dots.iter().flat_map(|d| [d.object as f32, d.at[0], d.at[1], d.at[2], d.size]));
+            }
+            values[start] = (values.len() - start - 1) as f32;
         }
         let values = Float32Array::from(&values[..]);
-        let _ = scope().post_message_with_transfer(&object([("frame", values.clone().into())]), &Array::of1(&values.buffer()));
+        let _ = scope().post_message_with_transfer(&object([("frames", values.clone().into())]), &Array::of1(&values.buffer()));
     }
 
     fn start_tape(&mut self, port: MessagePort, rate: u32, gain: f32) {
@@ -453,7 +479,7 @@ impl Worker {
         self.visible = get(message, "visible").is_truthy();
         self.pump();
         let Some(player) = &self.player else { return Ok(()) };
-        let known = |name: &str| match player.decoder.value(name) as u32 {
+        let known = |name: &'static str| match player.decoder.value(name) as u32 {
             NONE => 0,
             n => n,
         };

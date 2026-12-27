@@ -1,10 +1,10 @@
 //! What a recording of the player gets: the blocks that were heard, before
-//! volume, EQ and effects, in larger pieces so the recorder wakes up rarely.
+//! volume, EQ and effects.
 
 use crate::player::BLOCK;
 
-/// Samples per piece, 171 ms at 48 kHz.
-pub const PIECE: usize = 4 * BLOCK;
+/// Samples per piece.
+pub const PIECE: usize = BLOCK;
 /// Fades at a cut, as js/spatial-worklet.js makes them: 12 ms.
 const FADE_S: f64 = 0.012;
 

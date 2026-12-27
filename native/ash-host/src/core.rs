@@ -112,7 +112,15 @@ extern "C" {
     #[wasm_bindgen(method, catch)]
     pub fn engine_render_input(this: &AshExports, elev: i32, az: i32, ear: i32, crop: u32) -> Result<i32, JsValue>;
     #[wasm_bindgen(method, catch)]
-    pub fn engine_render(this: &AshExports, dirs: u32, n_dirs: u32, crop: u32, legacy: u32, legacy_elems: u32) -> Result<f32, JsValue>;
+    pub fn engine_render(this: &AshExports, dirs: u32, n_dirs: u32, crop: u32, legacy: u32, legacy_elems: u32, out: u32) -> Result<f32, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn render_channel(this: &AshExports, input: u32, len: u32, eq: u32, eq_len: u32, out: u32) -> Result<f32, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn engine_replay_floor(this: &AshExports) -> Result<f64, JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn engine_release_inputs(this: &AshExports) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn engine_export_pair(this: &AshExports, l: u32, r: u32, len: u32, gain: f64, taps: u32, up: u32, down: u32, out: u32, frames: u32) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch)]
     pub fn engine_peak(this: &AshExports, dirs: u32, n_dirs: u32, crop: u32, legacy: u32, legacy_elems: u32, floor: f32) -> Result<f32, JsValue>;
     #[wasm_bindgen(method, catch)]
@@ -122,7 +130,13 @@ extern "C" {
     #[wasm_bindgen(method, catch)]
     pub fn eq_design(this: &AshExports, avg: u32, params: u32, adj: u32, ctf: u32, fir: u32, fir_len: u32, inv: u32) -> Result<i32, JsValue>;
     #[wasm_bindgen(method, catch)]
-    pub fn eq_finish(this: &AshExports, base: u32, base_len: u32, fir: u32, fir_len: u32) -> Result<i32, JsValue>;
+    pub fn eq_basis(this: &AshExports, avg: u32, params: u32, adj: u32, ctf: u32) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn eq_factor(this: &AshExports, factor: f64) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn eq_part(this: &AshExports, part: u32, fir: u32, len: u32) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch)]
+    pub fn eq_combine(this: &AshExports) -> Result<u32, JsValue>;
     #[wasm_bindgen(method, catch)]
     pub fn eq_ptr(this: &AshExports) -> Result<u32, JsValue>;
     #[wasm_bindgen(method, catch)]

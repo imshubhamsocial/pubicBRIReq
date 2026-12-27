@@ -27,8 +27,65 @@ struct Base {
     late: f64,
 }
 
+// Four unscaled input spectra for the current preparation. The EQ may
+// change freely as long as it still selects the same blocks.
+struct StereoInputs {
+    dirs: [i32; 4],
+    crop: usize,
+    blocks: Blocks,
+    /// `[dir][ear][block][n / 2 + 1]`
+    bins: Vec<Complex<f32>>,
+}
+
+/// Overlap-save blocks of one output channel: each is `hop` samples from
+/// `lead` on of a transform of length `n`.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Blocks {
+    pub n: usize,
+    pub lead: usize,
+    pub hop: usize,
+    pub count: usize,
+}
+
+impl Blocks {
+    fn new(crop: usize, taps: usize) -> Blocks {
+        let lead = taps.saturating_sub(1);
+        let whole = conv_len(crop + lead);
+        let n = conv_len(3 * taps).max(36864);
+        if whole <= n {
+            return Blocks { n: whole, lead: 0, hop: crop.max(1), count: 1 };
+        }
+        let hop = n - lead;
+        Blocks { n, lead, hop, count: crop.div_ceil(hop) }
+    }
+
+    /// Spectra of the blocks of one input, `[block][n / 2 + 1]`.
+    fn transform(&self, cache: &mut FftCache, input: &[f32], bins: &mut [Complex<f32>]) {
+        let mut x = vec![0.0; self.lead];
+        x.extend_from_slice(input);
+        for (b, dst) in bins.chunks_exact_mut(self.n / 2 + 1).enumerate() {
+            let x = &x[b * self.hop..];
+            cache.rfft_c(&x[..self.n.min(x.len())], self.n, dst);
+        }
+    }
+
+    /// The output for those spectra; `full` holds `n` samples.
+    fn output(&self, cache: &mut FftCache, bins: &[Complex<f32>], eq: &ConvPlan, full: &mut [f32], out: &mut [f32]) {
+        for (part, bins) in out.chunks_mut(self.hop).zip(bins.chunks_exact(self.n / 2 + 1)) {
+            cache.convolve_spectra(bins, &eq.spec, self.n, full);
+            part.copy_from_slice(&full[self.lead..][..part.len()]);
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Engine {
+    stereo: Option<StereoInputs>,
+    eq_plan: Option<ConvPlan>,
+    /// Inputs being transformed by others, and their samples.
+    staged: Option<(StereoInputs, Vec<f32>)>,
+    /// Largest certified initial floor for replaying a zero-seeded scan.
+    pub replay_floor: f64,
     /// `[elev][azim][ear][256]`, as built from the dataset.
     pub grid: Vec<f32>,
     pub nfft: usize,
@@ -46,9 +103,13 @@ pub struct Engine {
     pub base: Vec<f32>,
     /// Per base channel: largest L2 norm of 512 samples from `EARLY - 256` on.
     base_near: Vec<f64>,
+    /// Per base channel: spectrum of its first `EARLY` samples, length `2 * EARLY`.
+    base_heads: Vec<Vec<Complex<f32>>>,
     /// Per base channel: energy per 256-sample block.
     base_blocks: Vec<Vec<f64>>,
     sub: Option<SubAlign>,
+    /// The sub at the placements that direct gains lead to (`sub_places`).
+    places: Vec<((i64, f32), Vec<f32>)>,
     has_sub: bool,
     pub model: Option<HpModel>,
     /// `[elev][azim][ear][256 + nb]`, high-passed; `scale` is still to be applied.
@@ -72,6 +133,109 @@ pub struct LfParams<'a> {
 }
 
 impl Engine {
+    pub fn release_inputs(&mut self) {
+        self.stereo = None;
+        self.eq_plan = None;
+    }
+
+    /// What a direction's input is mixed from, unscaled: cells of `dirs`
+    /// `[dir][ear][len]`, room of its azimuth and sub at each placement
+    /// (js/ash-webgpu-ahead.js).
+    pub fn parts(&mut self, dirs: &[i32], len: usize, out: &mut [f32]) {
+        self.filter_cells(elev_mask(dirs));
+        let (cells, rest) = out.split_at_mut(dirs.len() * len);
+        let (room, subs) = rest.split_at_mut(dirs.len() * len);
+        for i in 0..dirs.len() {
+            let (elev, az, ear, at) = (dirs[i & !1] as usize, dirs[i | 1] as usize, i % 2, i * len..(i + 1) * len);
+            self.cell_part((elev * AZIMS + az) * 2 + ear, &mut cells[at.clone()]);
+            self.base_part(self.group.get(az).copied().unwrap_or(0) as usize * 2 + ear, &self.room, &mut room[at.clone()]);
+            for (place, out) in self.places.iter().zip(subs.chunks_exact_mut(dirs.len() * len)) {
+                self.base_part(ear, &place.1, &mut out[at.clone()]);
+            }
+        }
+    }
+
+    fn cell_part(&self, c: usize, out: &mut [f32]) {
+        out.fill(0.0);
+        self.add_cell_scaled(c, 1.0, out);
+    }
+
+    fn base_part(&self, ch: usize, from: &[f32], out: &mut [f32]) {
+        out.fill(0.0);
+        if let Some(x) = from.get(ch * self.nfft..(ch + 1) * self.nfft) {
+            let len = out.len().min(x.len());
+            out[..len].copy_from_slice(&x[..len]);
+        }
+    }
+
+    /// The first `EARLY` samples of the parts and what bounds their later output
+    /// for an EQ of `taps`: `[dir][ear]` cells, `[azimuth][ear]` room,
+    /// `[placement][ear]` sub. Bounds are the L2 of a cell's samples and tail, or for a base its
+    /// largest L2 over a short and over the EQ's length and its largest sample
+    /// past the first 256.
+    pub fn early_parts(&mut self, dirs: &[i32], crop: usize, taps: usize, out: &mut [f32], bounds: &mut [f32]) {
+        self.filter_cells(elev_mask(dirs));
+        let (len, span) = (EARLY.min(crop), taps.div_ceil(BLOCK) + 1);
+        let window = |x: &[f32]| -> [f32; 3] {
+            let b: Vec<f64> = x.chunks(BLOCK).map(energy).collect();
+            let near = b[(EARLY - BLOCK) / BLOCK..].windows(2).map(|w| w[0] + w[1]).fold(0.0, f64::max);
+            let mut run = 0.0;
+            let sums = (0..b.len()).map(|i| {
+                run += b[i] - if i >= span { b[i - span] } else { 0.0 };
+                run
+            });
+            [near.sqrt() as f32, sums.fold(0.0, f64::max).sqrt() as f32, max_abs_f32(&x[EARLY - BLOCK..])]
+        };
+        let of = |x: &[f32]| x.chunks_exact(self.nfft.max(1)).map(window).collect::<Vec<_>>();
+        let rooms = of(&self.room);
+        let mut slots = out.chunks_exact_mut(EARLY).zip(bounds.chunks_exact_mut(4));
+        for i in 0..dirs.len() {
+            let c = (dirs[i & !1] as usize * AZIMS + dirs[i | 1] as usize) * 2 + i % 2;
+            let (out, bound) = slots.next().unwrap();
+            out.fill(0.0);
+            self.cell_part(c, &mut out[..len]);
+            bound[..2].copy_from_slice(&self.stats[c][1..]);
+        }
+        for i in 0..2 * AZIMS {
+            let ch = self.group.get(i / 2).copied().unwrap_or(0) as usize * 2 + i % 2;
+            let (out, bound) = slots.next().unwrap();
+            out.fill(0.0);
+            self.base_part(ch, &self.room, &mut out[..len]);
+            bound[..3].copy_from_slice(&rooms.get(ch).copied().unwrap_or_default());
+        }
+        for (_, x) in &self.places {
+            for (ear, b) in of(x).iter().enumerate() {
+                let (out, bound) = slots.next().unwrap();
+                out.fill(0.0);
+                self.base_part(ear, x, &mut out[..len]);
+                bound[..3].copy_from_slice(b);
+            }
+        }
+    }
+
+    pub fn inputs_begin(&mut self, dirs: &[i32], crop: usize, taps: usize) -> [usize; 6] {
+        let blocks = Blocks::new(crop, taps);
+        self.filter_cells(elev_mask(dirs));
+        let len = blocks.lead + crop;
+        let mut x = vec![0.0; 4 * len];
+        for (i, x) in x.chunks_exact_mut(len).enumerate().filter(|(i, _)| dirs[i & !1] >= 0) {
+            x[blocks.lead..].copy_from_slice(&self.channel(dirs[i & !1] as usize, dirs[i | 1] as usize, i % 2, crop));
+        }
+        let bins = vec![Complex::default(); 4 * blocks.count * (blocks.n / 2 + 1)];
+        let at = [x.as_ptr() as usize, bins.as_ptr() as usize];
+        self.staged = Some((StereoInputs { dirs: dirs.try_into().unwrap(), crop, blocks, bins }, x));
+        [blocks.n, blocks.hop, blocks.count, len, at[0], at[1]]
+    }
+
+    pub fn inputs_end(&mut self, ok: bool) {
+        self.stereo = self.staged.take().filter(|_| ok).map(|s| s.0);
+    }
+
+    /// Addresses of the spectra of the last `engine_render_begin`: inputs, EQ.
+    pub fn spectra(&self) -> (usize, usize) {
+        (self.stereo.as_ref().map_or(0, |s| s.bins.as_ptr() as usize), self.eq_plan.as_ref().map_or(0, |p| p.spec.as_ptr() as usize))
+    }
+
     fn stride(&self) -> usize {
         HRIR + self.model.as_ref().map_or(0, |m| m.nb)
     }
@@ -98,8 +262,11 @@ impl Engine {
 
     /// The first `out.len()` samples of cell `c`, added to `out`.
     fn add_cell(&self, c: usize, out: &mut [f32]) {
+        self.add_cell_scaled(c, self.scale as f32, out);
+    }
+
+    fn add_cell_scaled(&self, c: usize, g: f32, out: &mut [f32]) {
         let y = &self.cells[c * self.stride()..][..self.stride()];
-        let g = self.scale as f32;
         out.iter_mut().zip(&y[..HRIR]).for_each(|(o, v)| *o += v * g);
         if out.len() > HRIR {
             for (&a, mode) in y[HRIR..].iter().zip(self.model.iter().flat_map(|m| &m.tail)) {
@@ -111,6 +278,11 @@ impl Engine {
     /// Aligned sub, `[2][nfft]`, empty if unused.
     pub fn sub(&self) -> &[f32] {
         self.sub.as_ref().filter(|_| self.has_sub).map_or(&[], |s| s.out())
+    }
+
+    /// Address of placement `p` of `sub_places`, `[2][nfft]`.
+    pub fn place_ptr(&self, p: usize) -> usize {
+        self.places[p].1.as_ptr() as usize
     }
 
     pub fn sub_revision(&self) -> u32 {
@@ -190,6 +362,7 @@ impl Session {
         defer_base: bool,
     ) -> (f64, usize) {
         let mut e = std::mem::take(&mut self.engine);
+        e.release_inputs();
         let nfft = e.nfft;
         e.set_model(lf.as_ref().map_or(&[], |lf| lf.hp), lf.as_ref().is_some_and(|lf| lf.fb));
 
@@ -212,17 +385,7 @@ impl Session {
                 }
             };
         }
-        let sum: f64 = bins
-            .clone()
-            .zip(&e.sample_band)
-            .map(|(k, room)| {
-                // Horner evaluation of the cell's spectrum at bin k.
-                let (s, c) = (-2.0 * std::f64::consts::PI * k as f64 / nfft as f64).sin_cos();
-                let (re, im) = cell.iter().rev().fold((0.0f64, 0.0f64), |(re, im), &x| (re * c - im * s + x as f64, re * s + im * c));
-                (room.re as f64 + gain * re).hypot(room.im as f64 + gain * im)
-            })
-            .sum();
-        let level = sum / bins.len().max(1) as f64;
+        let level = band_level(&cell_band(cell, bins, nfft), &e.sample_band, gain);
         let inv = if level > 0.0 { 1.0 / level } else { 1.0 };
 
         let mut sub = std::mem::take(&mut e.sub);
@@ -245,6 +408,52 @@ impl Session {
         (level, crop)
     }
 
+    /// Hold the sub at other placements, `[shift, polarity]` each (0, 0 = none).
+    pub fn sub_places(&mut self, at: &[f64]) {
+        let e = &mut self.engine;
+        e.places = at
+            .chunks_exact(2)
+            .map(|p| {
+                let key = (p[0] as i64, p[1] as f32);
+                let sub = e.sub.as_ref().filter(|_| e.has_sub).map_or_else(|| vec![0.0; 2 * e.nfft], |s| s.at(key, &mut self.sos_scratch));
+                (key, sub)
+            })
+            .collect();
+    }
+
+    /// `[level, sub shift, sub polarity, crop index]` that `engine_prepare` would
+    /// find for other direct `gains` of the current engine. The crop index is -1
+    /// where `sub_places` does not hold the placement.
+    pub fn engine_gains(&mut self, gains: &[f64], crop_db: f64, out: &mut [f64]) {
+        let e = std::mem::take(&mut self.engine);
+        let nfft = e.nfft;
+        let (src_az, src_ear) = Engine::source(e.mirror, 6, 0);
+        let cell = &e.grid[((12 * AZIMS + src_az) * 2 + src_ear) * HRIR..][..HRIR];
+        let bin = |hz: f64| (hz * nfft as f64 / 44100.0) as usize;
+        let band = cell_band(cell, bin(50.0)..bin(180.0), nfft);
+        let align = e.sub.as_ref().filter(|_| e.has_sub).map(|s| s.for_gains(&e.sample, cell, &mut self.sos_scratch));
+        let mut parts = vec![0.0f32; 2 * nfft];
+        let (c, r) = parts.split_at_mut(nfft);
+        e.cell_part((12 * AZIMS + 6) * 2, c);
+        e.base_part(e.group.get(6).copied().unwrap_or(0) as usize * 2, &e.room, r);
+        let mut x = vec![0.0f32; nfft];
+        for (&gain, out) in gains.iter().zip(out.chunks_exact_mut(4)) {
+            let level = band_level(&band, &e.sample_band, gain);
+            let inv = if level > 0.0 { 1.0 / level } else { 1.0 };
+            let (a, b) = ((gain * inv) as f32, (inv * e.room_gain) as f32);
+            let place = align.as_ref().map_or((0, 0.0), |f| f(gain));
+            let crop = e.places.iter().find(|p| p.0 == place).map_or(-1.0, |(_, sub)| {
+                for (i, x) in x.iter_mut().enumerate() {
+                    *x = r[i] * b + sub[i] + c[i] * a;
+                }
+                crop_index(&x, crop_db) as f64
+            });
+            out.copy_from_slice(&[level, place.0 as f64, place.1 as f64, crop]);
+        }
+        drop(align);
+        self.engine = e;
+    }
+
     /// The GPU reads the separate room and sub spectra. Build the combined
     /// time-domain channels and peak bounds while calibration is in flight.
     pub fn finish_base(&mut self, level: f64, crop_db: f64) -> usize {
@@ -254,6 +463,7 @@ impl Session {
         e.base.clear();
         e.base_near.clear();
         e.base_blocks.clear();
+        e.base_heads.clear();
         if !e.room.is_empty() || e.has_sub {
             let channels = (e.room.len() / nfft).max(2);
             e.base.resize(channels * nfft, 0.0);
@@ -270,6 +480,9 @@ impl Session {
                 let from = (EARLY - BLOCK) / BLOCK;
                 e.base_near.push(blocks[from..].windows(2).map(|w| w[0] + w[1]).fold(0.0, f64::max).sqrt());
                 e.base_blocks.push(blocks);
+                let mut head = vec![Complex::default(); EARLY + 1];
+                self.fft_cache.rfft_c(&base[..EARLY.min(nfft)], 2 * EARLY, &mut head);
+                e.base_heads.push(head);
             }
         }
 
@@ -314,16 +527,17 @@ impl Session {
         // Base channels: exact early part, and a bound on the rest.
         let span = eq.len().div_ceil(BLOCK) + 1;
         let mut x = [0.0f32; 2 * EARLY]; // zeros, then the input
+        let head = ConvPlan::build(&mut self.fft_cache, &taps, 2 * EARLY);
         let base: Vec<Base> = e
-            .base
-            .chunks_exact(e.nfft.max(1))
+            .base_heads
+            .iter()
             .zip(&e.base_near)
             .zip(&e.base_blocks)
             .map(|((b, &window), blocks)| {
+                let mut full = [0.0f32; 2 * EARLY];
+                self.fft_cache.convolve_spectra(b, &head.spec, 2 * EARLY, &mut full);
                 let mut out = [0.0f32; EARLY];
-                x[EARLY..].fill(0.0);
-                x[EARLY..][..early.min(b.len())].copy_from_slice(&b[..early.min(b.len())]);
-                fir_add(&x, &taps, 0, EARLY, &mut out[..early]);
+                out[..early].copy_from_slice(&full[..early]);
                 let mut run = 0.0;
                 let long = (0..blocks.len())
                     .map(|i| {
@@ -370,6 +584,7 @@ impl Session {
         let mut peak = floor;
         let mut y = vec![0.0f32; early];
         let mut search = |c: usize, ch: Option<usize>, peak: &mut f32| {
+            let mut limit = f64::INFINITY;
             x[EARLY..].fill(0.0);
             e.add_cell(c, &mut x[EARLY..]);
             let b = base_of(ch);
@@ -378,11 +593,14 @@ impl Session {
             let norm = l2.hypot(tail);
             for (k, left) in SEGMENTS.windows(2).zip(&left[1..]) {
                 fir_add(&x, &taps, k[0], k[1], &mut y);
-                if max_abs_f32(&y) as f64 + norm * left < *peak as f64 {
-                    return;
+                let bound = max_abs_f32(&y) as f64 + norm * left;
+                if bound < *peak as f64 {
+                    return 0.0;
                 }
+                limit = limit.min(bound);
             }
-            *peak = peak.max(max_abs_f32(&y));
+            let early_peak = max_abs_f32(&y);
+            *peak = peak.max(early_peak);
             if crop > EARLY && (l2 * far + tail * all + b.late) * 1.002 >= *peak as f64 {
                 // Not provably early: convolve the whole channel.
                 let full = e.channel(c / 2 / AZIMS, c / 2 % AZIMS, c % 2, crop);
@@ -392,10 +610,15 @@ impl Session {
                 self.fft_cache.convolve_real_c(&full, &plan, &mut out);
                 *peak = peak.max(max_abs_f32(&out[..crop]));
             }
+            limit.min(early_peak as f64)
         };
         // The most promising ear first: few others can still exceed it.
-        if let Some(&(_, c, ch)) = bounds.get(top).filter(|b| b.0 >= floor as f64) {
-            search(c, ch, &mut peak);
+        let mut replay_floor = 0.0;
+        if let Some(&(bound, c, ch)) = bounds.get(top).filter(|b| b.0 >= floor as f64) {
+            // Any seed passing every first-ear guard and dominated by
+            // early_peak reaches the same peak before the late test. The
+            // remainder then sees identical state (tests/ash-warm.lean).
+            replay_floor = bound.min(search(c, ch, &mut peak));
             bounds.swap_remove(top);
         }
         bounds.retain(|b| b.0 >= peak as f64);
@@ -421,41 +644,81 @@ impl Session {
                 search(c, ch, &mut peak);
             }
         }
+        e.replay_floor = replay_floor;
         self.engine = e;
         peak
     }
 
     /// Equalized, cropped channels of `dirs` (elevation, azimuth index pairs;
-    /// elevation < 0 = silent) into `chain.out`, `[dir][ear][crop]`. Returns
-    /// their peak.
-    pub fn engine_render(&mut self, dirs: &[i32], crop: usize, legacy: &[f64]) -> f32 {
-        let mut e = std::mem::take(&mut self.engine);
-        e.filter_cells(elev_mask(dirs));
-        let eq = std::mem::take(&mut self.chain.eq);
-        let n = next_pow2(crop + eq.len().saturating_sub(1)).max(2);
-        let plan = ConvPlan::build(&mut self.fft_cache, &eq, n);
+    /// elevation < 0 = silent) into `to`, else `chain.out`, `[dir][ear][crop]`.
+    /// Returns their peak.
+    pub fn engine_render(&mut self, dirs: &[i32], crop: usize, legacy: &[f64], to: Option<&mut [f32]>) -> f32 {
+        let mut own = std::mem::take(&mut self.chain.out);
+        let out = to.unwrap_or_else(|| {
+            own.resize(dirs.len() * crop, 0.0);
+            &mut own
+        });
+        out.fill(0.0);
+        let blocks = if dirs.len() == 4 {
+            self.engine_render_begin(dirs, crop)
+        } else {
+            // Surround captures are transformed one by one.
+            self.engine.filter_cells(elev_mask(dirs));
+            let n = conv_len(crop + self.chain.eq.len().saturating_sub(1));
+            self.engine.eq_plan = Some(ConvPlan::build(&mut self.fft_cache, &self.chain.eq, n));
+            Blocks { n, lead: 0, hop: crop, count: 1 }
+        };
+        let e = std::mem::take(&mut self.engine);
+        let plan = e.eq_plan.as_ref().unwrap();
         let mut full = std::mem::take(&mut self.full_scratch);
-        full.resize(n, 0.0);
-        let mut out = std::mem::take(&mut self.chain.out);
-        out.clear();
-        out.resize(dirs.len() * crop, 0.0);
+        full.resize(blocks.n, 0.0);
         let mut peak = 0.0f32;
-        for (i, out) in out.chunks_exact_mut(crop.max(1)).enumerate() {
-            let (elev, az) = (dirs[i & !1], dirs[i | 1] as usize);
-            if elev < 0 {
-                continue;
+        for (i, out) in out.chunks_exact_mut(crop.max(1)).enumerate().filter(|(i, _)| dirs[i & !1] >= 0) {
+            if dirs.len() == 4 {
+                let bins = &e.stereo.as_ref().unwrap().bins[i * blocks.count * (blocks.n / 2 + 1)..];
+                blocks.output(&mut self.fft_cache, bins, plan, &mut full, out);
+            } else {
+                let x = e.channel(dirs[i & !1] as usize, dirs[i | 1] as usize, i % 2, crop);
+                self.fft_cache.convolve_real_c(&x, plan, &mut full);
+                out.copy_from_slice(&full[..crop]);
             }
-            let x = e.channel(elev as usize, az, i % 2, crop);
-            self.fft_cache.convolve_real_c(&x, &plan, &mut full);
-            out.copy_from_slice(&full[..crop]);
             legacy_eq_inplace(out, legacy);
             peak = peak.max(max_abs_f32(out));
         }
         self.engine = e;
-        self.chain.eq = eq;
-        self.chain.out = out;
+        self.chain.out = own;
         self.full_scratch = full;
         peak
+    }
+
+    /// Transform the EQ, and the inputs of two directions unless they are held
+    /// from the last call.
+    pub fn engine_render_begin(&mut self, dirs: &[i32], crop: usize) -> Blocks {
+        let blocks = Blocks::new(crop, self.chain.eq.len());
+        let mut e = std::mem::take(&mut self.engine);
+        e.eq_plan = Some(ConvPlan::build(&mut self.fft_cache, &self.chain.eq, blocks.n));
+        if !e.stereo.as_ref().is_some_and(|s| s.dirs == dirs && s.crop == crop && s.blocks == blocks) {
+            e.filter_cells(elev_mask(dirs));
+            let len = blocks.count * (blocks.n / 2 + 1);
+            let mut bins = vec![Complex::default(); 4 * len];
+            for (i, bins) in bins.chunks_exact_mut(len).enumerate().filter(|(i, _)| dirs[i & !1] >= 0) {
+                let x = e.channel(dirs[i & !1] as usize, dirs[i | 1] as usize, i % 2, crop);
+                blocks.transform(&mut self.fft_cache, &x, bins);
+            }
+            e.stereo = Some(StereoInputs { dirs: dirs.try_into().unwrap(), crop, blocks, bins });
+        }
+        self.engine = e;
+        blocks
+    }
+
+    /// One channel of `engine_render` from its input; returns its peak.
+    pub fn render_channel(&mut self, input: &[f32], eq: &[f32], out: &mut [f32]) -> f32 {
+        let blocks = Blocks::new(input.len(), eq.len());
+        let mut bins = vec![Complex::default(); blocks.count * (blocks.n / 2 + 1)];
+        blocks.transform(&mut self.fft_cache, input, &mut bins);
+        let plan = ConvPlan::build(&mut self.fft_cache, eq, blocks.n);
+        blocks.output(&mut self.fft_cache, &bins, &plan, &mut vec![0.0; blocks.n], out);
+        max_abs_f32(out)
     }
 
     /// dB sum over engine cells times `gain` plus their base channels, for the
@@ -510,6 +773,21 @@ impl Session {
         }
         self.df_soa = Some(st);
     }
+}
+
+/// A cell's spectrum at `bins` of a length `nfft` transform.
+fn cell_band(cell: &[f32], bins: std::ops::Range<usize>, nfft: usize) -> Vec<(f64, f64)> {
+    bins.map(|k| {
+        let (s, c) = (-2.0 * std::f64::consts::PI * k as f64 / nfft as f64).sin_cos();
+        cell.iter().rev().fold((0.0f64, 0.0f64), |(re, im), &x| (re * c - im * s + x as f64, re * s + im * c))
+    })
+    .collect()
+}
+
+/// Mean magnitude of room plus `gain` times cell.
+fn band_level(cell: &[(f64, f64)], room: &[Complex<f32>], gain: f64) -> f64 {
+    let sum: f64 = cell.iter().zip(room).map(|((re, im), room)| (room.re as f64 + gain * re).hypot(room.im as f64 + gain * im)).sum();
+    sum / cell.len().max(1) as f64
 }
 
 /// Cells `[n][256]` -> `[n][256 + nb]` and, per cell, max |x|, L2 of samples

@@ -519,6 +519,7 @@
         // one wake-up per meter frame instead of a second parallel chain.
         if (typeof window.__liveInputMeterTick === "function") window.__liveInputMeterTick(ts, repaint);
         if (isPlaying) detectAndRecoverWedge(ts);
+        if (window.__spatialPlaying) spatialTick();
 
         // 2. Playback spectrum (graph only), drawn by ui-core spectrum.rs in
         // the same page redraw as the meters. It fades out after playback.

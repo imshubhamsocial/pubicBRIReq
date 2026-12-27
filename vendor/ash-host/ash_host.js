@@ -31,6 +31,14 @@ let ashHost = (function(exports) {
     exports.configure = configure;
 
     /**
+     * Forget what EQ and gain edits reuse (for tests).
+     */
+    function dropEdits() {
+        wasm.dropEdits();
+    }
+    exports.dropEdits = dropEdits;
+
+    /**
      * Forget the last generation's results, so the next one rebuilds them.
      */
     function dropReuse() {
@@ -304,9 +312,6 @@ let ashHost = (function(exports) {
             __wbg_close_843cc78a39f9c962: function(arg0) {
                 arg0.close();
             },
-            __wbg_convolve_f32_4d0ad55d95a4095c: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
-                arg0.convolve_f32(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0, arg5 >>> 0, arg6 >>> 0);
-            }, arguments); },
             __wbg_copyBufferToBuffer_8184140f5b520164: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
                 arg0.copyBufferToBuffer(arg1, arg2 >>> 0, arg3, arg4 >>> 0, arg5 >>> 0);
             }, arguments); },
@@ -363,6 +368,9 @@ let ashHost = (function(exports) {
             __wbg_engine_cells_ready_86a25b57b39cc15f: function() { return handleError(function (arg0) {
                 arg0.engine_cells_ready();
             }, arguments); },
+            __wbg_engine_export_pair_46e1400d958f8747: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) {
+                arg0.engine_export_pair(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4, arg5 >>> 0, arg6 >>> 0, arg7 >>> 0, arg8 >>> 0, arg9 >>> 0);
+            }, arguments); },
             __wbg_engine_filter_cells_12c9fabc219f2a4f: function() { return handleError(function (arg0, arg1) {
                 arg0.engine_filter_cells(arg1 >>> 0);
             }, arguments); },
@@ -397,12 +405,19 @@ let ashHost = (function(exports) {
                 const ret = arg0.engine_ptr(arg1);
                 return ret;
             }, arguments); },
-            __wbg_engine_render_4ad53fbb6aca91b5: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
-                const ret = arg0.engine_render(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0, arg5 >>> 0);
+            __wbg_engine_release_inputs_118498ab2cfc7175: function() { return handleError(function (arg0) {
+                arg0.engine_release_inputs();
+            }, arguments); },
+            __wbg_engine_render_2d4612f677d3ebe4: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
+                const ret = arg0.engine_render(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0, arg5 >>> 0, arg6 >>> 0);
                 return ret;
             }, arguments); },
             __wbg_engine_render_input_cd077d93736f0e58: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
                 const ret = arg0.engine_render_input(arg1, arg2, arg3, arg4 >>> 0);
+                return ret;
+            }, arguments); },
+            __wbg_engine_replay_floor_b09ad657815a25d4: function() { return handleError(function (arg0) {
+                const ret = arg0.engine_replay_floor();
                 return ret;
             }, arguments); },
             __wbg_engine_room_alloc_2a33e1eab60f2ae4: function() { return handleError(function (arg0, arg1, arg2, arg3) {
@@ -432,17 +447,26 @@ let ashHost = (function(exports) {
                 const ret = arg0.engine_sub_revision();
                 return ret;
             }, arguments); },
+            __wbg_eq_basis_29cacc79e099d8fb: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
+                arg0.eq_basis(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0);
+            }, arguments); },
+            __wbg_eq_combine_6bb82ff07904ffae: function() { return handleError(function (arg0) {
+                const ret = arg0.eq_combine();
+                return ret;
+            }, arguments); },
             __wbg_eq_design_9f75d250ce32a5f0: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
                 const ret = arg0.eq_design(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0, arg5 >>> 0, arg6 >>> 0, arg7 >>> 0);
                 return ret;
             }, arguments); },
-            __wbg_eq_finish_7aa628fa208c23a1: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
-                const ret = arg0.eq_finish(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0);
-                return ret;
+            __wbg_eq_factor_2ec76ac92585c833: function() { return handleError(function (arg0, arg1) {
+                arg0.eq_factor(arg1);
             }, arguments); },
             __wbg_eq_len_3cdd4981c88ca9d4: function() { return handleError(function (arg0) {
                 const ret = arg0.eq_len();
                 return ret;
+            }, arguments); },
+            __wbg_eq_part_dbe9c0411ec07fd9: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+                arg0.eq_part(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0);
             }, arguments); },
             __wbg_eq_ptr_37718cfb907e0096: function() { return handleError(function (arg0) {
                 const ret = arg0.eq_ptr();
@@ -837,6 +861,10 @@ let ashHost = (function(exports) {
                 const ret = arg0.queue;
                 return ret;
             },
+            __wbg_render_channel_e14de55dc3e65114: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5) {
+                const ret = arg0.render_channel(arg1 >>> 0, arg2 >>> 0, arg3 >>> 0, arg4 >>> 0, arg5 >>> 0);
+                return ret;
+            }, arguments); },
             __wbg_resolve_7beb272f3dce1fba: function(arg0) {
                 const ret = Promise.resolve(arg0);
                 return ret;

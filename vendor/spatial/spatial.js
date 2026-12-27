@@ -284,17 +284,17 @@ let spatial = (function(exports) {
             },
             __wbindgen_generic_0000000000000001: function(arg0, arg1) {
                 // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 24, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_756);
+                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_766);
                 return ret;
             },
             __wbindgen_generic_0000000000000002: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 4, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
-                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_107);
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [NamedExternref("MessageEvent")], shim_idx: 3, ret: Unit, inner_ret: Some(Unit) }, mutable: true }) -> Externref`.
+                const ret = makeMutClosure(arg0, arg1, __wasm_bindgen_func_elem_112);
                 return ret;
             },
             __wbindgen_generic_0000000000000003: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 2, ret: F64, inner_ret: Some(F64) }, mutable: false }) -> Externref`.
-                const ret = makeClosure(arg0, arg1, __wasm_bindgen_func_elem_105);
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [], shim_idx: 1, ret: F64, inner_ret: Some(F64) }, mutable: false }) -> Externref`.
+                const ret = makeClosure(arg0, arg1, __wasm_bindgen_func_elem_110);
                 return ret;
             },
             __wbindgen_generic_0000000000000004: function(arg0) {
@@ -327,19 +327,19 @@ let spatial = (function(exports) {
         };
     }
 
-    function __wasm_bindgen_func_elem_105(arg0, arg1) {
-        const ret = wasm.__wasm_bindgen_func_elem_105(arg0, arg1);
+    function __wasm_bindgen_func_elem_110(arg0, arg1) {
+        const ret = wasm.__wasm_bindgen_func_elem_110(arg0, arg1);
         return ret;
     }
 
-    function __wasm_bindgen_func_elem_107(arg0, arg1, arg2) {
-        wasm.__wasm_bindgen_func_elem_107(arg0, arg1, arg2);
+    function __wasm_bindgen_func_elem_112(arg0, arg1, arg2) {
+        wasm.__wasm_bindgen_func_elem_112(arg0, arg1, arg2);
     }
 
-    function __wasm_bindgen_func_elem_756(arg0, arg1, arg2) {
+    function __wasm_bindgen_func_elem_766(arg0, arg1, arg2) {
         try {
             const retptr = wasm.__wbindgen_add_to_stack_pointer(-16) >>> 0;
-            wasm.__wasm_bindgen_func_elem_756(retptr, arg0, arg1, arg2);
+            wasm.__wasm_bindgen_func_elem_766(retptr, arg0, arg1, arg2);
             var r0 = getDataViewMemory0().getInt32(retptr + 4 * 0, true);
             var r1 = getDataViewMemory0().getInt32(retptr + 4 * 1, true);
             if (r1) {

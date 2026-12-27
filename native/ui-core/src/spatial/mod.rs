@@ -8,7 +8,7 @@ mod model;
 mod scene;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
 use js_sys::{Array, Float32Array, Object};
@@ -81,6 +81,8 @@ struct Spatial {
     duration: Cell<f64>,
     /// The seek bar is being dragged.
     seeking: Cell<bool>,
+    /// Moments of the block being heard: when to show them (page clock, ms).
+    moments: RefCell<VecDeque<(f64, Vec<f32>)>>,
     module: RefCell<JsValue>,
     /// HRIR pairs of a listener, at 44.1 kHz.
     pairs: RefCell<Option<(String, Vec<f32>)>>,
@@ -525,7 +527,11 @@ impl Spatial {
             }
             match set {
                 Ok(irs) => {
-                    a.post(&[("cmd", "irs".into()), ("irs", irs), ("irRate", RATE.into())]);
+                    let buffer = reflect_get(&irs, "buffer");
+                    let message = object(&[("cmd", "irs".into()), ("irs", irs), ("irRate", RATE.into())]);
+                    if let Some(worker) = a.worker.borrow().as_ref() {
+                        call_method(worker, "postMessage", &[message, Array::of1(&buffer).into()]);
+                    }
                     a.describe();
                 }
                 Err(e) => a.fail(&text(&e)),
@@ -638,9 +644,8 @@ impl Spatial {
     }
 
     fn heard(self: &Rc<Self>, message: &JsValue) {
-        let frame = reflect_get(message, "frame");
-        if let Ok(frame) = frame.dyn_into::<Float32Array>() {
-            return self.show(&frame.to_vec());
+        if let Ok(frames) = reflect_get(message, "frames").dyn_into::<Float32Array>() {
+            return self.receive(&frames.to_vec());
         }
         let has = |key: &str| !reflect_get(message, key).is_undefined();
         if has("error") {
@@ -742,6 +747,8 @@ impl Spatial {
             let s = self.settings.borrow();
             (numbers(&s.decoder()), numbers(&s.gains()))
         };
+        // Handed over with the port, not copied.
+        let set = reflect_get(&irs, "buffer");
         let message = object(&[
             ("cmd", "open".into()),
             ("file", file),
@@ -756,7 +763,7 @@ impl Spatial {
             ("port", channel.port2().into()),
         ]);
         let worker = self.worker.borrow().clone().unwrap_or(JsValue::NULL);
-        call_method(&worker, "postMessage", &[message, Array::of1(&channel.port2()).into()]);
+        call_method(&worker, "postMessage", &[message, Array::of2(&channel.port2(), &set).into()]);
         self.run.replace(Some(Run { key, node, gain, ctx, opened: false }));
         self.enter(session).await;
         Ok(())
@@ -977,7 +984,45 @@ impl Spatial {
 // What the sound shows ---------------------------------------------------
 
 impl Spatial {
-    fn show(&self, frame: &[f32]) {
+    /// The moments of a block that starts now. They are drawn by `tick`, with
+    /// the meters: the page then wakes up and repaints once for both.
+    fn receive(&self, values: &[f32]) {
+        let (now, mut rest, mut first) = (self.now(), values, None);
+        let mut moments = self.moments.borrow_mut();
+        while let Some((&count, more)) = rest.split_first() {
+            let (frame, more) = more.split_at((count as usize).min(more.len()));
+            rest = more;
+            let Some(&seconds) = frame.first() else { continue };
+            let first = *first.get_or_insert(seconds);
+            moments.push_back((now + f64::from(seconds - first) * 1000.0, frame.to_vec()));
+        }
+        // Nobody draws while the page sleeps.
+        while moments.len() > 16 {
+            moments.pop_front();
+        }
+    }
+
+    fn now(&self) -> f64 {
+        call_method(&reflect_get(&self.js(), "performance"), "now", &[]).and_then(|v| v.as_f64()).unwrap_or(0.0)
+    }
+
+    /// Show what is heard now; called at the rate of the meters.
+    fn tick(&self) {
+        let (now, mut due) = (self.now(), Vec::new());
+        {
+            let mut moments = self.moments.borrow_mut();
+            while moments.front().is_some_and(|m| m.0 <= now) {
+                due.extend(moments.pop_front().map(|m| m.1));
+            }
+        }
+        let last = due.len();
+        for (i, frame) in due.iter().enumerate() {
+            self.show(frame, i + 1 == last);
+        }
+    }
+
+    /// Take over a moment, and draw it if it is the `latest`.
+    fn show(&self, frame: &[f32], latest: bool) {
         let Some((seconds, rest)) = frame.split_first() else { return };
         if self.phase.get() == Phase::Stopped {
             return;
@@ -1002,9 +1047,14 @@ impl Spatial {
             .filter(|_| show)
             .map(|d| Dot { object: d[0] as u32, at: [d[1], d[2], d[3]].map(f64::from), size: f64::from(d[4]) })
             .collect();
-        self.count_objects(show.then_some(dots.len()));
+        if latest {
+            self.count_objects(show.then_some(dots.len()));
+        }
         if let Some(scene) = self.scene.borrow_mut().as_mut() {
             scene.sound(seconds, levels, dots);
+            if latest {
+                scene.draw_sound();
+            }
         }
     }
 
@@ -1019,6 +1069,7 @@ impl Spatial {
     }
 
     fn clear_scene(&self) {
+        self.moments.borrow_mut().clear();
         self.count_objects(None);
         if let Some(scene) = self.scene.borrow_mut().as_mut() {
             scene.clear();
@@ -1507,6 +1558,9 @@ impl Spatial {
             self.post(&[("cmd", "visible".into()), ("on", on.into())]);
             if on {
                 self.render_time();
+                self.draw_scene();
+            } else if let Some(scene) = self.scene.borrow_mut().as_mut() {
+                scene.release();
             }
         }
         if on && self.restore.get() == Restore::Waiting {
@@ -1901,6 +1955,7 @@ pub fn init(window: &Window) {
         position: Cell::new(0.0),
         duration: Cell::new(0.0),
         seeking: Cell::new(false),
+        moments: RefCell::default(),
         module: RefCell::new(JsValue::NULL),
         pairs: RefCell::default(),
         scene: RefCell::new(Scene::new(room, sound, bars)),
@@ -1921,6 +1976,7 @@ pub fn init(window: &Window) {
         reflect_set(&dom::window_js(window), name, &Closure::<dyn FnMut()>::new(move || f(&a)).into_js_value());
     };
     expose("syncSpatialPanel", Spatial::sync);
+    expose("spatialTick", |a| a.tick());
     expose("syncSpatialRooms", |a| {
         if a.restore.get() != Restore::Waiting {
             a.fill_rooms();

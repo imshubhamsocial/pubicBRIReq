@@ -41,7 +41,7 @@ Non-negotiable while migrating:
 |---|---|
 | Live idle CPU ≤ 5% of one core | Browser Task Manager, 3×60 s median, live input running, conditions card recorded. Headless numbers are relative A/B only. |
 | Analyzer idle heap ≤ 80 MB | `usedJSHeapSize` idle-visible via `tests/perf-idle.py` (cross-check `performance.memory` in Live details). |
-| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,000,324 B, of which 1,821,393 B is the recorder and 1,685,482 B the spatial player, loaded only while used — over budget (ash-core 1.91 MB dominates; briq-surround 774 KB, ui-core 1.25 MB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
+| Total WASM ≤ 2.5 MB | Sum of shipped `.wasm` bytes under `vendor/` (raw, on disk). Now 10,195,876 B, of which 1,821,393 B is the recorder and 1.83 MB the spatial player, loaded only while used — over budget (ash-core 1.91 MB dominates; briq-surround 774 KB, ui-core 1.25 MB, app-core 559 KB); size reduction (serde_json footprint, ash-core hdf5) is the main remaining budget work. Report per-binary sizes every phase. Audit script: `tests/r7-budget.py`. |
 | Boot ≤ 1.5 s warm | Warm-cache load → interactive per `tests/perf-idle.py` load scenario (navigation timing). |
 | Zero allocations / zero `postMessage` in steady-state live processing (isolated origin) | briq alloc-counter test (`native/briq` `alloc_guard_tests`) + processor code path audit; SAB/rayon paths only when `crossOriginIsolated` (R5). |
 
@@ -161,7 +161,7 @@ rows. Graph interaction (`js/graph-interaction.js`) is still JS.
 | Track list and its persistence | ui-core `src/track_list.rs` (list in localStorage `mybrirTracks`, audio in IndexedDB `files` under `track:<id>`); playback in `js/audio-controls.js`, which calls `onAudioTracksChanged` |
 | UI (Leptos CSR, trunk) | `native/ui-core/` → `vendor/ui-core/` via `native/ui-core/build.sh`, loaded by a module boot shim in `index.html`: layout (`src/layout.rs`), room drawer (`src/room_drawer.rs`), system theme (`src/theme.rs`), PEQ/APO (`src/peq_island.rs`, `src/peq_handlers.rs`), preset library (`src/preset_library.rs`), Live panel (`src/live_island.rs`), graph renderer (`src/graph_render.rs`); state via `__peqBridge` in `js/ash-worker-pool.js`. JS remaining: see `tests/r7-budget.py`; the ≤250-line shim budget is not met (ASH toolset, live ladder, MUSHRA, briq-surround, audio engine, graph interaction are still JS) |
 | briq-surround (upmix, surround; formerly upmix71) config params (migration, routing block assembly, auto-preamp, worst-case) | `native/briq-surround/src/params.rs` → `vendor/briq-surround/` behind `tests/r6-oracle.mjs` (JS `briq-surround.js` orchestration still serves; routing/speaker gains were already core exports) |
-| Spatial player (E-AC-3 JOC object audio): playlists, transport, renderer settings, visualiser | ui-core `src/spatial/{mod,model,scene}.rs` (settings in `state.spatial`, library in IDB `spatialLibraryV1`, audio in files `spatialTrack:<key>`); markup `#spatialSection` and the drawer panels `playlist`/`renderer`/`spatial-details` in `index.html`. The room layer redraws only when the view changes, the sound layer once per 43 ms block |
+| Spatial player (E-AC-3 JOC object audio): playlists, transport, renderer settings, visualiser | ui-core `src/spatial/{mod,model,scene}.rs` (settings in `state.spatial`, library in IDB `spatialLibraryV1`, audio in files `spatialTrack:<key>`); markup `#spatialSection` and the drawer panels `playlist`/`renderer`/`spatial-details` in `index.html`. The room layer redraws only when the view changes, the sound layer in the meter tick; both give their memory back while the player is out of view |
 | Spatial decoding and the 12-speaker binaural fold | `native/spatial/` (media reader, object positions, player, worker; fold in `native/briq-surround/src/fold.rs`) → `vendor/spatial/`; boot shims `js/spatial-worker.js`, `js/spatial-worklet.js`. The worker, both WASM modules and the track exist only while a track is loaded and are given back 60 s after a pause. Gates: `cargo test -p spatial`, `tests/spatial-worklet.mjs`, `tests/spatial-player.py TRACK` (no object-audio track is in the repo) |
 | E-AC-3 JOC decoder | OpenJOC (Apache-2.0) at a pinned commit plus `native/openjoc/openjoc.patch` (settings in the C interface, FFTs, SIMD-friendly loops, no duplicate parsing or copies) → `vendor/openjoc/` via `native/openjoc/build.sh`. Compare every change with the previous build: `tests/openjoc-pcm.mjs OLD.wasm NEW.wasm FILE.eac3` |
 | Room sets for surround and the spatial player | `captureSpeakerPairs` in `js/briq-surround-synth.js`; the player keeps the plain HRIR pairs in IDB `spatialHrirV1`, so a known listener starts without the ASH datasets |
@@ -306,6 +306,7 @@ lands on listening impressions alone.
   no-IR A/B) instead of degrading quality to chase the number. The
   bit-identical constraint stands unless the owner explicitly relaxes it
   (cf. invariant 1).
+- `tests/tab-memory.py` measures the tab's memory stage by stage.
 - `tests/tab-usage.py` measures one tab like Chrome's Task Manager (graph, live,
   hidden): compare its `Mcycles/s`, since CPU % moves with core type and clock.
   `--js-flags "--trace-opt --trace-deopt"` finds V8 deopt loops, `--warm` skips
@@ -327,21 +328,37 @@ lands on listening impressions alone.
   contrast/border changes. (Leptos panels from R4 must honour the same
   `[data-theme]` contract until the theme port replaces it.)
 
-## Spatial player and briq-surround, measured 2026-12-27
+## Spatial player, measured 2026-12-27 (second pass)
 
-Conditions: `tests/tab-usage.py`, headless Chromium, live input or the player
-through RED Olive + reference BRIR, 26,424-tap sets, 48 kHz, 3×5 s medians.
-Owner targets: < 180 MB; 6% CPU with a normal BRIR, about 12% with surround or
-spatial, in Chrome's Task Manager. Headless numbers are relative only.
+Conditions: `tests/tab-usage.py`, headless Chromium, 26,424-tap room set, 48 kHz,
+Retina scale. Headless numbers are relative only; compare Mcycles/s.
 
-| Mode | CPU | Mcycles/s | Footprint |
-|---|---|---|---|
-| Normal BRIR | 11.4% | 164 | 182 MB |
-| briq-surround on live input | 12.4% | 185 | 242 MB |
-| Spatial, 7.1.4 | 30.0% | 562 | 228 MB |
+| Mode | CPU before | CPU now | Mcycles/s before | now |
+|---|---|---|---|---|
+| Live input, graph (same as `main`) | 10.2% | 10-11% | 174 | 172-183 |
+| Spatial, 7.1.4, no live input | 30.1% | 16-17% | 574 | 295-300 |
 
-The tab holds about 103 MB after start and a collection, as in 2.2.2; the
-footprint includes garbage V8 has not collected yet (±30 MB between runs).
-Spatial misses the CPU target. The decoder is 4.5% of a performance core (21.5%
-before the patch) with bit-identical output at every speaker layout; its largest
-part left is the f64 filterbank.
+- **Long bursts halve the worker's CPU time**: 43 ms blocks ran on slow, cold
+  cores. The worker decodes 1.4 s at a time (`AHEAD` in `player.rs`) after
+  sending the sound that is due; gains and room sets still apply 171 to 342 ms
+  before they are heard. `AHEAD` 4 costs 1 point more and saves 1.5 MB.
+- The page draws the visualiser in the meter tick (`spatialTick`), at `meterFps`.
+- The decoder is single precision (FFTs, filterbanks, object matrices) with a
+  size-class allocator: 4.6% -> 2.7% of a performance core, output within
+  -134 dB of the previous build at every layout (`tests/openjoc-pcm.mjs`).
+  OpenJOC's own `object_positions` test already failed with the previous patch.
+- Memory without forced collections (`tests/tab-memory.py --no-gc`): live 143 MB,
+  live + spatial 185-191 MB (178 before), stopped 146-148 MB. The owner's targets
+  (< 180 MB, < 9% CPU) are **not met** headlessly; live input alone is at 9-11%.
+
+### Generation edits (tempora main, ported to Rust 2026-12-27)
+
+`Edits` in `native/ash-host/src/synth.rs`: the calibration basis, the EQ's parts
+and the last four unscaled outputs are kept, so repeat, gain, target and factor
+edits take 1-3 ms (5-10 ms before), bit-identical to a new computation
+(`tests/ash-warm.py`). A changed setting generates by itself once listener and
+room are loaded (`scheduleAshEarly`); Generate then only scales the result (2 ms).
+**Left out (owner decision 2026-12-27):** rendering neighbouring settings ahead
+on the GPU (`js/ash-webgpu-ahead.js`), because its buffers take hundreds of MB.
+Do not port it unless asked. **Not ported yet:** the calibration filter design
+on the GPU.

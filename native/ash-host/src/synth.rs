@@ -121,6 +121,8 @@ struct Job {
     /// Extra directions (azimuth, elevation) for the surround set.
     capture: Option<Vec<(f64, f64)>>,
     capture_gains_db: JsValue,
+    /// Generate ahead of the request: keep the outputs, publish nothing.
+    early: bool,
 }
 
 impl Job {
@@ -174,6 +176,7 @@ impl Job {
             export_fs: js::num(j, "exportFs"),
             capture,
             capture_gains_db: js::get(j, "capturePairGainsDb"),
+            early: js::flag(j, "early"),
         })
     }
 
@@ -413,31 +416,144 @@ async fn build_shared(
     Ok(())
 }
 
-/// Room target, driver ear, HP roll-off and loudness FIRs as one filter.
-fn target_fir(core: &Core, parts: &[JsValue]) -> Result<Rc<Vec<f32>>, JsValue> {
-    let used: Vec<JsValue> = parts.iter().filter(|p| js::present(p) && js::len(p) > 1).cloned().collect();
-    let cached = state::with(|h| {
-        h.target_fir
-            .as_ref()
-            .filter(|(parts, _)| parts.len() == used.len() && parts.iter().zip(&used).all(|(a, b)| js::same(a, b)))
-            .map(|(_, fir)| fir.clone())
-    });
-    if let Some(fir) = cached {
-        return Ok(fir);
+/// Unscaled outputs kept for returning to a setting.
+const RENDERS: usize = 4;
+
+/// What the EQ is designed from, besides the calibration factor.
+#[derive(Clone)]
+struct Design {
+    prep: Rc<Prepared>,
+    adj_db: Option<Rc<Vec<f64>>>,
+    ctf_db: Option<Rc<Vec<f64>>>,
+    /// Those of `eq_design`, the factor replaced by 0.
+    params: [f64; 7],
+}
+
+impl PartialEq for Design {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.prep, &other.prep)
+            && self.params == other.params
+            && self.adj_db == other.adj_db
+            && self.ctf_db == other.ctf_db
     }
-    let mut fir: Vec<f32> = used.first().map_or_else(Vec::new, |p| Float32Array::new(p).to_vec());
-    for part in used.iter().skip(1) {
+}
+
+/// Everything the unscaled outputs depend on.
+#[derive(Clone)]
+struct RenderKey {
+    design: Design,
+    factor: f64,
+    /// Room target, driver ear, roll-off, loudness.
+    firs: [JsValue; 4],
+    legacy: Vec<f64>,
+    directions: [[i32; 2]; 2],
+    crop: u32,
+}
+
+impl PartialEq for RenderKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.design == other.design
+            && self.factor == other.factor
+            && self.legacy == other.legacy
+            && self.directions == other.directions
+            && self.crop == other.crop
+            && self.firs.iter().zip(&other.firs).all(|(a, b)| js::same(a, b))
+    }
+}
+
+/// Four channels before scaling and resampling, and the peak over the grid.
+struct Rendered {
+    channels: Vec<Float32Array>,
+    peak: f64,
+}
+
+/// Results that an edit of the EQ, a target or a gain finds again. The
+/// calibration filter's log spectrum is linear in the factor and the EQ is a
+/// product of FIRs, so only the changed part is redone.
+#[derive(Default)]
+pub struct Edits {
+    /// Inputs of the factor basis in the core.
+    basis: Option<Design>,
+    /// The factor whose filter is part 0; none if it is something else.
+    factor: Option<f64>,
+    /// Fitted base filter of the parametric calibration.
+    fitted: Option<(Design, f64, Rc<Vec<f32>>)>,
+    fitted_loaded: bool,
+    /// FIRs in parts 1 to 4, undefined = never set.
+    parts: [JsValue; 4],
+    /// The product of the parts is in the core.
+    combined: bool,
+    /// Most recent first.
+    renders: Vec<(RenderKey, Rc<Rendered>)>,
+}
+
+impl Edits {
+    fn rendered(&mut self, key: &RenderKey) -> Option<Rc<Rendered>> {
+        let at = self.renders.iter().position(|(k, _)| k == key)?;
+        let found = self.renders.remove(at);
+        let rendered = found.1.clone();
+        self.renders.insert(0, found);
+        Some(rendered)
+    }
+
+    fn keep(&mut self, key: RenderKey, rendered: Rc<Rendered>) {
+        self.renders.truncate(RENDERS - 1);
+        self.renders.insert(0, (key, rendered));
+    }
+}
+
+/// `eq_design`'s first four arguments.
+fn put_design(s: &mut crate::core::Scratch, d: &Design, factor: f64) -> Result<[u32; 4], JsValue> {
+    let mut params = d.params;
+    params[4] = factor;
+    let optional = |s: &mut crate::core::Scratch, db: &Option<Rc<Vec<f64>>>| db.as_ref().map_or(Ok(0), |db| s.f64(db));
+    Ok([s.f64(&d.prep.avg_db)?, s.f64(&params)?, optional(s, &d.adj_db)?, optional(s, &d.ctf_db)?])
+}
+
+/// Put the EQ of `key` into the core, redoing only what differs from the EQ
+/// there. `fitted`: the parametric calibration's base filter.
+fn load_eq(core: &Core, key: &RenderKey, fitted: Option<&Rc<Vec<f32>>>) -> Result<(), JsValue> {
+    let mut held = state::with(|h| std::mem::take(&mut h.edits));
+    let mut load = || -> Result<(), JsValue> {
         let mut s = core.scratch();
-        let a = s.f32(&fir)?;
-        let (b, b_len) = s.js_f32(part)?;
-        let len = fir.len() as u32 + b_len - 1;
-        let out = s.alloc(len * 4)?;
-        core.convolve_f32(a, fir.len() as u32, b, b_len, out, len)?;
-        fir = core.f32(out, len).to_vec();
+        if let Some(base) = fitted {
+            if !held.fitted_loaded {
+                core.eq_part(0, s.f32(base)?, base.len() as u32)?;
+                (held.fitted_loaded, held.factor, held.combined) = (true, None, false);
+            }
+        } else {
+            if held.basis.as_ref() != Some(&key.design) {
+                (held.basis, held.factor) = (None, None);
+                let [avg, params, adj, ctf] = put_design(&mut s, &key.design, key.factor)?;
+                core.eq_basis(avg, params, adj, ctf)?;
+                held.basis = Some(key.design.clone());
+            }
+            if held.factor != Some(key.factor) {
+                core.eq_factor(key.factor)?;
+                (held.factor, held.fitted_loaded, held.combined) = (Some(key.factor), false, false);
+            }
+        }
+        for (i, fir) in key.firs.iter().enumerate() {
+            if !js::same(&held.parts[i], fir) {
+                let (ptr, len) = if js::present(fir) { s.js_f32(fir)? } else { (0, 0) };
+                core.eq_part(i as u32 + 1, ptr, len)?;
+                held.parts[i] = fir.clone();
+                held.combined = false;
+            }
+        }
+        if !held.combined {
+            core.eq_combine()?;
+            held.combined = true;
+        }
+        Ok(())
+    };
+    let done = load();
+    if done.is_err() {
+        // What the core holds is unknown; the renders do not depend on it.
+        held = Edits { renders: std::mem::take(&mut held.renders), ..Edits::default() };
     }
-    let fir = Rc::new(fir);
-    state::with(|h| h.target_fir = Some((used, fir.clone())));
-    Ok(fir)
+    state::with(|h| h.edits = held);
+    done
 }
 
 /// Engine direction of (elevation, azimuth): (elevation index, azimuth index).
@@ -451,9 +567,58 @@ fn render(core: &Core, dirs: &[[i32; 2]], crop: u32, legacy: &[f64]) -> Result<(
     let dirs_ptr = s.i32(dirs.as_flattened())?;
     let legacy_ptr = s.f64(legacy)?;
     let n = dirs.len() as u32;
-    let peak = core.engine_render(dirs_ptr, n, crop, legacy_ptr, legacy.len() as u32)?;
+    let peak = core.engine_render(dirs_ptr, n, crop, legacy_ptr, legacy.len() as u32, 0)?;
     let out = core.f32(core.engine_out_ptr()?, n * 2 * crop).slice(0, n * 2 * crop);
     Ok((peak, (0..n * 2).map(|c| out.subarray(c * crop, (c + 1) * crop)).collect()))
+}
+
+/// The parametric calibration's base filter, fitted in a worker.
+async fn fit(core: &Core, key: &RenderKey, job: &Job, workers: &Workers) -> Result<Rc<Vec<f32>>, JsValue> {
+    let same = |f: &&(Design, f64, Rc<Vec<f32>>)| f.0 == key.design && f.1 == key.factor;
+    if let Some(base) = state::with(|h| h.edits.fitted.as_ref().filter(same).map(|f| f.2.clone())) {
+        return Ok(base);
+    }
+    let inverse = {
+        let mut s = core.scratch();
+        let inverse = s.alloc(DF_HALF as u32 * 8)?;
+        let [avg, params, adj, ctf] = put_design(&mut s, &key.design, key.factor)?;
+        core.eq_design(avg, params, adj, ctf, 0, 0, inverse)?;
+        core.f64(inverse, DF_HALF as u32).to_vec()
+    };
+    let base = Rc::new(workers.get()?.parametric_eq(&inverse, job.calib_low_hz, job.calib_high_hz).await?);
+    state::with(|h| {
+        h.edits.fitted = Some((key.design.clone(), key.factor, base.clone()));
+        h.edits.fitted_loaded = false;
+    });
+    Ok(base)
+}
+
+/// Both ears of a speaker times `gain`, at the export rate.
+fn export_pair(core: &Core, pair: &[Float32Array], gain: f64, rate: f64) -> Result<[JsValue; 2], JsValue> {
+    let len = pair[0].length();
+    let plan = grid::resample_plan(core, FS, rate)?;
+    if plan.down > plan.up {
+        // The engine only resamples upwards.
+        let resample = state::hooks()?.resample;
+        let mut out = [JsValue::NULL, JsValue::NULL];
+        for (out, channel) in out.iter_mut().zip(pair) {
+            let mut v = channel.to_vec();
+            v.iter_mut().for_each(|x| *x = (*x as f64 * gain) as f32);
+            *out = js::call(&resample, &[Float32Array::from(&v[..]).into(), FS.into(), rate.into()])?;
+            if !js::present(out) {
+                return Err(js::error("ash-core unavailable (export resample)"));
+            }
+        }
+        return Ok(out);
+    }
+    let frames = round_half_even(len as f64 * rate / FS) as u32;
+    let mut s = core.scratch();
+    let (l, _) = s.js_f32(&pair[0])?;
+    let (r, _) = s.js_f32(&pair[1])?;
+    let taps = s.f32(&plan.taps)?;
+    let out = s.alloc(8 * frames)?;
+    core.engine_export_pair(l, r, len, gain, taps, plan.up, plan.down, out, frames)?;
+    Ok([0, 1].map(|ear| core.f32(out + 4 * frames * ear, frames).slice(0, frames).into()))
 }
 
 /// One generation: the four output channels, their scale and peak, and the
@@ -699,14 +864,13 @@ pub async fn synthesize(job: JsValue) -> Result<JsValue, JsValue> {
     if !js::present(&pinna) || !js::present(&elf) {
         return Err(js::error("ASH EQ dataset missing (driver-ear/loudness FIR) — generation aborted (fail-closed)."));
     }
-    let target = target_fir(&core, &[room_target, pinna, lf_comp, elf])?;
     // HRIR CTF reversal modes (upstream hrtf_df_cal_mode).
     let ctf_db = match (&prep.ctf, job.df_mode.as_str()) {
         (Some(ctf), "Retain Diffuse-field") => ctf.db(&core, CtfKind::Plain)?,
         (Some(ctf), "Retain and level spectrum ends") => ctf.db(&core, CtfKind::Leveled)?,
         _ => None,
     };
-    if ctf_db.is_none() && job.df_mode.starts_with("Retain") {
+    if ctf_db.is_none() && job.df_mode.starts_with("Retain") && !job.early {
         let warning = "CTF retain mode needs a SOFA-built HRIR dataset (precompiled NPY has no CTF); using Enable Calibration.";
         js::call(&hooks.warn, &[warning.into()])?;
     }
@@ -721,47 +885,33 @@ pub async fn synthesize(job: JsValue) -> Result<JsValue, JsValue> {
     } else {
         0.0
     };
-    let params = [job.calib_low_hz, job.calib_high_hz, FS, job.calib_smooth_n, job.calib_factor.max(0.05), job.fir_len, mode];
-    let inverse = {
-        let mut s = core.scratch();
-        let inv_ptr = if parametric { s.alloc(DF_HALF as u32 * 8)? } else { 0 };
-        let avg_ptr = s.f64(&prep.avg_db)?;
-        let params_ptr = s.f64(&params)?;
-        let adj_ptr = match &adj_db {
-            Some(db) => s.f64(db)?,
-            None => 0,
-        };
-        let ctf_ptr = match &ctf_db {
-            Some(db) => s.f64(db)?,
-            None => 0,
-        };
-        let fir_ptr = s.f32(&target)?;
-        core.eq_design(avg_ptr, params_ptr, adj_ptr, ctf_ptr, fir_ptr, target.len() as u32, inv_ptr)?;
-        parametric.then(|| core.f64(inv_ptr, DF_HALF as u32).to_vec())
+    let factor = job.calib_factor.max(0.05);
+    let part = |fir: JsValue| if js::present(&fir) && js::len(&fir) > 1 { fir } else { JsValue::NULL };
+    let key = RenderKey {
+        design: Design {
+            prep: prep.clone(),
+            adj_db,
+            ctf_db,
+            params: [job.calib_low_hz, job.calib_high_hz, FS, job.calib_smooth_n, 0.0, job.fir_len, mode],
+        },
+        factor,
+        firs: [room_target, pinna, lf_comp, elf].map(part),
+        legacy: job.legacy.clone(),
+        directions,
+        crop,
     };
-    if let Some(inverse) = inverse {
-        let base = workers.get()?.parametric_eq(&inverse, job.calib_low_hz, job.calib_high_hz).await?;
-        let mut s = core.scratch();
-        let base_ptr = s.f32(&base)?;
-        let fir_ptr = s.f32(&target)?;
-        core.eq_finish(base_ptr, base.len() as u32, fir_ptr, target.len() as u32)?;
+    // A fresh build has its channels with the workers already.
+    let known = if outputs_sent { None } else { state::with(|h| h.edits.rendered(&key)) };
+    // The EQ stays in the core for a capture, which renders more directions.
+    if known.is_none() || job.capture.is_some() {
+        let fitted = if parametric { Some(fit(&core, &key, &job, &workers).await?) } else { None };
+        load_eq(&core, &key, fitted.as_ref())?;
     }
 
     // EQ on the exported directions (upstream: convolve the crop-length slice),
     // then max_amp over the exact post-process grid.
     job.say(84.0, "Stage 6/6: Applying EQ chain & export scaling...").await?;
-    let rendering = if outputs_sent {
-        let session = workers.get()?;
-        // Only the FIR is cloned, not the memory backing its view.
-        let eq_len = core.eq_len()?;
-        let eq = core.f32(core.eq_ptr()?, eq_len).slice(0, eq_len);
-        let calls: Array = (0..4).map(|c| session.render_channel(c, &eq)).collect();
-        Some(Promise::all(&calls))
-    } else {
-        None
-    };
-    let direct = if rendering.is_none() { Some(render(&core, &directions, crop, &job.legacy)?) } else { None };
-    let mut peak = {
+    let grid_peak = |floor: f32| -> Result<f64, JsValue> {
         let n = (post_elevs.len() * post_azims.len()) as u32;
         let dirs: Vec<i32> = post_elevs
             .iter()
@@ -772,46 +922,51 @@ pub async fn synthesize(job: JsValue) -> Result<JsValue, JsValue> {
         })?;
         let mut s = core.scratch();
         let legacy_ptr = s.f64(&job.legacy)?;
-        let floor = direct.as_ref().map_or(0.0, |d| d.0);
-        core.engine_peak(dirs_ptr, n, crop, legacy_ptr, job.legacy.len() as u32, floor)? as f64
+        Ok(core.engine_peak(dirs_ptr, n, crop, legacy_ptr, job.legacy.len() as u32, floor)? as f64)
     };
-    let channels = match (rendering, direct) {
-        (Some(calls), _) => {
-            let replies: Array = JsFuture::from(calls).await?.unchecked_into();
-            replies.iter().map(|r| js::f32_array(js::get(&r, "channel"))).collect()
+    let rendered = match known {
+        Some(rendered) => rendered,
+        None => {
+            let rendered = if outputs_sent {
+                let session = workers.get()?;
+                // Only the FIR is cloned, not the memory backing its view.
+                let eq_len = core.eq_len()?;
+                let eq = core.f32(core.eq_ptr()?, eq_len).slice(0, eq_len);
+                let calls: Array = (0..4).map(|c| session.render_channel(c, &eq)).collect();
+                let calls = JsFuture::from(Promise::all(&calls));
+                let mut peak = grid_peak(0.0)?;
+                let replay_floor = core.engine_replay_floor()?;
+                let replies: Array = calls.await?.unchecked_into();
+                let channels: Vec<_> = replies.iter().map(|r| js::f32_array(js::get(&r, "channel"))).collect();
+                let loudest = channels.iter().flat_map(Float32Array::to_vec).fold(0.0f32, |m, v| m.max(v.abs()));
+                if f64::from(loudest) > replay_floor {
+                    // The search would have gone another way from this floor.
+                    peak = grid_peak(loudest)?;
+                }
+                Rendered { channels, peak }
+            } else {
+                let (floor, channels) = render(&core, &directions, crop, &job.legacy)?;
+                Rendered { channels, peak: grid_peak(floor)? }
+            };
+            let rendered = Rc::new(rendered);
+            state::with(|h| h.edits.keep(key, rendered.clone()));
+            rendered
         }
-        (None, Some((_, channels))) => channels,
-        (None, None) => unreachable!("one of them ran"),
     };
-    if !(peak > 0.0) {
-        peak = 1e-12;
+    if job.early {
+        return Ok(JsValue::NULL);
     }
+    let peak = if rendered.peak > 0.0 { rendered.peak } else { 1e-12 };
 
     // Export scaling (upstream brir_export), float32, resampled to the export
     // rate. Per-speaker gains apply after max_amp, as upstream.
     let db2mag = |db: f64| Math::pow(10.0, db / 20.0);
     let scale = db2mag((10.0 - job.direct_gain_db) * -0.5) / peak;
-    let exported = |channel: &Float32Array, gain: f64| -> Result<JsValue, JsValue> {
-        let mut v = channel.to_vec();
-        v.iter_mut().for_each(|x| *x = (*x as f64 * gain) as f32);
-        let out: JsValue = Float32Array::from(&v[..]).into();
-        if job.export_fs == FS {
-            return Ok(out);
-        }
-        let out = js::call(&hooks.resample, &[out, FS.into(), job.export_fs.into()])?;
-        if !js::present(&out) {
-            return Err(js::error("ash-core unavailable (export resample)"));
-        }
-        Ok(out)
-    };
-    let outputs = channels
-        .iter()
-        .enumerate()
-        .map(|(c, channel): (usize, &Float32Array)| {
-            let speaker = if c < 2 { job.fl } else { job.fr };
-            exported(channel, scale * db2mag(speaker.gain_db))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let exported = |pair: &[Float32Array], gain: f64| -> Result<[JsValue; 2], JsValue> { export_pair(&core, pair, gain, job.export_fs) };
+    let mut outputs = Vec::with_capacity(4);
+    for (pair, speaker) in rendered.channels.chunks(2).zip([job.fl, job.fr]) {
+        outputs.extend(exported(pair, scale * db2mag(speaker.gain_db))?);
+    }
     let captured = match &job.capture {
         Some(dirs) => {
             let render_dirs: Vec<[i32; 2]> = dirs.iter().map(|&(az, elev)| export_dir(elev, az)).collect();
@@ -821,7 +976,7 @@ pub async fn synthesize(job: JsValue) -> Result<JsValue, JsValue> {
                 .map(|i| {
                     let db = js::at(gains, i as u32).as_f64().filter(|v| v.is_finite()).unwrap_or(0.0);
                     let gain = scale * if js::present(gains) { db2mag(db) } else { 1.0 };
-                    Ok(js::array([exported(&channels[2 * i], gain)?, exported(&channels[2 * i + 1], gain)?]).into())
+                    Ok(js::array(exported(&channels[2 * i..2 * i + 2], gain)?).into())
                 })
                 .collect::<Result<Vec<JsValue>, JsValue>>()?;
             let taps = pairs.first().map_or(0, |p| js::len(&js::at(p, 0)));

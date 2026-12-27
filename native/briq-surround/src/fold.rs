@@ -268,18 +268,26 @@ impl Fold {
     /// right one. Each speaker's pair is scaled to unit energy. The LFE has no
     /// position: it goes to the centre speaker, whose pair it would share.
     pub fn new(block: usize, rate: f64, irs: &[f32], taps: usize) -> Result<Self, String> {
-        if taps == 0 || irs.len() != SPEAKERS * 2 * taps {
-            return Err(format!("The speaker set needs {} samples, not {}.", SPEAKERS * 2 * taps, irs.len()));
+        Self::read(block, rate, irs.len(), taps, |at, pair| pair.copy_from_slice(&irs[at..][..pair.len()]))
+    }
+
+    /// `new` for `samples` that `copy` hands over in parts: it fills a slice with
+    /// those from an index on.
+    pub fn read(block: usize, rate: f64, samples: usize, taps: usize, copy: impl Fn(usize, &mut [f32])) -> Result<Self, String> {
+        if taps == 0 || samples != SPEAKERS * 2 * taps {
+            return Err(format!("The speaker set needs {} samples, not {samples}.", SPEAKERS * 2 * taps));
         }
-        if irs.iter().any(|v| !v.is_finite()) {
-            return Err("The speaker set has non-finite samples.".into());
-        }
+        let mut pair = vec![0.0; 2 * taps];
         let mut transform = Transform::new(block);
         let empty = || vec![0.0f32; 2 * block].into_boxed_slice();
         let mut time = vec![0.0; 2 * block];
         let mut partitions = 1;
         let mut speakers = Vec::with_capacity(SPEAKERS);
-        for (index, pair) in irs.chunks_exact(2 * taps).enumerate() {
+        for index in 0..SPEAKERS {
+            copy(index * 2 * taps, &mut pair);
+            if pair.iter().any(|v| !v.is_finite()) {
+                return Err("The speaker set has non-finite samples.".into());
+            }
             let energy: f64 = pair.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
             if index != LFE && energy < 1e-20 {
                 return Err(format!("Speaker {index} of the set is silent."));

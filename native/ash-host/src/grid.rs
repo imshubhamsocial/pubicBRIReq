@@ -197,7 +197,7 @@ pub fn is_standard(sofa: &JsValue, opts: &GridOpts) -> bool {
 }
 
 /// Kaiser polyphase taps for `src_fs` -> `dst_fs`, as ash-toolset.js.
-fn resample_plan(core: &Core, src_fs: f64, dst_fs: f64) -> Result<Plan, JsValue> {
+pub fn resample_plan(core: &Core, src_fs: f64, dst_fs: f64) -> Result<Plan, JsValue> {
     fn gcd(a: u32, b: u32) -> u32 {
         if b == 0 {
             a
