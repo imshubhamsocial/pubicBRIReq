@@ -2,7 +2,7 @@
 //! `recalculateAll` (steps 1–9), ported behind the oracle in
 //! `tests/r2-oracle.mjs`. Step numbering below mirrors the JS comments.
 //!
-//! Scope contract: upmix71 surround graph mode runs through this entry
+//! Scope contract: briq-surround surround graph mode runs through this entry
 //! too (mode 1/2 + packed aggregate from the caller, wrapper-computed
 //! via JS `computeUpmix71AggregateSpectra`); post-stage relocation and
 //! aggregate application mirror the JS order. No DOM work here;

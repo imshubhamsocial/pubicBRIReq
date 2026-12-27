@@ -6,8 +6,8 @@
 # `cargo build` in the workspace never tries to host-build the UI.
 [workspace]
 resolver = "2"
-members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "upmix71", "ui-core", "sw-core", "recorder"]
-default-members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "upmix71", "recorder"]
+members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "briq-surround", "ui-core", "sw-core", "recorder", "spatial"]
+default-members = ["app-core", "ash-core", "ash-host", "briq", "mybrir", "briq-surround", "recorder", "spatial"]
 
 [workspace.dependencies]
 rustfft = { version = "6.4", default-features = false }

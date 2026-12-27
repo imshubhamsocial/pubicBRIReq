@@ -860,6 +860,7 @@
       // No valid previous selection -> upstream GUI default (first CSV space).
       if (filtered.some((sp) => sp.id === prev)) sel.value = prev;
       else if (filtered.length) sel.value = filtered[0].id;
+      window.syncSpatialRooms?.();
     }
 
     function populateAshDatasetSelect() {

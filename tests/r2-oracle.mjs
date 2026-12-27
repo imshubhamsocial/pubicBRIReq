@@ -455,7 +455,7 @@ const peqStage = (bands, extra = {}) => {
     return s.name === "Stereo Balance" || s.name === "Stereo Blend" || s.name === "Crossfeed Filter";
   };
   ctx.computeUpmix71AggregateSpectra = () => agg;
-  // Transcribed from js/upmix71.js applyUpmix71SurroundToArrays.
+  // Transcribed from js/briq-surround.js applyUpmix71SurroundToArrays.
   ctx.applyUpmix71SurroundToArrays = (arrL, arrR) => {
     const a = ctx.computeUpmix71AggregateSpectra();
     if (!a) return false;
@@ -989,6 +989,7 @@ const peqStage = (bands, extra = {}) => {
       if (pj.iemLoaded !== cj.iemLoaded || pj.iemLabel !== cj.iemLabel) return "Headphone load";
       if (JSON.stringify(pj.apoOverlay) !== JSON.stringify(cj.apoOverlay)) return "APO overlay change";
       if (JSON.stringify(pj.upmix71) !== JSON.stringify(cj.upmix71)) return "Virtual 7.1 change";
+      if (JSON.stringify(pj.spatial) !== JSON.stringify(cj.spatial)) return "Spatial player change";
       if (JSON.stringify(pj.iemPointsL) !== JSON.stringify(cj.iemPointsL) || JSON.stringify(pj.iemPointsR) !== JSON.stringify(cj.iemPointsR)) return "Headphone change";
       return "settings change";
     };
@@ -1004,6 +1005,7 @@ const peqStage = (bands, extra = {}) => {
       ["headphone load", snap(baseJ, baseB), snap({ ...baseJ, iemLabel: "other" }, baseB)],
       ["apo change", snap(baseJ, baseB), snap({ ...baseJ, apoOverlay: { enabled: true } }, baseB)],
       ["upmix change", snap(baseJ, baseB), snap({ ...baseJ, upmix71: { enabled: true } }, baseB)],
+      ["spatial change", snap(baseJ, baseB), snap({ ...baseJ, spatial: { volumeDb: -3 } }, baseB)],
       ["iem points", snap(baseJ, baseB), snap({ ...baseJ, iemPointsR: [{ f: 20, db: 0 }] }, baseB)],
       ["settings", snap(baseJ, baseB), snap(baseJ, baseB)],
     ];

@@ -743,6 +743,10 @@ window.__peqBridge = {
   getComputedObject: () => state.computed || null,
   getFreqGrid: () => freqGrid,
   getStateValue: (k) => state[k],
+  setStateValue: (k, v) => { state[k] = v; },
+  getAshState: () => ashState,
+  // Give the listener's HRIR grid back if surround has no use for it.
+  releaseHrirGrid: () => { if (!state.upmix71?.enabled && !upmix71GridWanted) upmix71GridCache = null; },
   // Live island (ui-core live_island.rs) state accessors:
   getLiveState: () => liveRoutingState,
   getAudioEngine: () => audioEngine,

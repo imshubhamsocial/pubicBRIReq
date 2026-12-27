@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License: AGPL-3.0"></a>
-  <img src="https://img.shields.io/badge/version-2.2.2-blue.svg" alt="Version 2.2.2">
+  <img src="https://img.shields.io/badge/version-2.3.1-blue.svg" alt="Version 2.3.1">
   <img src="https://img.shields.io/badge/build-cargo%20%2B%20trunk-dea584.svg" alt="Build: cargo + trunk (Rust/WASM cores ship prebuilt in vendor/)">
   <img src="https://img.shields.io/badge/core-Rust%20%E2%86%92%20WASM-dea584.svg" alt="Rust/WASM engine core">
   <img src="https://img.shields.io/badge/DSP-BRIQ%20Rust%2FWASM-dea584.svg" alt="BRIQ Rust/WASM DSP">
@@ -18,7 +18,34 @@ A single browser page with no runtime dependencies that calibrates your headphon
 </p>
 <p align="center"><em>Live at <a href="https://dsp.kamikami.eu">dsp.kamikami.eu</a> — the analyzer above: headphones + preset + BRIR in one graph, target bounds band shaded, playback spectrum running.</em></p>
 
-## What's new in 2.2.2
+<h2 id="spatial">New: spatial audio on your headphones</h2>
+
+**Play object-based surround mixes in a real room, right in the browser.** MyBRIR decodes E-AC-3 JOC object audio, places every sound on up to twelve virtual speakers around and above you, and renders them for your headphones.
+
+<p align="center">
+  <img src="media/readme/spatial.webp" alt="Spatial tab: twelve virtual speakers in a 7.1.4 layout around a measurement head, with the moving audio objects shown as coloured dots and a playlist with cover art beside it" width="100%">
+</p>
+
+- **Hear it in a room you choose:** build the twelve speakers from any of the 199 measured spaces and your listener, not from one fixed virtual room. Without a room, it plays over the listener's plain HRIRs.
+- **See the mix move:** objects travel through the speaker space in step with the sound. Drag to look around; solo, mute or level every speaker.
+- **Your EQ and effects included:** the headphone correction you already use applies here too, and live routing keeps running with its own BRIR.
+- **Layouts from 5.1 to 7.1.4**, with playlists, cover art, and lossless recording of the binaural result.
+- **Local and free:** Rust/WASM SIMD in the page. Nothing is installed or uploaded, and the renderer is loaded only once you use it.
+
+<p align="center">
+  <img src="media/readme/spatial-details.webp" alt="Spatial tab with the renderer settings and details open: level bars with solo and mute for all twelve speakers, track information and decoder statistics" width="100%">
+</p>
+
+Open the **Spatial** tab and import an `.ec3`, `.m4a` or `.mp4` file with E-AC-3 JOC audio. More in [Spatial player](#spatial-player).
+
+## What's new in 2.3.1
+
+- **Spatial player and renderer** for object audio, shown above. Compared with its first development build it needs about half the CPU (30% → 17% of one core, Apple M1, headless Chromium).
+- **Record the Spatial player:** the recorder on the Live tab can also capture its binaural sound.
+- **BRIR edits are near-instant:** after a generation, changing a target, gain or calibration factor takes 1–3 ms instead of 5–10 ms, and a changed setting is generated in the background before you press Generate. Ported from **tempora**'s work.
+- **Live input costs the same as before:** no more CPU than 2.2.2.
+
+From 2.2.2:
 
 - **No more intro tour:** the app opens straight into the analyzer.
 - **WebGPU starts only for BRIR generation**, not at every start: about 10 MB less while listening with a BRIR and EQ (155 → 144 MB, Apple M1, headless Chromium).
@@ -50,26 +77,26 @@ Earlier versions are described in the [releases](https://github.com/palipeli/pub
 <h2 id="performance">Performance</h2>
 
 <p align="center">
-  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: time per BRIR for upstream ASH-Toolset (Python) and MyBRIR (Rust/WASM with WebGPU) with the same listener and settings. MyBRIR is 32× faster at low resolution, 71× at medium, 90× at high, 71× on the long room and 39× on the 5-sector studio" width="100%">
+  <img src="media/readme/perf-vs-ash-toolset.png" alt="Bar chart: time per BRIR for upstream ASH-Toolset (Python) and MyBRIR (Rust/WASM with WebGPU) with the same listener and settings. MyBRIR is 34× faster at low resolution, 78× at medium, 95× at high, 70× on the long room and 39× on the 5-sector studio" width="100%">
 </p>
 
-- **32–90× faster than upstream ASH-Toolset**, with the same listener (SADIE-KEMAR), rooms, settings and machine:
+- **34–95× faster than upstream ASH-Toolset**, with the same listener (SADIE-KEMAR), rooms, settings and machine:
 
   | Configuration | ASH-Toolset | MyBRIR, WebGPU | MyBRIR, CPU only |
   |---|---|---|---|
-  | AS-043, low resolution | 1.76 s | 55 ms (**32×**) | 73 ms (24×) |
-  | AS-043, medium | 4.45 s | 62 ms (**71×**) | 105 ms (42×) |
-  | AS-043, high | 5.61 s | 63 ms (**90×**) | 104 ms (54×) |
-  | AS-003, long room | 4.69 s | 66 ms (**71×**) | 89 ms (53×) |
-  | AS-015, 5-sector studio | 2.19 s | 56 ms (**39×**) | 75 ms (29×) |
+  | AS-043, low resolution | 1.97 s | 58 ms (**34×**) | 75 ms (26×) |
+  | AS-043, medium | 4.84 s | 62 ms (**78×**) | 110 ms (44×) |
+  | AS-043, high | 6.01 s | 63 ms (**95×**) | 106 ms (56×) |
+  | AS-003, long room | 4.40 s | 63 ms (**70×**) | 90 ms (49×) |
+  | AS-015, 5-sector studio | 2.25 s | 57 ms (**39×**) | 76 ms (30×) |
 
   Upstream is the single-process Python reference. MyBRIR runs in headless Chromium on an Apple M1; medians of 5 warm runs, each rebuilding the HRIR grid and room.
 
 <p align="center">
-  <img src="media/readme/perf-briq-dsp.png" alt="Bar chart: time to render 5 seconds of stereo with EffeTune and with BRIQ DSP. BRIQ DSP is 2.1× faster on the full chain, 1.5× on the impulse response at latency 1024, 4.2× at latency 0, 2.2× on parametric EQ and 10.1× at engine start" width="100%">
+  <img src="media/readme/perf-briq-dsp.png" alt="Bar chart: time to render 5 seconds of stereo with EffeTune and with BRIQ DSP. BRIQ DSP is 2.2× faster on the full chain, 1.6× on the impulse response at latency 1024, 4.4× at latency 0, 2.3× on parametric EQ and 11.5× at engine start" width="100%">
 </p>
 
-- **BRIQ DSP vs EffeTune** (0.23.0, its SIMD WASM engine), same factory preset and reference BRIR, 5 s of stereo, medians of 15 runs: **2.1× faster on the full chain** (31 vs 65 ms), 2.2× on five 15-band PEQs (29 vs 66 ms), 1.5× on the latency-1024 IR (17 vs 26 ms), **4.2× on the zero-latency IR** (35 vs 146 ms) and **10× at engine start** (4.8 vs 48 ms), from a 0.7 MB WASM binary instead of 5.6 MB.
+- **BRIQ DSP vs EffeTune** (0.23.0, its SIMD WASM engine), same factory preset and reference BRIR, 5 s of stereo, medians of 15 runs: **2.2× faster on the full chain** (34 vs 74 ms), 2.3× on five 15-band PEQs (33 vs 74 ms), 1.6× on the latency-1024 IR (19 vs 30 ms), **4.4× on the zero-latency IR** (38 vs 169 ms) and **11× at engine start** (5.1 vs 58 ms), from a 0.7 MB WASM binary instead of 5.6 MB.
 - **Reproduce:** `tests/readme-ash-bench.py`, `tests/readme-dsp-bench.py` and `tests/readme-charts.py`; `tests/tab-usage.py` measures the CPU and memory of the whole tab.
 - **Parallel by design:** elevation-partitioned worker sessions; DF calibration tiled by direction across every worker; SOFA IRs sharded per worker; independent spectrum-shaping tasks round-robin so they overlap.
 - **Accuracy is gated, not hand-waved:** the WASM core targets the upstream ASH-Toolset pipeline and is verified against the golden fixtures in `golden/` (−89 … −112 dB rel. RMS across spaces, resolutions and export rates; exact frame counts, crop and peaks).
@@ -89,7 +116,7 @@ Much of the synthesis speed comes from contributions by **tempora** (the 1.0.0 o
 - **Idle memory**: one-shot parsers and generation data are released instead of held — h5wasm is torn down after each SOFA parse (~30 MiB in heap snapshots), listener/room IRs are dropped to descriptors after synthesis and startup auto-load (reloaded from the parsed cache on demand), surround grid/BRIR-set data builds only on intent and drops on disable, the main-thread ash-core initializes lazily, the CTF reference matrix is unpinned once staged into workers, undo history keeps only the newest channel sets resident (older ones reload from their IDB blobs), and room sector data reloads on demand. Progress/meter DOM writes are throttled to ~10 fps so the main thread stays calm during generation and routing; the playback spectrum and the meters share one display rate (5–60 fps, 10 by default), and the spectrum draws only while audio plays on the graph, with 3 to 24 bands per octave.
 - **Off the main thread**: spectrum shaping, room-band normalization, sub-BRIR alignment, CTF reference averaging and parametric fitting run in the worker pool; the full analyzer chain (including octave smoothing) runs in a main-thread ash-core instance.
 
-The upmix71 virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test and the original JS path retained as fallback.
+The briq-surround virtual-surround peak estimator (`computeUpmix71PeakDbFromIr`) was ported to the Rust/WASM core by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)), with an independent JS oracle test and the original JS path retained as fallback.
 
 ## Quick start
 
@@ -108,7 +135,7 @@ Press play — the template track auto-loads. First visit needs internet (ASH da
 
 Everything on one graph: compensated headphone response, DSP preset / Equalizer APO overlay, and 4ch true-stereo BRIR paths — played back live through the DSP chain.
 
-- **One screen:** the rail switches **Graph / Live / MUSHRA** and opens the **Files**, **Room**, **EQ** and **Surround** drawers; the player bar (transport, meters, A/B, limiter) stays at the bottom. The layout follows tempora's `ui-redesign`; the theme follows the system.
+- **One screen:** the rail switches **Graph / Live / Spatial / MUSHRA** and opens the **Files**, **Room**, **EQ** and **Surround** drawers; the player bar (transport, meters, A/B, limiter) stays at the bottom. The layout follows tempora's `ui-redesign`; the theme follows the system.
 - **Speaker targets** — Olive et al. (default), Olive trained/untrained, Floyd Toole, Harman, Toole Fig. 13(a), Raw flat, −1 dB/oct tilt — drawn dashed with a shaded **±2.5 dB bounds band**
 - **Draw your EQ** right on the canvas (drag · Shift-drag = shelf · right-click node = filter type or delete · double-click or Delete = remove · wheel = Q · right-drag = pan), or let **Auto EQ** steer broad tonal balance into the bounds while preserving narrow detail
 - **15-band PEQ workbench** + Effects (Volume, Tilt, Crossfeed, Stereo Blend, Balance), Summing for BRIR channels
@@ -148,6 +175,16 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 - Hidden reference + ITU anchor in every deck; stimuli are shuffled, loudness-matched, rating-only (0–100)
 - **Reveal & Analyze** ranks your scores, sanity-checks anchor/reference, and applies the winner to the analyzer in one click; export results as JSON
 
+## Spatial player
+
+Plays E-AC-3 JOC object audio (`.ec3`, `.m4a`, `.mp4`) over up to 7.1.4 virtual speakers around you, on the **Spatial** tab.
+
+- **Speaker space:** drag to turn a room with a measurement head, the twelve speakers and the moving audio objects; solo, mute and level for every speaker.
+- **Your room:** *Renderer → Generate* builds the twelve speakers from any room and listener of the Room drawer. Without one, the listener's plain HRIRs are used.
+- **Your EQ and effects** apply after it, while live routing keeps its own BRIR.
+- **Playlists** with cover art stay in the browser; nothing is uploaded.
+- The decoder and renderer are Rust/WASM SIMD in a worker that exists only while a track is loaded.
+
 ## Live audio routing
 
 **Route any app's audio through the full DSP chain in real time** and monitor the processed result on your DAC or headphones. macOS example: point the source app at **BlackHole 2ch**, pick it as input here, choose your DAC as output.
@@ -163,7 +200,10 @@ ITU-R BS.1534-style blind testing, rendered and loudness-matched (BS.1770) in-pa
 
 ### Recording
 
-Press **Record** on the Live tab to capture the selected input. The recording is the raw signal, before gain and effects, and works with or without live input running.
+Press **Record** on the Live tab and pick what to capture:
+
+- **Live input:** the raw signal of the selected input, before gain, BRIR and EQ, with or without live input running.
+- **Spatial player:** its binaural sound, before volume, EQ and effects. Start it before or during playback; pauses are left out, and one file can span several tracks.
 
 | Format | Options |
 |---|---|
@@ -217,8 +257,10 @@ native/             Rust workspace (cargo + trunk; built binaries land in vendor
   app-core/                   Analyzer adjuncts: parsers, exporters, undo/live/graph decisions, rexie IDB, rkyv catalog/targets
   ash-host/                   Generation orchestration, worker pool, shared memory, WebGPU (wasm-bindgen)
   ui-core/                    Layout (tabs, drawers, popovers, room picker), Leptos panels (PEQ/APO, preset library, live), theme, graph renderer, playback spectrum + meters
-  upmix71/                    7.1 upmix DSP + config params
-  recorder/                   Live input recorder: streaming FLAC/WAV/MP3/Opus/Vorbis encoders, runs in a worker
+  briq-surround/              7.1 upmix DSP + config params, 12-speaker fold
+  spatial/                    Spatial player worker (media reader, playback)
+  openjoc/                    patch and build of the E-AC-3 JOC decoder
+  recorder/                   Recorder: streaming FLAC/WAV/MP3/Opus/Vorbis encoders, runs in a worker
   sw-core/                    Service worker (generates sw.js)
   mybrir/                     Umbrella build (all roles -> vendor/)
 vendor/             Shipped WASM cores (SIMD128) + version stamps
@@ -249,7 +291,8 @@ ASH-Toolset synthesis follows upstream by Shanon Pearce; SOFA/HRTF data via
 [sofacoustics.org](https://sofacoustics.org) and the ASH catalog labs; DSP
 semantics from EffeTune; speaker targets after Olive, Toole/Floyd and Harman.
 Performance optimization contributions by **tempora**.
-upmix71 peak-estimator WASM port by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)).
+Object-audio decoding by [OpenJOC](https://github.com/chyinan/OpenJOC) (Apache-2.0), with changes in `native/openjoc/openjoc.patch`.
+briq-surround peak-estimator WASM port by **Shubham Mahajan** ([@imshubhamsocial](https://github.com/imshubhamsocial)).
 UI/theming adapted from [palipeli/pubicStaticBlog](https://github.com/palipeli/pubicStaticBlog).
 Link-preview image: `media/social-card.png`.
 

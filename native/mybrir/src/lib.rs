@@ -18,4 +18,4 @@ pub use ash_core::*;
 pub use app_core::*;
 
 #[cfg(feature = "role-upmix")]
-pub use upmix71_core::*;
+pub use briq_surround::*;

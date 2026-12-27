@@ -22,7 +22,7 @@ use web_sys::{
     Response, ResponseInit, ResponseType, ServiceWorkerGlobalScope, Url,
 };
 
-const APP_ASSET_V: &str = "20261226-31";
+const APP_ASSET_V: &str = "20261227-7";
 // "ash-core-v2" is owned by the ASH worker pool (fetch-controlled WASM
 // cache) and must survive service-worker updates.
 const KEEP_ASH_CACHE: &str = "ash-core-v2";
@@ -38,7 +38,7 @@ const PRECACHE_PATHS: &[&str] = &[
     "js/ash-toolset.js", "js/ash-synthesis.js",
     "js/ash-worker-pool.js",
     "js/undo-redo.js",
-    "js/upmix71.js", "js/upmix71-synth.js", "js/ash-worker.js",
+    "js/briq-surround.js", "js/briq-surround-synth.js", "js/ash-worker.js",
     "vendor/ash-core/ash-core-simd.wasm",
     "vendor/briq/briq-simd.wasm",
     "vendor/app-core/app-core.wasm",

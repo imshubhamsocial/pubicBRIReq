@@ -20,6 +20,16 @@ pub fn next_pow2(n: usize) -> usize {
     n.next_power_of_two()
 }
 
+/// Real transform length for a convolution of `len` samples.
+pub fn conv_len(len: usize) -> usize {
+    let n = next_pow2(len).max(2);
+    // 9/16 and 3/4 of it, from lengths where the odd factor pays off.
+    if n < 8192 {
+        return n;
+    }
+    [n / 16 * 9, n / 4 * 3, n].into_iter().find(|&m| m >= len).unwrap()
+}
+
 /// Pruned 256-sample (zero-padded to 65536) real FFT helper.
 ///
 /// Decomposes k = 256*q + r (q in 0..128, r in 0..256):
@@ -191,6 +201,7 @@ pub struct FftCache {
     in_buf: Vec<f32>,
     c_buf: Vec<Complex<f32>>,
     spec_buf: Vec<Complex<f32>>,
+    input_buf: Vec<Complex<f32>>,
     scratch: Vec<Complex<f32>>,
     pruned_256: Option<Box<Pruned256To65536>>,
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -209,6 +220,7 @@ impl Default for FftCache {
             in_buf: Vec::new(),
             c_buf: Vec::new(),
             spec_buf: Vec::new(),
+            input_buf: Vec::new(),
             scratch: Vec::new(),
             pruned_256: None,
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -263,6 +275,7 @@ impl FftCache {
         self.in_buf = Vec::new();
         self.c_buf = Vec::new();
         self.spec_buf = Vec::new();
+        self.input_buf = Vec::new();
         self.scratch = Vec::new();
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if let Some(r) = self.rfft64k.as_mut() {
@@ -308,6 +321,16 @@ impl FftCache {
                 im[i] = cbuf[i].im;
             }
         }
+    }
+
+    /// In-place inverse of a complex spectrum (unnormalized).
+    pub fn ifft_c(&mut self, buf: &mut [Complex<f32>]) {
+        let plan = self.plan_c(buf.len(), true);
+        let len = plan.get_inplace_scratch_len();
+        if self.scratch.len() < len {
+            self.scratch.resize(len, Complex::new(0.0, 0.0));
+        }
+        plan.process_with_scratch(buf, &mut self.scratch[..len]);
     }
 
     /// Real-to-complex FFT of `x` (zero-padded to `n`) -> `out` (length n/2+1).
@@ -366,41 +389,29 @@ impl FftCache {
     /// Planned real convolution using pre-scaled `ConvPlan` (`1/n` already folded
     /// into `plan.spec`), zero heap allocations. Writes `plan.n` samples into `full_out`.
     pub fn convolve_real_c(&mut self, a: &[f32], plan: &ConvPlan, full_out: &mut [f32]) -> usize {
-        let n = plan.n;
-        let half1 = n / 2 + 1;
-        if self.spec_buf.len() < half1 {
-            self.spec_buf.resize(half1, Complex::new(0.0, 0.0));
+        let half = plan.n / 2 + 1;
+        let mut spec = std::mem::take(&mut self.input_buf);
+        if spec.len() < half {
+            spec.resize(half, Complex::default());
         }
-        let r2c = self.plan_r2c(n);
-        let c2r = self.plan_c2r(n);
-        if self.in_buf.len() < n {
-            self.in_buf.resize(n, 0.0);
-        }
-        let m = a.len().min(n);
-        self.in_buf[..m].copy_from_slice(&a[..m]);
-        if m < n {
-            self.in_buf[m..n].fill(0.0);
-        }
-        let s1 = r2c.get_scratch_len();
-        let s2 = c2r.get_scratch_len();
-        let slen = s1.max(s2);
-        if self.scratch.len() < slen {
-            self.scratch.resize(slen, Complex::new(0.0, 0.0));
-        }
-        let _ = r2c.process_with_scratch(
-            &mut self.in_buf[..n],
-            &mut self.spec_buf[..half1],
-            &mut self.scratch[..s1],
-        );
-        crate::dsp::mul_complex_inplace(&mut self.spec_buf[..half1], &plan.spec[..half1]);
-        self.spec_buf[0].im = 0.0;
-        self.spec_buf[half1 - 1].im = 0.0;
-        let _ = c2r.process_with_scratch(
-            &mut self.spec_buf[..half1],
-            &mut full_out[..n],
-            &mut self.scratch[..s2],
-        );
+        self.rfft_c(a, plan.n, &mut spec[..half]);
+        self.convolve_spectra(&spec[..half], &plan.spec, plan.n, full_out);
+        self.input_buf = spec;
         a.len() + plan.filter_len - 1
+    }
+
+    /// `out` = inverse of `a * b`, `b` with the scale of a `ConvPlan`.
+    pub fn convolve_spectra(&mut self, a: &[Complex<f32>], b: &[Complex<f32>], n: usize, out: &mut [f32]) {
+        let half = n / 2 + 1;
+        let mut buf = std::mem::take(&mut self.spec_buf);
+        if buf.len() < half {
+            buf.resize(half, Complex::default());
+        }
+        let spec = &mut buf[..half];
+        spec.copy_from_slice(a);
+        crate::dsp::mul_complex_inplace(spec, b);
+        self.irfft_c_unnorm(spec, n, out);
+        self.spec_buf = buf;
     }
 }
 

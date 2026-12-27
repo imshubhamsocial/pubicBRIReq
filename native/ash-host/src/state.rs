@@ -13,7 +13,7 @@ use crate::grid::GridCache;
 use crate::js;
 use crate::room::RoomHeld;
 use crate::shared::{self, Buffers, MAX_ROOM_JOBS};
-use crate::synth::Prepared;
+use crate::synth::{Edits, Prepared};
 
 /// Calls back into the page (dataset loading and UI, still JS).
 #[derive(Clone)]
@@ -63,7 +63,8 @@ pub struct Host {
     pub grid_revision: u32,
     pub held_room: Option<Rc<RoomHeld>>,
     pub fade: Option<(String, Rc<Vec<f64>>)>,
-    pub target_fir: Option<(Vec<JsValue>, Rc<Vec<f32>>)>,
+    /// What EQ, target and gain edits of the last generation reuse.
+    pub edits: Edits,
     pub prepared: Option<Rc<Prepared>>,
     // Independent of the core.
     pub ctf_ref_all: Option<Rc<Vec<f64>>>,
@@ -142,9 +143,18 @@ pub fn ctl_view(core: &Core, ctl: u32) -> Int32Array {
 }
 
 impl Host {
+    /// Forget what edits reuse; the prepared engine stays.
+    pub fn drop_edits(&mut self) {
+        self.edits = Edits::default();
+        if let Some(core) = &self.core {
+            let _ = core.engine_release_inputs();
+        }
+    }
+
     /// Forget the results of the last generation, so the next one rebuilds.
     pub fn drop_reuse(&mut self) {
         self.prepared = None;
+        self.drop_edits();
         self.grid_cache = None;
         self.held_grid = JsValue::UNDEFINED;
         self.held_room = None;
@@ -153,7 +163,6 @@ impl Host {
     /// Free what is only kept to make the next generation fast.
     pub fn release(&mut self) {
         self.drop_reuse();
-        self.target_fir = None;
         self.fade = None;
         let Some(core) = self.core.clone() else { return };
         for (_, (_, ptr, bytes)) in self.sources.drain() {

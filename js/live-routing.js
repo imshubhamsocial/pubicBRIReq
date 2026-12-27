@@ -793,6 +793,7 @@
         showToast("Live input is unavailable during a MUSHRA session — end or leave the MUSHRA tab first.", "error");
         return;
       }
+      window.stopSpatial?.();
       liveRoutingState.busy = true;
       liveRoutingState.wantActive = true;
       // Explicit start supersedes an idle auto-suspend (resumeLiveContext
@@ -830,8 +831,7 @@
         const gainDb = parseFloat(liveEl("liveInputGainSlider")?.value ?? "0") || 0;
         gainNode.gain.value = Math.pow(10.0, gainDb / 20.0);
         sourceNode.connect(gainNode);
-        gainNode.connect(audioEngine.dspInputBus);
-        gainNode.connect(audioEngine.dryBypassGain);
+        gainNode.connect(audioEngine.liveInputBus);
 
         const analyser = ctx.createAnalyser();
         analyser.fftSize = 1024;
@@ -1151,14 +1151,14 @@
       const idleMs = performance.now() - (liveRoutingState.lastActivityTs || 0);
       let should = null;
       if (typeof appShouldAutoSuspend === "function") {
-        should = appShouldAutoSuspend(!!ctx && ctx.state === "running", loadLivePrefs().suspendIdle !== false, liveRoutingState.active, audioEl.paused, idleMs);
+        should = appShouldAutoSuspend(!!ctx && ctx.state === "running", loadLivePrefs().suspendIdle !== false, liveRoutingState.active, audioEl.paused && !window.__spatialPlaying, idleMs);
       }
 
       if (!should) return;
       ctx.suspend().then(() => {
         // Conditions may have changed while suspend() was in flight
         // (live started / playback began): undo instead of flagging.
-        if (liveRoutingState.active || !audioEl.paused) ctx.resume().catch(() => {});
+        if (liveRoutingState.active || !audioEl.paused || window.__spatialPlaying) ctx.resume().catch(() => {});
         else liveRoutingState.autoSuspended = true;
       }).catch(() => {});
     }
@@ -1203,6 +1203,7 @@
       }
       liveRoutingState.lastRecreateTs = nowTs;
       try {
+        window.stopSpatial?.();
         if (wasLive) stopLiveInput({ keepIntent: true });
         await liveSleep(150);
         await recreateAudioEngineContext();
@@ -1251,7 +1252,7 @@
       liveRoutingState.wedgeLastSampleTs = ts;
       const ctx = audioEngine.ctx;
       const busy = liveRoutingState.recoveryPromise || liveRoutingState.inRecoveryLadder || liveRoutingState.sinkTransitionInFlight;
-      const shouldFlow = liveRoutingState.active || (!audioEl.paused && !audioEl.ended);
+      const shouldFlow = liveRoutingState.active || window.__spatialPlaying || (!audioEl.paused && !audioEl.ended);
       const gate = busy ? 2 : shouldFlow && ctx && !liveRoutingState.autoSuspended ? 1 : 0;
       let verdict;
       if (gate === 1) {

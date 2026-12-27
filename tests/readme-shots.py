@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Retakes the README screenshots (media/readme/) from the current build:
-analyzer, Room drawer, Live tab while recording, MUSHRA deck and results.
+analyzer, Room drawer, Live tab while recording, MUSHRA deck and results, and
+with --tracks (E-AC-3 JOC files; the first one plays) the Spatial player, whose
+room set is generated from the ASH data (network).
 Input device and MUSHRA scores are test values. Also writes the response
 curves the link-preview card draws (--curves, see tests/social-card.py).
 
-Usage: python3 tests/readme-shots.py [--only graph,room,live,mushra] [--curves FILE]
+Usage: python3 tests/readme-shots.py [--only graph,room,live,mushra,spatial]
+       [--curves FILE] [--tracks FILE.m4a ...]
 """
 import argparse, io, json, os, subprocess, sys, time
 from PIL import Image
@@ -20,6 +23,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="graph,room,live,mushra")
     ap.add_argument("--curves")
+    ap.add_argument("--tracks", nargs="+")
     args = ap.parse_args()
     want = args.only.split(",")
     files = {k: next(os.path.join(SUITE, f) for f in sorted(os.listdir(SUITE)) if f.startswith(k))
@@ -85,6 +89,24 @@ def main():
                 page.wait_for_timeout(500)
                 page.evaluate("document.querySelector('#mushraResultsPanel table').scrollIntoView({ block: 'start' })")
                 shot("mushra-results.webp")
+            if "spatial" in want:
+                page.evaluate("""() => { document.getElementById('uiTabBtn-spatial').click();
+                    ashSpaceSelect.value = 'AS-043'; ashSpaceSelect.dispatchEvent(new Event('change', { bubbles: true })); }""")
+                page.wait_for_timeout(3000)
+                page.evaluate("spatialGenerateBtn.click()")
+                page.wait_for_function("/taps at/.test(spatialBrirMeta.textContent)", timeout=90000)
+                for track in args.tracks:  # one by one keeps the order
+                    page.set_input_files("#spatialFileInput", track)
+                    page.wait_for_timeout(2500)
+                page.wait_for_function("spatialNowChips.children.length > 2")
+                page.evaluate("spatialPlayPauseBtn.click()")
+                page.wait_for_function("window.__spatialPlaying && /·/.test(spatialObjectsBtn.textContent)", timeout=30000)
+                page.evaluate("spatialSeekRange.value = 100; for (const t of ['input', 'change']) spatialSeekRange.dispatchEvent(new Event(t, { bubbles: true }))")
+                drawer("playlist")
+                shot("spatial.webp")
+                drawer("renderer")
+                drawer("spatial-details")
+                shot("spatial-details.webp")
             browser.close()
     finally:
         server.terminate()

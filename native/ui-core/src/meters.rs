@@ -156,6 +156,40 @@ impl Meters {
     }
 }
 
+/// The ring of the Spatial menu icon, turned by the meter tick while the player
+/// sounds: no timer or animation of its own, so no frame that was not due anyway.
+struct Ring {
+    style: web_sys::CssStyleDeclaration,
+    still: Option<web_sys::MediaQueryList>,
+    turn: f64,
+    last: f64,
+}
+
+/// One turn. Slow enough that a step at 10 fps is under a pixel.
+const TURN_MS: f64 = 8000.0;
+
+/// Share of a turn after `ms` more; a gap (paused, tab hidden) does not make it jump.
+fn turned(turn: f64, ms: f64) -> f64 {
+    (turn + ms.clamp(0.0, 250.0) / TURN_MS).fract()
+}
+
+impl Ring {
+    fn new(window: &Window) -> Option<Ring> {
+        let ring = dom::by_id(&window.document()?, "spatialRing")?;
+        let still = window.match_media("(prefers-reduced-motion: reduce)").ok().flatten();
+        Some(Ring { style: ring.unchecked_ref::<HtmlElement>().style(), still, turn: 0.0, last: 0.0 })
+    }
+
+    fn step(&mut self, now: f64) {
+        if self.still.as_ref().is_some_and(|q| q.matches()) {
+            return;
+        }
+        self.turn = turned(self.turn, now - self.last);
+        self.last = now;
+        let _ = self.style.set_property("transform", &format!("rotate({:.1}deg)", self.turn * 360.0));
+    }
+}
+
 pub fn init(window: &Window) {
     let win = dom::window_js(window);
     let mut reader = PeakReader::default();
@@ -168,10 +202,14 @@ pub fn init(window: &Window) {
         m.frame(window, [0.0; 2], true);
     }
     let (w, mut reader) = (window.clone(), PeakReader::default());
+    let (mut ring, js) = (Ring::new(window), win.clone());
     let draw = Closure::wrap(Box::new(move |left: JsValue, right: JsValue, show: bool, repaint_text: bool| {
         let peaks = [reader.read(&left), reader.read(&right)];
         if let (true, Some(m)) = (show, &mut meters) {
             m.frame(&w, peaks, repaint_text);
+        }
+        if let (Some(ring), true) = (&mut ring, dom::bool_prop(&js, "__spatialPlaying")) {
+            ring.step(js_sys::Date::now());
         }
         peaks[0].max(peaks[1])
     }) as Box<dyn FnMut(JsValue, JsValue, bool, bool) -> f64>);
@@ -182,6 +220,14 @@ pub fn init(window: &Window) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ring_turns_without_jumping() {
+        assert!((turned(0.0, 100.0) - 0.0125).abs() < 1e-9);
+        assert!((turned(0.99, 160.0) - 0.01).abs() < 1e-9);
+        assert_eq!(turned(0.5, 1e12), turned(0.5, 250.0));
+        assert_eq!(turned(0.5, -5.0), 0.5);
+    }
 
     #[test]
     fn levels_and_readouts() {

@@ -6,7 +6,7 @@
 #   app-core     scalar (no simd128), no relaxed-simd opt
 #   ash-core     +simd128
 #   briq         +simd128 +256KiB stack, relaxed-simd wasm-opt
-#   upmix71      +simd128 +256KiB stack; 512 variant via --cfg upmix512
+#   briq-surround      +simd128 +256KiB stack; 512 variant via --cfg upmix512
 # Requires rustup with the wasm32-unknown-unknown target.
 set -eu
 cd "$(dirname "$0")"
@@ -26,7 +26,7 @@ version_txt() {
   # $1 = OUT dir, $2 = description, $3 = variants line, $4 = files for shasum
   {
     echo "$2"
-    echo "source: native/mybrir/ umbrella shim over native/{briq,ash-core,app-core,upmix71}/ (Rust, wasm32-unknown-unknown)"
+    echo "source: native/mybrir/ umbrella shim over native/{briq,ash-core,app-core,briq-surround}/ (Rust, wasm32-unknown-unknown)"
     echo "variants: $3"
     echo "rustc: $(rustc --version)"
     echo "built: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -67,18 +67,18 @@ version_txt "$OUT" \
   "briq-simd.wasm (+simd128, role-briq; only shipped variant)" "briq-simd.wasm"
 echo "built: $OUT/briq-simd.wasm"
 
-# --- upmix71 (128 + 512 variants) ---
-OUT="$ROOT/vendor/upmix71"; mkdir -p "$OUT"; rm -f "$OUT/upmix71.wasm" "$OUT/upmix71-simd.wasm"
-RUSTFLAGS="-C target-feature=+simd128 $STACK" \
+# --- briq-surround (128 + 512 variants) ---
+OUT="$ROOT/vendor/briq-surround"; mkdir -p "$OUT"; rm -f "$OUT/upmix71-simd.wasm"
+RUSTFLAGS="-C target-feature=+simd128 $STACK --remap-path-prefix=$HOME=~" \
   cargo build --release --target wasm32-unknown-unknown --features role-upmix
-cp "$ART" "$OUT/upmix71-128simd.wasm"
-opt_wasm "$OUT/upmix71-128simd.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
-RUSTFLAGS="--cfg upmix512 --check-cfg cfg(upmix512) -C target-feature=+simd128 $STACK" \
+cp "$ART" "$OUT/briq-surround-128simd.wasm"
+opt_wasm "$OUT/briq-surround-128simd.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
+RUSTFLAGS="--cfg upmix512 --check-cfg cfg(upmix512) -C target-feature=+simd128 $STACK --remap-path-prefix=$HOME=~" \
   cargo build --release --target wasm32-unknown-unknown --features role-upmix
-cp "$ART" "$OUT/upmix71-512.wasm"
-opt_wasm "$OUT/upmix71-512.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
+cp "$ART" "$OUT/briq-surround-512.wasm"
+opt_wasm "$OUT/briq-surround-512.wasm" "--enable-simd --enable-nontrapping-float-to-int --enable-bulk-memory --enable-sign-ext"
 version_txt "$OUT" \
-  "upmix71 WASM cores (experimental virtual-7.1 upmix + binaural fold, ABI 5)" \
-  "upmix71-128simd.wasm (PART=128 +simd128, role-upmix), upmix71-512.wasm (PART=512 +simd128, role-upmix)" \
-  "upmix71-128simd.wasm upmix71-512.wasm"
-echo "built: $OUT/upmix71-128simd.wasm + $OUT/upmix71-512.wasm"
+  "briq-surround WASM cores (experimental virtual-7.1 upmix + binaural fold, ABI 5)" \
+  "briq-surround-128simd.wasm (PART=128 +simd128, role-upmix), briq-surround-512.wasm (PART=512 +simd128, role-upmix)" \
+  "briq-surround-128simd.wasm briq-surround-512.wasm"
+echo "built: $OUT/briq-surround-128simd.wasm + $OUT/briq-surround-512.wasm"

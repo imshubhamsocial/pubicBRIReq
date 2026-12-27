@@ -1,0 +1,18 @@
+[package]
+name = "spatial"
+version = "1.0.0"
+edition = "2021"
+description = "Spatial player worker (Rust, wasm-bindgen): reads E-AC-3 JOC files, drives the OpenJOC decoder and folds 12 speakers to binaural"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+js-sys.workspace = true
+web-sys = { workspace = true, features = [
+    "Blob", "DedicatedWorkerGlobalScope", "File", "FileReaderSync", "MessageEvent", "MessagePort", "Performance",
+] }
+
+# Release profile lives in the workspace root (native/Cargo.toml).

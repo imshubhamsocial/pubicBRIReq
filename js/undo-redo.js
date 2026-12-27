@@ -18,7 +18,7 @@
       "preset", "presetFileName", "apoOverlay",
       "smoothOctaves", "smoothDomain",
       "brirTimeWindow", "brirNorm1k", "brirNormLinear", "brirSumMode", "channelOrder",
-      "upmix71",
+      "upmix71", "spatial",
       "visibleCurves"
     ];
     const UNDO_BRIR_SCALAR_KEYS = [
@@ -207,6 +207,7 @@
         if (typeof setAnchorMode === "function") setAnchorMode(state.anchorMode);
         if (typeof setSmoothingOctaves === "function") setSmoothingOctaves(state.smoothOctaves);
         if (typeof syncUpmix71PanelFromState === "function") syncUpmix71PanelFromState();
+        window.syncSpatialPanel?.();
 
         syncSlotCardVisuals();
         renderUtilityPipelineList();

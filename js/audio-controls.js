@@ -162,6 +162,9 @@
       showToast("Unloaded all audio tracks.", "info");
     }
 
+    // One player at a time.
+    audioEl.addEventListener("play", () => window.stopSpatial?.());
+
     async function toggleAudioPlayPause() {
       if (!audioEngine.trackLoaded) {
         showToast("Upload an audio file (FLAC, MP3, WAV, etc.) to play.", "warn");

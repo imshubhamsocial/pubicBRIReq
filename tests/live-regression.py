@@ -46,7 +46,7 @@ def main():
 
             # --- Tab matrix ---
             order = page.evaluate("[...document.querySelectorAll('[data-ui-tab-btn]')].map(b=>b.getAttribute('data-ui-tab-btn')).join(',')")
-            check("tab order analyze,live,mushra", order == "analyze,live,mushra", order)
+            check("tab order analyze,live,spatial,mushra", order == "analyze,live,spatial,mushra", order)
             vis = lambda i: page.evaluate(f"document.getElementById('{i}').checkVisibility()")
             check("analyze: player bar+graph visible, live hidden",
                   vis("audioPlayerSection") and vis("analyzeGrid") and not vis("liveWorkspacePanel"))

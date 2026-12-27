@@ -14,9 +14,9 @@
      * (deleted). Callers keep the previous branch on rebuild failure (no
      * audio cut) and surface the error via engineInfo/summary. The
      * Equalizer APO overlay is compiled into the chain (end position,
-     * mirror parity) except in upmix71 surround mode, where the upmix
+     * mirror parity) except in briq-surround surround mode, where the upmix
      * post-correction chain owns it. window.__forceWebAudioEngine now
-     * only selects the upmix71 JS mirror (js/upmix71.js).
+     * only selects the briq-surround JS mirror (js/briq-surround.js).
      */
     const BRIQ_ABI_VERSION = 1;
     let briqModulePromise = null;
@@ -93,7 +93,7 @@
             wasmBytes: await resp.arrayBuffer(),
             simd,
             relaxedSimd: detectWasmRelaxedSimd(),
-            processorUrl: new URL("js/briq-processor.js?v=20261226-31", document.baseURI).href
+            processorUrl: new URL("js/briq-processor.js?v=20261227-7", document.baseURI).href
           };
         })().catch((err) => {
           briqModuleError = err;
@@ -169,7 +169,7 @@
     // still applies when a BRIR is loaded), matching the former mirror.
     // Meter/analyzer stages are skipped: the WebAudio analyser taps after
     // the node still feed those readouts.
-    function pipelineToBriqChain(preset, hasBrir, opts = null) {
+    function pipelineToBriqChain(preset, hasBrir) {
       const pipeline = (preset && Array.isArray(preset.pipeline)) ? preset.pipeline : [];
       const chain = [];
       let sectionOn = true;
@@ -263,8 +263,8 @@
         hasIr = true;
       }
       // Equalizer APO overlay at the end (former mirror position), unless
-      // upmix71 surround mode owns it in the post-correction chain.
-      if (!(opts && opts.skipApo) && typeof state !== "undefined" && state.apoOverlay) {
+      // briq-surround surround mode owns it in the post-correction chain.
+      if (typeof state !== "undefined" && state.apoOverlay) {
         appendApoOverlayToChain(chain, state.apoOverlay);
       }
       return { doc: { version: 1, chain }, hasIr };
@@ -578,12 +578,11 @@
     // only parameter values changed, patch them in place (clickless, no node
     // teardown during knob drags). Returns true when patched (caller keeps
     // the active branch), false to fall through to a full rebuild.
-    async function tryPatchWorkletBranch(ctx) {
-      const branch = audioEngine.activeBranch;
+    async function tryPatchWorkletBranch(ctx, branch = audioEngine.activeBranch, withBrir = true) {
       if (!branch?.workletNode || !branch.chainDoc || branch.workletNode.context !== ctx) return false;
       if (branch.nodes.length > 2 || audioEngine.engineInfo?.kind === "error") return false; // audition gain, failed rebuild
-      if (branch.brirRawRef !== (state.brirRawChannels || null)) return false;
-      const converted = pipelineToBriqChain(state.preset || null, !!state.brirLoaded);
+      if (withBrir && branch.brirRawRef !== (state.brirRawChannels || null)) return false;
+      const converted = pipelineToBriqChain(state.preset || null, withBrir && !!state.brirLoaded);
       if (!converted) return false;
       const patch = diffBriqChainParams(branch.chainDoc, converted.doc);
       if (!patch) return false;
@@ -611,7 +610,7 @@
       }
       const preset = presetOverride || state.preset;
       const hasBrir = !(opts && opts.bypassBrir) && !!(source?.channels || state.brirLoaded);
-      const converted = pipelineToBriqChain(preset, hasBrir, { skipApo: !!(opts && opts.skipApo) });
+      const converted = pipelineToBriqChain(preset, hasBrir);
       if (!converted) fail("unsupported preset stage");
       let mod;
       try {
@@ -643,7 +642,7 @@
           node.connect(postGain);
         }
         const latencySamples = node.latencySamples || 0;
-        setEngineInfo({
+        if (!opts?.bypassBrir) setEngineInfo({
           kind: "worklet",
           version: "briq 1.0.0",
           variant: mod.simd ? "SIMD" : "scalar",

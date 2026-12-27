@@ -832,7 +832,7 @@ pub fn eval_first_order_db(b0: f64, b1: f64, a1: f64, f: f64, fs: f64) -> f64 {
     10.0 * mag_sq.max(1e-30).log10()
 }
 
-/// Complex biquad response on a frequency grid (js/upmix71.js LFE complex
+/// Complex biquad response on a frequency grid (js/briq-surround.js LFE complex
 /// response loop): writes H re/im and |H|^2 per point. Denominator uses
 /// the JS `|| 1e-30` fallback (zero -> 1e-30, tiny values kept).
 pub fn eval_biquad_complex_freqs(

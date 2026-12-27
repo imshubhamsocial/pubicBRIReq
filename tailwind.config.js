@@ -6,7 +6,7 @@
  * 2026-12-24 round-2 notes guard against missing utilities. */
 /** @type {import('tailwindcss').Config} */
 module.exports = {
-  content: ["./index.html", "./js/*.js", "./native/ui-core/src/*.rs"],
+  content: ["./index.html", "./js/*.js", "./native/ui-core/src/**/*.rs"],
   theme: {},
   plugins: [],
 };

@@ -225,7 +225,7 @@ fn task(core: &Core, m: &JsValue) -> Reply {
             let (x, _) = s.js_f32(&channel)?;
             let (h, h_len) = s.js_f32(&value("eq"))?;
             let out = s.alloc(n * 4)?;
-            core.convolve_f32(x, n, h, h_len, out, n)?;
+            core.render_channel(x, n, h, h_len, out)?;
             channel.set(&core.f32(out, n), 0);
             let channel: JsValue = channel.into();
             reply(&[("channel", channel.clone())], &[&channel])

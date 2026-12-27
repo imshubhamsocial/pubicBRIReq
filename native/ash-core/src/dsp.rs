@@ -262,6 +262,65 @@ pub fn resample_poly(
     n_out as usize
 }
 
+/// Polyphase table of a resampler: `[phase][24]`, in input order.
+#[derive(Default)]
+pub struct Phases {
+    taps: Vec<f32>,
+    rows: Vec<[f32; 24]>,
+}
+
+/// Scale one speaker pair and resample 44100 -> 48000 or 96000 (`up == down`:
+/// scale only). Both ears share the phase, so they are filtered together.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[allow(clippy::too_many_arguments)]
+pub fn export_pair(l: &[f32], r: &[f32], gain: f64, taps: &[f32], up: usize, down: usize, out: &mut [f32], phases: &mut Phases) {
+    use core::arch::wasm32::*;
+    let (left, right) = out.split_at_mut(out.len() / 2);
+    let scale = |x: f32| (x as f64 * gain) as f32;
+    if up == down {
+        for (src, dst) in [(l, left), (r, right)] {
+            src.iter().zip(dst).for_each(|(&x, y)| *y = scale(x));
+        }
+        return;
+    }
+    assert!(matches!((up, down), (160 | 320, 147)) && taps.len() == 20 * up + 1);
+    if phases.taps != taps {
+        phases.taps = taps.to_vec();
+        // Input `t - 10` from the centre meets tap `(20 - t) * up + phase`.
+        phases.rows = (0..up)
+            .map(|phase| std::array::from_fn(|t| if t > 20 { 0.0 } else { taps.get((20 - t) * up + phase).copied().unwrap_or(0.0) }))
+            .collect();
+    }
+    // Interleaved, with silence for the taps beyond either end.
+    let mut x = vec![0.0f32; 2 * (l.len() + 36)];
+    for (p, (&a, &b)) in x[20..].chunks_exact_mut(2).zip(l.iter().zip(r)) {
+        (p[0], p[1]) = (scale(a), scale(b));
+    }
+    let (mut center, mut phase) = (0usize, 0usize);
+    for (a, b) in left.iter_mut().zip(right) {
+        let (row, x) = (&phases.rows[phase], &x[2 * center..][..48]);
+        let mut acc = [f32x4_splat(0.0); 4];
+        for i in 0..6 {
+            // Within the 24 taps and 48 samples sliced above.
+            let (t, x0, x1) = unsafe {
+                let x = x.as_ptr().add(8 * i);
+                (v128_load(row.as_ptr().add(4 * i).cast()), v128_load(x.cast()), v128_load(x.add(4).cast()))
+            };
+            let k = 2 * (i % 2);
+            acc[k] = f32x4_add(acc[k], f32x4_mul(x0, i32x4_shuffle::<0, 0, 1, 1>(t, t)));
+            acc[k + 1] = f32x4_add(acc[k + 1], f32x4_mul(x1, i32x4_shuffle::<2, 2, 3, 3>(t, t)));
+        }
+        let sum = f32x4_add(f32x4_add(acc[0], acc[1]), f32x4_add(acc[2], acc[3]));
+        *a = f32x4_extract_lane::<0>(sum) + f32x4_extract_lane::<2>(sum);
+        *b = f32x4_extract_lane::<1>(sum) + f32x4_extract_lane::<3>(sum);
+        phase += down;
+        if phase >= up {
+            phase -= up;
+            center += 1;
+        }
+    }
+}
+
 // =========================================================================
 // Fast SIMD128 + scalar DSP vector kernels
 // =========================================================================

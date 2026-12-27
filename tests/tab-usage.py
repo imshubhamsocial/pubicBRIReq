@@ -9,6 +9,9 @@ compare builds by Minstr/s and Mcycles/s); memory its physical footprint (macOS)
   graph    graph view, playback spectrum on
   nofft    graph view, spectrum curve off
   live     Live tab
+  surround graph view, live input through Virtual Surround with a room set
+  spatial  Spatial tab playing --track through a room set (no live input)
+  spatialhidden  the same with the graph in view
   hidden   another tab in front. Playwright keeps attached pages "visible", so
            it is detached meanwhile and the page's own record is checked.
 
@@ -98,12 +101,45 @@ SETUP = """async (brir) => {
 }"""
 
 
+# Synthetic room sets, as long as the reference BRIR.
+SURROUND = """async () => {
+  const taps = 26424, f = new Float32Array(16 * taps);
+  for (let p = 0; p < 16; p++) for (let i = 0; i < taps; i++) f[p * taps + i] = 0.3 * (Math.random() - 0.5) * Math.exp(-i / 5000);
+  setUpmix71BrirSetData(f, audioEngine.ctx.sampleRate);
+  state.upmix71.brirSetMeta = { key: 'test', fs: audioEngine.ctx.sampleRate, taps };
+  state.upmix71.source = 'brir';
+  state.upmix71.live = true;
+  if (!await setUpmix71Enabled(true)) throw new Error('surround did not start');
+  await rebuildAudioDspChain();
+}"""
+SPATIAL = """async () => {
+  stopLiveInput();
+  if (state.upmix71.enabled) await setUpmix71Enabled(false);
+  const taps = 26424, f = new Float32Array(24 * taps);
+  for (let p = 0; p < 24; p++) for (let i = 0; i < taps; i++) f[p * taps + i] = (Math.random() - 0.5) * Math.exp(-i / 5000);
+  await persistIdbPut('kv', 'spatialBrirV1', { key: 'test', fs: 48000, taps, data: f.buffer });
+  state.spatial = { brirSetMeta: { key: 'test', fs: 48000, taps, spaceId: ashSpaceSelect.value, listenerName: 'test' }, repeat: 'one' };
+  syncSpatialPanel();
+}"""
+
+
+def pick_file(page, selector, path):
+    """As the file dialog does it. Playwright's own way sends the file through the
+    page as text on this kind of connection, which leaves hundreds of MB behind."""
+    cdp = page.context.new_cdp_session(page)
+    root = cdp.send("DOM.getDocument")["root"]["nodeId"]
+    node = cdp.send("DOM.querySelector", {"nodeId": root, "selector": selector})["nodeId"]
+    cdp.send("DOM.setFileInputFiles", {"files": [os.path.abspath(path)], "nodeId": node})
+    cdp.detach()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default=HERE)
     ap.add_argument("--seconds", type=float, default=20)
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--port", type=int, default=8171)
+    ap.add_argument("--track", help="E-AC-3 JOC file for spatial")
     ap.add_argument("--only", default="graph,nofft,live,hidden")
     ap.add_argument("--prefs", default="", help='live prefs, e.g. {"meterFps":10}')
     ap.add_argument("--controls", default="", help='saved controls, e.g. {"liveLatencyHintSelect":"playback"}')
@@ -168,8 +204,18 @@ def main():
             time.sleep(args.warm)
             for name in args.only.split(","):
                 page.bring_to_front()
+                if name == "surround":
+                    page.evaluate(SURROUND)
+                    page.wait_for_function("upmix71StageBackend() === 'WASM'", timeout=20000)
+                if name == "spatial":
+                    page.evaluate(SPATIAL)
+                    page.evaluate("document.getElementById('uiTabBtn-spatial').click()")
+                    pick_file(page, "#spatialFileInput", args.track)
+                    page.wait_for_function("spatialNowChips.children.length > 2")
+                    page.evaluate("spatialPlayPauseBtn.click()")
+                    page.wait_for_function("window.__spatialPlaying && /·/.test(spatialObjectsBtn.textContent)", timeout=20000)
                 page.evaluate("(t) => document.getElementById('uiTabBtn-' + t)?.click()",
-                              "live" if name == "live" else "analyze")
+                              name if name in ("live", "spatial") else "analyze")
                 page.evaluate("(on) => { state.visibleCurves.liveFft = on; renderCanvas(); }", name != "nofft")
                 other = None
                 if name == "hidden":

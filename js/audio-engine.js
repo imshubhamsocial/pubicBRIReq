@@ -7,6 +7,15 @@
       ctx: null,
       mediaSource: null,
       dspInputBus: null,
+      // Files and live input each enter through their own bus, so that briq-surround
+      // can take one and leave the other on the BRIR. Sound that is binaural already
+      // (briq-surround, spatial player) goes through binauralBus: the same chain,
+      // without its BRIR (syncBinauralChain).
+      fileInputBus: null,
+      liveInputBus: null,
+      binauralBus: null,
+      binauralBranch: null,
+      binauralSeq: 0,
       dryBypassGain: null,
       dspMasterGain: null,
       outputGainNode: null,
@@ -80,6 +89,7 @@
       // meter loop's first tick after play/live-start re-syncs this before
       // reading (passive tap: audio path itself is unaffected).
       const playingNow = (typeof isLiveInputActive === "function" && isLiveInputActive())
+        || window.__spatialPlaying
         || (typeof audioEl !== "undefined" && !audioEl.paused && !audioEl.ended && ae.trackLoaded);
       const want = (window.__uiActiveTab || "analyze") !== "mushra" && playingNow && !document.hidden;
       if (want && !ae.meterTapConnected) {
@@ -173,6 +183,9 @@
         audioEngine.mediaSourceIsDummy = true;
       }
       audioEngine.dspInputBus = ctx.createGain();
+      audioEngine.fileInputBus = ctx.createGain();
+      audioEngine.liveInputBus = ctx.createGain();
+      audioEngine.binauralBus = ctx.createGain();
       audioEngine.dryBypassGain = ctx.createGain();
       audioEngine.dspMasterGain = ctx.createGain();
       audioEngine.outputGainNode = ctx.createGain();
@@ -200,8 +213,12 @@
       audioEngine.dspMasterGain.gain.value = audioEngine.dspActive ? 1.0 : 0.0;
       audioEngine.outputGainNode.gain.value = audioEngine.muted ? 0.0 : Math.pow(10.0, audioEngine.outputGainDb / 20.0);
 
-      audioEngine.mediaSource.connect(audioEngine.dryBypassGain);
-      audioEngine.mediaSource.connect(audioEngine.dspInputBus);
+      audioEngine.mediaSource.connect(audioEngine.fileInputBus);
+      for (const bus of [audioEngine.fileInputBus, audioEngine.liveInputBus]) {
+        bus.connect(audioEngine.dryBypassGain);
+        bus.connect(audioEngine.dspInputBus);
+      }
+      audioEngine.binauralBus.connect(audioEngine.dryBypassGain);
       audioEngine.dryBypassGain.connect(audioEngine.outputGainNode);
       audioEngine.dspMasterGain.connect(audioEngine.outputGainNode);
 
@@ -220,6 +237,7 @@
     async function recreateAudioEngineContext() {
       const old = audioEngine.ctx;
       try { if (audioEngine.activeBranch?.dispose) audioEngine.activeBranch.dispose(); } catch (_) {}
+      try { audioEngine.binauralBranch?.dispose(); } catch (_) {}
       if (old) {
         try {
           if (old.state !== "closed") {
@@ -231,6 +249,9 @@
       audioEngine.ctx = null;
       audioEngine.mediaSource = null;
       audioEngine.dspInputBus = null;
+      audioEngine.fileInputBus = audioEngine.liveInputBus = audioEngine.binauralBus = null;
+      audioEngine.binauralBranch = null;
+      audioEngine.binauralSeq++;
       audioEngine.dryBypassGain = null;
       audioEngine.dspMasterGain = null;
       audioEngine.outputGainNode = null;
@@ -299,6 +320,52 @@
       return true;
     }
 
+    // Crossfade from one branch to the next (either may be missing).
+    function swapDspBranch(bus, prev, next) {
+      const now = audioEngine.ctx.currentTime;
+      const fadeSec = 0.025;
+      if (next) {
+        bus.connect(next.input);
+        next.output.connect(audioEngine.dspMasterGain);
+        next.output.gain.setValueAtTime(0.0, now);
+        next.output.gain.linearRampToValueAtTime(1.0, now + fadeSec);
+      }
+      if (!prev) return;
+      try {
+        prev.output.gain.cancelScheduledValues(now);
+        prev.output.gain.setValueAtTime(prev.output.gain.value, now);
+        prev.output.gain.linearRampToValueAtTime(0.0, now + fadeSec);
+      } catch (_) {}
+      setTimeout(() => {
+        try { bus.disconnect(prev.input); } catch (_) {}
+        for (const n of prev.nodes) {
+          try { n.disconnect(); } catch (_) {}
+        }
+        if (prev.workletNode) { try { prev.workletNode.close(); } catch (_) {} }
+      }, 60);
+    }
+
+    // The chain behind binauralBus exists only while something feeds the bus.
+    async function syncBinauralChain() {
+      const ctx = audioEngine.ctx;
+      if (!ctx) return;
+      const seq = ++audioEngine.binauralSeq;
+      const prev = audioEngine.binauralBranch;
+      let next = null;
+      if (window.__spatialPlaying || (typeof isUpmix71Wired === "function" && isUpmix71Wired())) {
+        try {
+          if (prev && await tryPatchWorkletBranch(ctx, prev, false)) return;
+          next = await tryBuildWorkletBranch(ctx, null, null, { bypassBrir: true });
+        } catch (err) {
+          showToast(`Effects for spatial/surround sound unavailable: ${err?.message || err}`, "error", "dspErrorToast");
+          return;
+        }
+      }
+      if (seq !== audioEngine.binauralSeq) { next?.dispose(); return; }
+      audioEngine.binauralBranch = next;
+      swapDspBranch(audioEngine.binauralBus, prev, next);
+    }
+
     async function rebuildAudioDspChain() {
       if (!audioEngine.ctx) return;
       const seq = ++audioEngine.rebuildSeq;
@@ -312,25 +379,6 @@
         mushraOverride && typeof getMushraAuditionBrir === "function"
           ? getMushraAuditionBrir()
           : null;
-      // Virtual Surround (js/upmix71.js): post-stage replaces the BRIR wet path.
-      // Upstream E-APO order: pre-stage (commuting stages only) -> upmix ->
-      // BRIR sum -> correction (relocated stages + APO overlay, HpCF spot).
-      const upmix71On = typeof isUpmix71ActiveForRebuild === "function" && isUpmix71ActiveForRebuild();
-      let upmixPreset = null;
-      if (upmix71On && typeof splitSurroundPreset === "function") {
-        const split = splitSurroundPreset(mushraOverride || state.preset);
-        upmixPreset = split.prePreset;
-        upmix71PostSpec = {
-          stages: split.postStages,
-          apo: state.apoOverlay && state.apoOverlay.enabled ? JSON.parse(JSON.stringify(state.apoOverlay)) : null
-        };
-      } else if (upmix71On && typeof sanitizePresetForUpmix71 === "function") {
-        upmixPreset = sanitizePresetForUpmix71(mushraOverride || state.preset);
-        upmix71PostSpec = null;
-      } else {
-        try { upmix71PostSpec = null; } catch (_) {}
-      }
-
       if (seq !== audioEngine.rebuildSeq) return;
       const mushraMatchDb =
         mushraOverride && typeof getMushraAuditionGainDb === "function"
@@ -342,13 +390,15 @@
       // and the error is surfaced via a toast and engineInfo.
       let nextBranch = null;
       // Param-only fast path: patch the active worklet node in place.
-      if (!mushraOverride && !upmix71On && typeof tryPatchWorkletBranch === "function") {
+      if (!mushraOverride && typeof tryPatchWorkletBranch === "function") {
         let patched = false;
         try { patched = await tryPatchWorkletBranch(ctx); } catch (_) { patched = false; }
         if (patched && seq === audioEngine.rebuildSeq) {
           document.getElementById("audioDspChainSummary").textContent = audioEngine.activeBranch.summaryText;
           const liveSummaryEl = document.getElementById("liveDspChainSummary");
           if (liveSummaryEl) liveSummaryEl.textContent = audioEngine.activeBranch.summaryText;
+          if (typeof syncUpmix71Wiring === "function") syncUpmix71Wiring();
+          await syncBinauralChain();
           return;
         }
       }
@@ -361,7 +411,7 @@
           }
         : null;
       try {
-        nextBranch = await tryBuildWorkletBranch(ctx, mushraOverride || upmixPreset, wkSource, { bypassBrir: upmix71On, skipApo: upmix71On, matchGainDb: mushraMatchDb });
+        nextBranch = await tryBuildWorkletBranch(ctx, mushraOverride, wkSource, { matchGainDb: mushraMatchDb });
       } catch (err) {
         if (seq !== audioEngine.rebuildSeq) return;
         const reason = String(err?.message || err).slice(0, 120);
@@ -379,29 +429,7 @@
         if (nextBranch?.workletNode) { try { nextBranch.workletNode.close(); } catch (_) {} }
         return;
       }
-      audioEngine.dspInputBus.connect(nextBranch.input);
-      nextBranch.output.connect(audioEngine.dspMasterGain);
-
-      const now = ctx.currentTime;
-      const fadeSec = 0.025;
-      nextBranch.output.gain.setValueAtTime(0.0, now);
-      nextBranch.output.gain.linearRampToValueAtTime(1.0, now + fadeSec);
-
-      const prevBranch = audioEngine.activeBranch;
-      if (prevBranch) {
-        try {
-          prevBranch.output.gain.cancelScheduledValues(now);
-          prevBranch.output.gain.setValueAtTime(prevBranch.output.gain.value, now);
-          prevBranch.output.gain.linearRampToValueAtTime(0.0, now + fadeSec);
-        } catch (_) {}
-        setTimeout(() => {
-          try { audioEngine.dspInputBus.disconnect(prevBranch.input); } catch (_) {}
-          for (const n of prevBranch.nodes) {
-            try { n.disconnect(); } catch (_) {}
-          }
-          if (prevBranch.workletNode) { try { prevBranch.workletNode.close(); } catch (_) {} }
-        }, 60);
-      }
+      swapDspBranch(audioEngine.dspInputBus, audioEngine.activeBranch, nextBranch);
 
       audioEngine.activeBranch = nextBranch;
       audioEngine.activePatch = nextBranch.patch || null;
@@ -410,7 +438,7 @@
       document.getElementById("audioDspChainSummary").textContent = nextBranch.summaryText;
       const liveSummaryEl = document.getElementById("liveDspChainSummary");
       if (liveSummaryEl) liveSummaryEl.textContent = nextBranch.summaryText;
-      // Virtual-7.1 post-stage wiring (js/upmix71.js; no-op when inactive).
+      // Virtual-7.1 post-stage wiring (js/briq-surround.js; no-op when inactive).
       if (typeof syncUpmix71Wiring === "function") {
         try { syncUpmix71Wiring(); } catch (_) {}
       }
@@ -419,6 +447,7 @@
       if (typeof ensureUpmix71StageAndWire === "function") {
         try { ensureUpmix71StageAndWire(); } catch (_) {}
       }
+      await syncBinauralChain();
     }
 
     function scheduleAudioDspUpdate() {
@@ -453,7 +482,7 @@
         const meterGap = window.__liveMeterFps ? 1000 / window.__liveMeterFps : 100;
         audioEngine.lastMeterTs = ts;
 
-        const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive())
+        const isPlaying = (typeof isLiveInputActive === "function" && isLiveInputActive()) || !!window.__spatialPlaying
           || (!audioEl.paused && !audioEl.ended && audioEngine.trackLoaded);
         const meterTab = window.__uiActiveTab || "analyze";
         // All readouts and the Live icon change in the same frame, five
@@ -490,6 +519,7 @@
         // one wake-up per meter frame instead of a second parallel chain.
         if (typeof window.__liveInputMeterTick === "function") window.__liveInputMeterTick(ts, repaint);
         if (isPlaying) detectAndRecoverWedge(ts);
+        if (window.__spatialPlaying) spatialTick();
 
         // 2. Playback spectrum (graph only), drawn by ui-core spectrum.rs in
         // the same page redraw as the meters. It fades out after playback.

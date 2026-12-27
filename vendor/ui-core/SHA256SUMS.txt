@@ -1,1 +1,1 @@
-afd3eb5c8c83341423e045d31df88ed0a7ce3e4ae495baac1c3dfb69e09a1f90  ./ui-core_bg.wasm
+164afb1c7b5a03f4819b47fe28ed97137a459e6550753248f4ca50f5672592a8  ./ui-core_bg.wasm

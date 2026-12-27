@@ -1,5 +1,5 @@
-// R6 oracle gate: upmix71-core params port (native/upmix71/src/params.rs)
-// vs the JS originals in js/upmix71.js loaded into a stubbed vm context
+// R6 oracle gate: briq-surround params port (native/briq-surround/src/params.rs)
+// vs the JS originals in js/briq-surround.js loaded into a stubbed vm context
 // with the real upmix71 WASM core injected (routing/speaker_gain_lin
 // already delegate there in JS). ash-core design_biquad backs the JS
 // computeBiquadCoeffs stub (LP coeffs in the params block).
@@ -25,7 +25,7 @@ const deepEq = (a, b) => canon(a) === canon(b);
 const maxDiff = (a, b, tol) => a && b && a.length === b.length && [...a].every((x, i) => Math.abs(x - b[i]) <= tol);
 
 // --- WASM instances ------------------------------------------------------------
-const upBytes = fs.readFileSync(path.join(ROOT, "vendor", "upmix71", "upmix71-128simd.wasm"));
+const upBytes = fs.readFileSync(path.join(ROOT, "vendor", "briq-surround", "briq-surround-128simd.wasm"));
 const { instance: upInst } = await WebAssembly.instantiate(upBytes, {});
 const ux = upInst.exports;
 const ashBytes = fs.readFileSync(path.join(ROOT, "vendor", "ash-core", "ash-core-simd.wasm"));
@@ -58,7 +58,7 @@ function roundHalfEven(x) {
   return f % 2 === 0 ? f : f + 1;
 }
 
-// --- JS context with real upmix71.js -------------------------------------------
+// --- JS context with real briq-surround.js -------------------------------------------
 const elStub = () => ({
   classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
   style: {}, dataset: {}, textContent: "", innerHTML: "", value: "", checked: false,
@@ -87,9 +87,9 @@ J.globalThis = J;
 J.self = J;
 vm.createContext(J);
 try {
-  vm.runInContext(fs.readFileSync(path.join(ROOT, "js", "upmix71.js"), "utf8"), J, { filename: "js/upmix71.js" });
+  vm.runInContext(fs.readFileSync(path.join(ROOT, "js", "briq-surround.js"), "utf8"), J, { filename: "js/briq-surround.js" });
 } catch (e) {
-  console.log(`  (load upmix71.js: ${e.message?.slice(0, 100)} — continuing)`);
+  console.log(`  (load briq-surround.js: ${e.message?.slice(0, 100)} — continuing)`);
 }
 try { vm.runInContext("upmix71CoreEx = globalThis.__upmixEx;", J); } catch (e) {
   console.log(`  (inject core ex: ${e.message?.slice(0, 80)})`);

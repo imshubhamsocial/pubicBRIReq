@@ -102,6 +102,12 @@ pub fn drop_reuse() {
     state::with(|h| h.drop_reuse());
 }
 
+/// Forget what EQ and gain edits reuse (for tests).
+#[wasm_bindgen(js_name = dropEdits)]
+pub fn drop_edits() {
+    state::with(|h| h.drop_edits());
+}
+
 /// Free what is only kept to make the next generation fast, WebGPU included.
 #[wasm_bindgen(js_name = releaseCaches)]
 pub fn release_caches() {
